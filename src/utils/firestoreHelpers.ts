@@ -240,7 +240,9 @@ export function applyAuthoritativeCloudHydrate(
     const validSubs = payload.submissions.filter(
       (s) => Boolean(s?.id) && !isDemoSeedArtifactId(s.id),
     );
-    if (validSubs.length > 0) {
+    if (isAuthoritative) {
+      store.submissions = mergeLatestSubmissions([], validSubs);
+    } else if (validSubs.length > 0) {
       store.submissions = mergeLatestSubmissions(store.submissions, validSubs);
     }
   }

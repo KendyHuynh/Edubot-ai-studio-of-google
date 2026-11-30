@@ -61,7 +61,7 @@ import {
   sanitizeStoreRemoveDemoArtifacts,
 } from './firestoreHelpers';
 import {
-  fetchPublicSubmissionsViaRest,
+  fetchPublicSubmissionsViaRestDetailed,
   fetchPublicWorkspaceSnapshot,
   writePublicSubmissionViaRest,
 } from './publicFirestoreRest';
@@ -380,14 +380,41 @@ async function hydrateLocalFromPublicWorkspace(
       ),
     );
     const cloudSubs: AnswerSubmission[] = [];
+    let allSubQueriesOk = subSources.length > 0;
     for (const wsId of subSources) {
-      const rows = await fetchPublicSubmissionsViaRest(firebaseConfig, wsId);
-      if (rows.length > 0) {
-        cloudSubs.push(...rows.filter((s) => !isDemoSeedArtifactId(s.id)));
+      const subRes = await fetchPublicSubmissionsViaRestDetailed(firebaseConfig, wsId);
+      if (!subRes.ok) {
+        allSubQueriesOk = false;
+      } else if (subRes.submissions.length > 0) {
+        cloudSubs.push(...subRes.submissions.filter((s) => !isDemoSeedArtifactId(s.id)));
       }
     }
 
-    if (cloudSubs.length > 0) {
+    if (snapshot && allSubQueriesOk) {
+      // Authoritative reconciliation: remove local submissions older than 15s that no longer exist in Cloud
+      // (so when a teacher deletes a tablet's previous test answers, that tablet unlocks cleanly on reload!).
+      const nowMs = Date.now();
+      const cloudIdSet = new Set(cloudSubs.map((s) => s.id));
+      const freshInFlightLocal = store.submissions.filter((s) => {
+        if (cloudIdSet.has(s.id)) return false;
+        const ts = Date.parse(s.submittedAt);
+        return Number.isFinite(ts) && nowMs - ts >= 0 && nowMs - ts < 15_000;
+      });
+      const reconciled = mergeLatestSubmissions(freshInFlightLocal, cloudSubs);
+      const activeSubIds = new Set(reconciled.map((s) => s.id));
+      const prunedLogs = store.activityLogs.filter((l) => {
+        if (!l.id.startsWith('log-sub-')) return true;
+        return activeSubIds.has(l.id.slice('log-sub-'.length));
+      });
+      if (
+        reconciled.length !== store.submissions.length ||
+        cloudSubs.length > 0
+      ) {
+        store.submissions = reconciled;
+        store.activityLogs = mergeSubmissionActivityLogs(prunedLogs, store.submissions);
+        changed = true;
+      }
+    } else if (cloudSubs.length > 0) {
       store.submissions = mergeLatestSubmissions(store.submissions, cloudSubs);
       store.activityLogs = mergeSubmissionActivityLogs(store.activityLogs, store.submissions);
       changed = true;
@@ -1434,6 +1461,110 @@ export async function handleLocalApi(
       ok: true,
       status: 200,
       data: { submission: sub, submissions: store.submissions, leaderboard },
+    };
+  }
+
+  // POST /api/submissions/delete-bulk (Teacher bulk delete to unlock tablets for re-attempt)
+  if (pathname === '/api/submissions/delete-bulk' && method === 'POST') {
+    const delBody = body as {
+      ids?: string[];
+      classId?: string;
+      lessonId?: string;
+      groupId?: string;
+    };
+    const idSet = new Set(
+      Array.isArray(delBody.ids) ? delBody.ids.map((id) => String(id).trim()).filter(Boolean) : [],
+    );
+    const classId = delBody.classId?.trim() || '';
+    const lessonId = delBody.lessonId?.trim() || '';
+    const groupId = delBody.groupId?.trim() || '';
+
+    if (idSet.size === 0 && !classId && !lessonId && !groupId) {
+      return {
+        ok: false,
+        status: 400,
+        data: { error: 'Vui lòng chọn ít nhất một bài làm, nhóm/máy, bài học hoặc lớp cần xóa.' },
+      };
+    }
+
+    const store = loadLocalStore(storage);
+    const toDelete = store.submissions.filter((s) => {
+      if (idSet.size > 0) return idSet.has(s.id);
+      if (classId && s.classId !== classId) return false;
+      if (lessonId && s.lessonId !== lessonId) return false;
+      if (groupId && s.groupId !== groupId) return false;
+      return true;
+    });
+
+    if (toDelete.length === 0) {
+      return {
+        ok: true,
+        status: 200,
+        data: { ok: true, deletedIds: [], deletedCount: 0, submissions: store.submissions },
+      };
+    }
+
+    const deleteIdSet = new Set(toDelete.map((s) => s.id));
+    const logIdSet = new Set(toDelete.map((s) => `log-sub-${s.id}`));
+    store.submissions = store.submissions.filter((s) => !deleteIdSet.has(s.id));
+    store.activityLogs = store.activityLogs.filter((l) => !logIdSet.has(l.id));
+
+    const first = toDelete[0];
+    store.activityLogs.unshift({
+      id: `log-del-bulk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      classId: classId || first.classId,
+      groupId: groupId || (toDelete.every((s) => s.groupId === first.groupId) ? first.groupId : 'Tất cả nhóm'),
+      action: `GV xóa ${toDelete.length} kết quả · Mở khóa làm lại`,
+      detail: `${lessonId ? first.lessonTitle || lessonId : 'Nhiều bài học'} (${toDelete.length} câu đã xóa)`,
+      timestamp: new Date().toISOString(),
+    });
+
+    saveLocalStore(store, storage);
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        deletedIds: Array.from(deleteIdSet),
+        deletedCount: deleteIdSet.size,
+        submissions: store.submissions,
+      },
+    };
+  }
+
+  // DELETE /api/submissions/:id (Teacher delete single answer to unlock tablet re-attempt)
+  const deleteSubMatch = pathname.match(/^\/api\/submissions\/([^/]+)$/);
+  if (deleteSubMatch && method === 'DELETE') {
+    const subId = decodeURIComponent(deleteSubMatch[1]);
+    const store = loadLocalStore(storage);
+    const target = store.submissions.find((s) => s.id === subId);
+    if (!target) {
+      return { ok: false, status: 404, data: { error: 'Không tìm thấy bài làm cần xóa.' } };
+    }
+    store.submissions = store.submissions.filter((s) => s.id !== subId);
+    store.activityLogs = store.activityLogs.filter((l) => l.id !== `log-sub-${subId}`);
+    store.activityLogs.unshift({
+      id: `log-del-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      classId: target.classId,
+      groupId: target.groupId,
+      action: 'GV xóa kết quả · Mở khóa làm lại',
+      detail: `${target.lessonTitle || target.lessonId} · ${target.groupId}`,
+      competencyId: target.competencyId,
+      pointsDelta: -target.totalPoints,
+      timestamp: new Date().toISOString(),
+    });
+    saveLocalStore(store, storage);
+    const leaderboard = buildLeaderboard(target.classId, store.submissions, 'vi');
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        deletedIds: [subId],
+        deletedCount: 1,
+        submissions: store.submissions,
+        leaderboard,
+      },
     };
   }
 

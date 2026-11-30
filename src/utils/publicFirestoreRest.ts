@@ -212,11 +212,11 @@ export async function fetchPublicWorkspaceSnapshot(
  * Queries zero-login student submissions under `/publicWorkspaces/{workspaceId}/submissions`
  * matching the rule-enforced `where('workspaceId', '==', workspaceId)` and `limit(300)`.
  */
-export async function fetchPublicSubmissionsViaRest(
+export async function fetchPublicSubmissionsViaRestDetailed(
   cfg: PublicFirestoreConfig,
   workspaceId: string,
-): Promise<AnswerSubmission[]> {
-  if (!isValidConfig(cfg)) return [];
+): Promise<{ ok: boolean; submissions: AnswerSubmission[] }> {
+  if (!isValidConfig(cfg)) return { ok: false, submissions: [] };
   const cleanWs = toFirestoreDocId(workspaceId, 64);
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
@@ -245,11 +245,11 @@ export async function fetchPublicSubmissionsViaRest(
       }),
     });
 
-    if (!res.ok) return [];
+    if (!res.ok) return { ok: false, submissions: [] };
     const rows = (await res.json()) as Array<{
       document?: { fields?: Record<string, FirestoreRestValue> };
     }>;
-    if (!Array.isArray(rows)) return [];
+    if (!Array.isArray(rows)) return { ok: false, submissions: [] };
 
     const parsed: AnswerSubmission[] = [];
     for (const row of rows) {
@@ -284,10 +284,18 @@ export async function fetchPublicSubmissionsViaRest(
       });
     }
 
-    return mergeLatestSubmissions([], parsed);
+    return { ok: true, submissions: mergeLatestSubmissions([], parsed) };
   } catch {
-    return [];
+    return { ok: false, submissions: [] };
   }
+}
+
+export async function fetchPublicSubmissionsViaRest(
+  cfg: PublicFirestoreConfig,
+  workspaceId: string,
+): Promise<AnswerSubmission[]> {
+  const res = await fetchPublicSubmissionsViaRestDetailed(cfg, workspaceId);
+  return res.submissions;
 }
 
 /**

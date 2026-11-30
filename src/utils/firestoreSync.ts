@@ -37,6 +37,7 @@ import {
 } from './answerRecovery';
 import {
   DEFAULT_PUBLIC_WORKSPACE_ID,
+  LEGACY_FALLBACK_WORKSPACE_ID,
   dedupeById,
   isDemoSeedArtifactId,
   isDemoSeedClass,
@@ -355,6 +356,67 @@ export async function syncOverriddenSubmissionToCloud(
       // Non-fatal if doc was not created in this public workspace
     }
   }
+}
+
+/**
+ * Deletes one or more student submissions from BOTH the teacher's private `submissions`
+ * collection AND all published `publicWorkspaces/{ws}/submissions` subcollections so
+ * locked student tablets unlock cleanly upon refresh.
+ */
+export async function deleteSubmissionsFromCloud(
+  submissionIds: string[],
+  ownerUid: string,
+): Promise<{ deletedCount: number; failedCount: number }> {
+  if (!isActiveOwner(ownerUid) || submissionIds.length === 0) {
+    return { deletedCount: 0, failedCount: 0 };
+  }
+  const uniqueDocIds = Array.from(
+    new Set(submissionIds.map((id) => toFirestoreDocId(id, 128)).filter(Boolean)),
+  );
+  const targetWorkspaces = Array.from(
+    new Set([
+      DEFAULT_PUBLIC_WORKSPACE_ID,
+      defaultShareCodeForUid(ownerUid),
+      LEGACY_FALLBACK_WORKSPACE_ID,
+    ]),
+  );
+
+  let deletedCount = 0;
+  let failedCount = 0;
+
+  for (const docId of uniqueDocIds) {
+    let anyDeleted = false;
+    let hadError = false;
+
+    try {
+      await deleteDoc(doc(db, 'submissions', docId));
+      anyDeleted = true;
+    } catch {
+      hadError = true;
+    }
+
+    for (const wsId of targetWorkspaces) {
+      try {
+        await deleteDoc(doc(db, 'publicWorkspaces', wsId, 'submissions', docId));
+        anyDeleted = true;
+      } catch {
+        // Non-fatal if doc didn't exist in this workspace or non-admin
+      }
+    }
+
+    // Best-effort cleanup of synthetic submission activity log
+    try {
+      const logDocId = toFirestoreDocId(`log-sub-${docId}`, 80);
+      await deleteDoc(doc(db, 'activityLogs', logDocId));
+    } catch {
+      // Non-fatal
+    }
+
+    if (anyDeleted) deletedCount++;
+    else if (hadError) failedCount++;
+  }
+
+  return { deletedCount, failedCount };
 }
 
 export async function saveNotificationToFirestore(

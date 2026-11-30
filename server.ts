@@ -1440,6 +1440,100 @@ async function startServer() {
     res.json({ submission: sub, submissions: store.submissions, leaderboard });
   });
 
+  // Delete a single recorded student submission (unlocks that tablet/group to re-answer the question)
+  app.delete('/api/submissions/:id', requireTeacherAuth, (req, res) => {
+    const subId = decodeURIComponent(req.params.id);
+    const store = loadStore();
+    const target = store.submissions.find((s) => s.id === subId);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy bài làm cần xóa.' });
+      return;
+    }
+
+    store.submissions = store.submissions.filter((s) => s.id !== subId);
+    store.activityLogs = store.activityLogs.filter((l) => l.id !== `log-sub-${subId}`);
+    store.activityLogs.unshift({
+      id: `log-del-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      classId: target.classId,
+      groupId: target.groupId,
+      action: 'GV xóa kết quả · Mở khóa làm lại',
+      detail: `${target.lessonTitle || target.lessonId} · ${target.groupId}`,
+      competencyId: target.competencyId,
+      pointsDelta: -target.totalPoints,
+      timestamp: new Date().toISOString(),
+    });
+
+    saveStore(store);
+    const leaderboard = buildLeaderboard(target.classId, store.submissions, 'vi');
+    res.json({
+      ok: true,
+      deletedIds: [subId],
+      deletedCount: 1,
+      submissions: store.submissions,
+      leaderboard,
+    });
+  });
+
+  // Bulk delete recorded student submissions by IDs or (classId / lessonId / groupId) filter to unlock re-attempts
+  app.post('/api/submissions/delete-bulk', requireTeacherAuth, (req, res) => {
+    const body = req.body as {
+      ids?: string[];
+      classId?: string;
+      lessonId?: string;
+      groupId?: string;
+    };
+    const idSet = new Set(
+      Array.isArray(body.ids) ? body.ids.map((id) => String(id).trim()).filter(Boolean) : [],
+    );
+    const classId = body.classId?.trim() || '';
+    const lessonId = body.lessonId?.trim() || '';
+    const groupId = body.groupId?.trim() || '';
+
+    if (idSet.size === 0 && !classId && !lessonId && !groupId) {
+      res.status(400).json({
+        error: 'Vui lòng chọn ít nhất một bài làm, nhóm/máy, bài học hoặc lớp cần xóa.',
+      });
+      return;
+    }
+
+    const store = loadStore();
+    const toDelete = store.submissions.filter((s) => {
+      if (idSet.size > 0) return idSet.has(s.id);
+      if (classId && s.classId !== classId) return false;
+      if (lessonId && s.lessonId !== lessonId) return false;
+      if (groupId && s.groupId !== groupId) return false;
+      return true;
+    });
+
+    if (toDelete.length === 0) {
+      res.json({ ok: true, deletedIds: [], deletedCount: 0, submissions: store.submissions });
+      return;
+    }
+
+    const deleteIdSet = new Set(toDelete.map((s) => s.id));
+    const logIdSet = new Set(toDelete.map((s) => `log-sub-${s.id}`));
+    store.submissions = store.submissions.filter((s) => !deleteIdSet.has(s.id));
+    store.activityLogs = store.activityLogs.filter((l) => !logIdSet.has(l.id));
+
+    const first = toDelete[0];
+    store.activityLogs.unshift({
+      id: `log-del-bulk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      classId: classId || first.classId,
+      groupId: groupId || (toDelete.every((s) => s.groupId === first.groupId) ? first.groupId : 'Tất cả nhóm'),
+      action: `GV xóa ${toDelete.length} kết quả · Mở khóa làm lại`,
+      detail: `${lessonId ? first.lessonTitle || lessonId : 'Nhiều bài học'} (${toDelete.length} câu đã xóa)`,
+      timestamp: new Date().toISOString(),
+    });
+
+    saveStore(store);
+    res.json({
+      ok: true,
+      deletedIds: Array.from(deleteIdSet),
+      deletedCount: deleteIdSet.size,
+      submissions: store.submissions,
+    });
+  });
+
   // Step 3: Submit single answer
   app.post('/api/quiz/submit', async (req, res) => {
     const body = req.body as {

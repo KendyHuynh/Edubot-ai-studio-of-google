@@ -26,6 +26,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Shield,
   Sparkles,
   Trash2,
@@ -47,6 +48,7 @@ import {
   defaultShareCodeForUid,
   deleteClassFromFirestore,
   deleteLessonFromFirestore,
+  deleteSubmissionsFromCloud,
   fetchTeacherCloudData,
   publishPublicWorkspace,
   PublishPublicWorkspaceResult,
@@ -1273,6 +1275,93 @@ export function TeacherStudio({
       setReviewNotice(err instanceof Error ? err.message : 'Lỗi phúc khảo.');
     } finally {
       setOverridingSubId(null);
+    }
+  };
+
+  const [deletingBulkSubs, setDeletingBulkSubs] = useState(false);
+
+  const handleDeleteSingleSubmission = async (sub: AnswerSubmission) => {
+    const confirmMsg =
+      lang === 'vi'
+        ? `Xóa kết quả câu này của ${sub.groupId} (${sub.lessonTitle || sub.lessonId}) để mở khóa cho máy làm lại?`
+        : `Delete this submission from ${sub.groupId} so the tablet can re-answer this question?`;
+    if (!window.confirm(confirmMsg)) return;
+
+    setOverridingSubId(sub.id);
+    setReviewNotice(null);
+    try {
+      const res = await apiRequestJson<{
+        ok?: boolean;
+        deletedIds?: string[];
+        error?: string;
+      }>(
+        `/api/submissions/${encodeURIComponent(sub.id)}`,
+        { method: 'DELETE' },
+        lang,
+      );
+      if (!res.ok) {
+        throw new Error(res.data?.error || 'Không thể xóa kết quả câu trả lời.');
+      }
+      if (cloudUser) {
+        await deleteSubmissionsFromCloud([sub.id], cloudUser.uid).catch(() => undefined);
+      }
+      await onRefreshData();
+      setReviewNotice(
+        lang === 'vi'
+          ? `Đã xóa 1 câu trả lời của ${sub.groupId} và mở khóa làm lại! (Nhắc máy học sinh bấm Tải lại trang nếu đang mở sẵn).`
+          : `Deleted 1 answer from ${sub.groupId} and unlocked re-attempt!`,
+      );
+      window.setTimeout(() => setReviewNotice(null), 6000);
+    } catch (err) {
+      setReviewNotice(err instanceof Error ? err.message : 'Lỗi khi xóa kết quả.');
+    } finally {
+      setOverridingSubId(null);
+    }
+  };
+
+  const handleDeleteBulkSubmissions = async (targetSubs: AnswerSubmission[], scopeLabel: string) => {
+    if (targetSubs.length === 0 || deletingBulkSubs) return;
+    const confirmMsg =
+      lang === 'vi'
+        ? `Bạn có chắc muốn xóa ${targetSubs.length} kết quả của "${scopeLabel}" để mở khóa cho máy làm lại từ đầu? Thao tác này cũng xóa trên Đám mây (Cloud Firestore) và không thể hoàn tác.`
+        : `Delete ${targetSubs.length} submission(s) for "${scopeLabel}" to unlock re-attempt? This also removes them from Cloud Firestore and cannot be undone.`;
+    if (!window.confirm(confirmMsg)) return;
+
+    setDeletingBulkSubs(true);
+    setReviewNotice(null);
+    try {
+      const ids = targetSubs.map((s) => s.id);
+      const res = await apiRequestJson<{
+        ok?: boolean;
+        deletedIds?: string[];
+        deletedCount?: number;
+        error?: string;
+      }>(
+        '/api/submissions/delete-bulk',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids }),
+        },
+        lang,
+      );
+      if (!res.ok) {
+        throw new Error(res.data?.error || 'Không thể xóa danh sách kết quả.');
+      }
+      if (cloudUser) {
+        await deleteSubmissionsFromCloud(ids, cloudUser.uid).catch(() => undefined);
+      }
+      await onRefreshData();
+      setReviewNotice(
+        lang === 'vi'
+          ? `Đã xóa ${res.data?.deletedCount ?? ids.length} kết quả (${scopeLabel}) trên máy & Đám mây — đã mở khóa làm lại! Máy học sinh chỉ cần Tải lại trang (F5) là làm bài mới được ngay.`
+          : `Deleted ${res.data?.deletedCount ?? ids.length} submission(s) (${scopeLabel}) locally & on Cloud — unlocked for re-attempt!`,
+      );
+      window.setTimeout(() => setReviewNotice(null), 7000);
+    } catch (err) {
+      setReviewNotice(err instanceof Error ? err.message : 'Lỗi khi xóa hàng loạt.');
+    } finally {
+      setDeletingBulkSubs(false);
     }
   };
 
@@ -2901,38 +2990,86 @@ export function TeacherStudio({
                 <div className="space-y-2 pt-2 border-t border-slate-100">
                   <p className="text-xs font-semibold text-slate-700">
                     {lang === 'vi'
-                      ? `Tổng hợp tiến độ các nhóm${reviewClassId ? ` lớp ${reviewClassId}` : ''} (${groupSummaries.length} nhóm đã nộp):`
-                      : `Group completion summary (${groupSummaries.length} groups):`}
+                      ? `Tổng hợp tiến độ các nhóm${reviewClassId ? ` lớp ${reviewClassId}` : ''} (${groupSummaries.length} nhóm đã nộp) — Bấm "Xóa để làm lại" nếu muốn mở khóa cho máy làm lại:`
+                      : `Group completion summary (${groupSummaries.length} groups) — Click "Reset" to unlock a tablet for re-attempt:`}
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {groupSummaries.map((gs) => (
-                      <button
-                        key={gs.groupId}
-                        type="button"
-                        onClick={() =>
-                          setReviewGroupId((prev) => (prev === gs.groupId ? '' : gs.groupId))
-                        }
-                        className={`text-left p-3 rounded-xl border transition-colors cursor-pointer ${
-                          reviewGroupId === gs.groupId
-                            ? 'bg-sky-50 border-sky-400'
-                            : 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-slate-900 truncate">
-                            {gs.groupId}
-                          </span>
-                          <span className="font-mono-num text-xs font-bold text-sky-700 shrink-0">
-                            {gs.score}đ
-                          </span>
+                    {groupSummaries.map((gs) => {
+                      const groupTargetSubs = classSubs.filter(
+                        (s) =>
+                          s.groupId === gs.groupId &&
+                          (!reviewLessonId || s.lessonId === reviewLessonId),
+                      );
+                      const lessonLabel = reviewLessonId
+                        ? lessons.find((l) => l.id === reviewLessonId)?.title || reviewLessonId
+                        : lang === 'vi'
+                          ? 'tất cả bài đang hiển thị'
+                          : 'all shown lessons';
+                      return (
+                        <div
+                          key={gs.groupId}
+                          className={`p-3 rounded-xl border transition-colors flex flex-col justify-between gap-2 ${
+                            reviewGroupId === gs.groupId
+                              ? 'bg-sky-50 border-sky-400'
+                              : 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setReviewGroupId((prev) => (prev === gs.groupId ? '' : gs.groupId))
+                            }
+                            className="text-left cursor-pointer w-full"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-900 truncate">
+                                {gs.groupId}
+                              </span>
+                              <span className="font-mono-num text-xs font-bold text-sky-700 shrink-0">
+                                {gs.score}đ
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
+                              {lang === 'vi'
+                                ? `Đúng ${gs.rightQ}/${gs.totalQ} câu · ${gs.lessonsDone.size} bài`
+                                : `${gs.rightQ}/${gs.totalQ} correct · ${gs.lessonsDone.size} lesson(s)`}
+                            </p>
+                          </button>
+
+                          <div className="pt-2 border-t border-slate-200/70 flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setReviewGroupId((prev) => (prev === gs.groupId ? '' : gs.groupId))
+                              }
+                              className="text-[11px] font-semibold text-sky-700 hover:underline cursor-pointer"
+                            >
+                              {reviewGroupId === gs.groupId
+                                ? lang === 'vi'
+                                  ? 'Đang lọc nhóm này'
+                                  : 'Filtering'
+                                : lang === 'vi'
+                                  ? 'Xem chi tiết'
+                                  : 'Filter'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingBulkSubs || groupTargetSubs.length === 0}
+                              onClick={() =>
+                                void handleDeleteBulkSubmissions(
+                                  groupTargetSubs,
+                                  `${gs.groupId} (${lessonLabel})`,
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg disabled:opacity-50 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>{lang === 'vi' ? 'Xóa để làm lại' : 'Reset'}</span>
+                            </button>
+                          </div>
                         </div>
-                        <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
-                          {lang === 'vi'
-                            ? `Đúng ${gs.rightQ}/${gs.totalQ} câu · ${gs.lessonsDone.size} bài`
-                            : `${gs.rightQ}/${gs.totalQ} correct · ${gs.lessonsDone.size} lesson(s)`}
-                        </p>
-                      </button>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -2940,12 +3077,47 @@ export function TeacherStudio({
 
             {/* Detailed archived answers table */}
             <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
                 <h3 className="text-sm font-bold text-slate-900">
                   {lang === 'vi'
                     ? `Chi tiết câu trả lời đã lưu (${filteredSubs.length})`
                     : `Archived Student Answers (${filteredSubs.length})`}
                 </h3>
+                {filteredSubs.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={deletingBulkSubs}
+                    onClick={() => {
+                      const scopeParts: string[] = [];
+                      if (reviewClassId) scopeParts.push(`Lớp ${reviewClassId}`);
+                      if (reviewLessonId) {
+                        scopeParts.push(
+                          lessons.find((l) => l.id === reviewLessonId)?.title || reviewLessonId,
+                        );
+                      }
+                      if (reviewGroupId) scopeParts.push(reviewGroupId);
+                      const scopeLabel =
+                        scopeParts.length > 0
+                          ? scopeParts.join(' · ')
+                          : lang === 'vi'
+                            ? 'Tất cả kết quả đang lọc'
+                            : 'All filtered results';
+                      void handleDeleteBulkSubmissions(filteredSubs, scopeLabel);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl disabled:opacity-50 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>
+                      {deletingBulkSubs
+                        ? lang === 'vi'
+                          ? 'Đang xóa & mở khóa...'
+                          : 'Deleting...'
+                        : lang === 'vi'
+                          ? `Xóa ${filteredSubs.length} kết quả đang lọc (Mở khóa làm lại)`
+                          : `Delete ${filteredSubs.length} Filtered (Unlock Re-attempt)`}
+                    </span>
+                  </button>
+                )}
               </div>
 
               {filteredSubs.length === 0 ? (
@@ -2956,7 +3128,7 @@ export function TeacherStudio({
                 </div>
               ) : (
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[880px] text-left border-collapse">
+                  <table className="w-full min-w-[920px] text-left border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 whitespace-nowrap">
                         <th className="py-3 px-4">{lang === 'vi' ? 'Lớp / Nhóm' : 'Class / Group'}</th>
@@ -2964,14 +3136,14 @@ export function TeacherStudio({
                         <th className="py-3 px-4">{lang === 'vi' ? 'Học sinh trả lời' : 'Student Answer'}</th>
                         <th className="py-3 px-4">{lang === 'vi' ? 'Đáp án chuẩn' : 'Reference Key'}</th>
                         <th className="py-3 px-4 text-right">{lang === 'vi' ? 'Kết quả' : 'Result'}</th>
-                        <th className="py-3 px-4 text-right">{lang === 'vi' ? 'Phúc khảo' : 'Review'}</th>
+                        <th className="py-3 px-4 text-right">{lang === 'vi' ? 'Phúc khảo & Xóa' : 'Review & Delete'}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
                       {filteredSubs.map((sub) => {
                         const lessonObj = lessons.find((l) => l.id === sub.lessonId);
                         const qObj = lessonObj?.questions.find((q) => q.id === sub.questionId);
-                        const busy = overridingSubId === sub.id;
+                        const busy = overridingSubId === sub.id || deletingBulkSubs;
                         return (
                           <tr key={sub.id} className="hover:bg-slate-50/70 align-top">
                             <td className="py-3.5 px-4 whitespace-nowrap">
@@ -3028,44 +3200,60 @@ export function TeacherStudio({
                               )}
                             </td>
                             <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                              {sub.isCorrect && sub.basePoints > 0 && sub.basePoints < 100 ? (
-                                <div className="inline-flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => handleOverrideSubmission(sub, true)}
-                                    className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg disabled:opacity-50 cursor-pointer"
-                                  >
-                                    {lang === 'vi' ? 'Nâng 100%' : 'Full 100%'}
-                                  </button>
+                              <div className="inline-flex items-center gap-1.5">
+                                {sub.isCorrect && sub.basePoints > 0 && sub.basePoints < 100 ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => handleOverrideSubmission(sub, true)}
+                                      className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {lang === 'vi' ? 'Nâng 100%' : 'Full 100%'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => handleOverrideSubmission(sub, false)}
+                                      className="px-2.5 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {lang === 'vi' ? 'Sai (0đ)' : 'Wrong'}
+                                    </button>
+                                  </>
+                                ) : sub.isCorrect ? (
                                   <button
                                     type="button"
                                     disabled={busy}
                                     onClick={() => handleOverrideSubmission(sub, false)}
                                     className="px-2.5 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg disabled:opacity-50 cursor-pointer"
                                   >
-                                    {lang === 'vi' ? 'Sai (0đ)' : 'Wrong'}
+                                    {lang === 'vi' ? 'Chấm sai (0đ)' : 'Mark Wrong'}
                                   </button>
-                                </div>
-                              ) : sub.isCorrect ? (
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => handleOverrideSubmission(sub, true)}
+                                    className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {lang === 'vi' ? 'Công nhận đúng' : 'Accept Answer'}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   disabled={busy}
-                                  onClick={() => handleOverrideSubmission(sub, false)}
-                                  className="px-2.5 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg disabled:opacity-50 cursor-pointer"
+                                  title={
+                                    lang === 'vi'
+                                      ? 'Xóa câu trả lời này để mở khóa cho máy làm lại'
+                                      : 'Delete this answer to unlock tablet re-attempt'
+                                  }
+                                  onClick={() => void handleDeleteSingleSubmission(sub)}
+                                  className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-slate-600 hover:text-rose-700 bg-slate-100 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-lg disabled:opacity-50 cursor-pointer"
                                 >
-                                  {lang === 'vi' ? 'Chấm sai (0đ)' : 'Mark Wrong'}
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>{lang === 'vi' ? 'Xóa' : 'Delete'}</span>
                                 </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() => handleOverrideSubmission(sub, true)}
-                                  className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg disabled:opacity-50 cursor-pointer"
-                                >
-                                  {lang === 'vi' ? 'Công nhận đúng' : 'Accept Answer'}
-                                </button>
-                              )}
+                              </div>
                             </td>
                           </tr>
                         );

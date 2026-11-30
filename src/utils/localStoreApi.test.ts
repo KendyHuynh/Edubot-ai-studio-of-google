@@ -1888,6 +1888,188 @@ test('cross-device personal email learner hydration & baseProfile prevent XP wip
   );
 });
 
+test('localStoreApi allows teacher to delete single or bulk submissions to unlock locked tablets and reconciles deletions from Cloud', async () => {
+  await withMockFetch(
+    () => new Response(JSON.stringify({}), { status: 404 }),
+    async () => {
+      const storage = createMemoryStorage();
+      const token = await seedAuthenticatedTeacherToken(storage);
+
+      // Seed 1 real class + 1 lesson with 2 questions
+      await handleLocalApi(
+        '/api/sync/cloud-hydrate',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({
+            authoritativeCloud: true,
+            classes: [
+              { id: 'LOP-8A', name: 'Lớp 8A', grade: 'Khối 8', teacherName: 'Cô Ý', createdAt: '2026-11-22T00:00:00Z' },
+            ],
+            lessons: [
+              {
+                id: 'lesson-reset-test',
+                title: 'Bài Kiểm Tra Mật Khẩu',
+                topic: 'An toàn số',
+                sourceFileName: 'Bai1.txt',
+                summary: 'Tóm tắt',
+                assignedClassIds: ['LOP-8A'],
+                createdAt: '2026-11-22T00:00:00Z',
+                questions: [
+                  {
+                    id: 'q-reset-1',
+                    type: 'multiple_choice',
+                    questionText: 'Mật khẩu mạnh cần gì?',
+                    options: ['123456', 'Chữ hoa, thường, số & ký tự đặc biệt'],
+                    correctAnswer: 'Chữ hoa, thường, số & ký tự đặc biệt',
+                    competencyId: '4.1',
+                    explanation: 'Mật khẩu mạnh giúp chống dò mật khẩu.',
+                  },
+                  {
+                    id: 'q-reset-2',
+                    type: 'multiple_choice',
+                    questionText: 'Nên chia sẻ OTP không?',
+                    options: ['Có', 'Không bao giờ'],
+                    correctAnswer: 'Không bao giờ',
+                    competencyId: '4.2',
+                    explanation: 'Không chia sẻ mã OTP.',
+                  },
+                ],
+              },
+            ],
+          }),
+        },
+        storage,
+      );
+
+      // Tablet #1 submits q-reset-1 (wrong on teacher test run) & q-reset-2 (right)
+      const firstSubmit = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'LOP-8A',
+            tabletNumber: 1,
+            groupName: 'Nhóm 1',
+            lessonId: 'lesson-reset-test',
+            questionId: 'q-reset-1',
+            userAnswer: '123456',
+            elapsedMs: 5000,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(firstSubmit.ok, true);
+      const sub1 = (firstSubmit.data as { submission: { id: string; groupId: string; isCorrect: boolean }; alreadySubmitted: boolean }).submission;
+      assert.equal(sub1.isCorrect, false);
+
+      await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'LOP-8A',
+            tabletNumber: 1,
+            groupName: 'Nhóm 1',
+            lessonId: 'lesson-reset-test',
+            questionId: 'q-reset-2',
+            userAnswer: 'Không bao giờ',
+            elapsedMs: 4000,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+
+      // Confirm Tablet #1 is LOCKED on q-reset-1 (1st-attempt lock!)
+      const lockedAttempt = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'LOP-8A',
+            tabletNumber: 1,
+            groupName: 'Nhóm 1',
+            lessonId: 'lesson-reset-test',
+            questionId: 'q-reset-1',
+            userAnswer: 'Chữ hoa, thường, số & ký tự đặc biệt',
+            elapsedMs: 3000,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal((lockedAttempt.data as { alreadySubmitted: boolean }).alreadySubmitted, true);
+
+      // Unauthenticated delete MUST be rejected with 401
+      const unauthSingle = await handleLocalApi(
+        `/api/submissions/${encodeURIComponent(sub1.id)}`,
+        { method: 'DELETE' },
+        storage,
+      );
+      assert.equal(unauthSingle.status, 401);
+
+      const unauthBulk = await handleLocalApi(
+        '/api/submissions/delete-bulk',
+        { method: 'POST', body: JSON.stringify({ ids: [sub1.id] }) },
+        storage,
+      );
+      assert.equal(unauthBulk.status, 401);
+
+      // Teacher deletes single submission sub1 -> unlocks q-reset-1 for Tablet #1!
+      const delSingle = await handleLocalApi(
+        `/api/submissions/${encodeURIComponent(sub1.id)}`,
+        { method: 'DELETE', authToken: token },
+        storage,
+      );
+      assert.equal(delSingle.ok, true);
+      assert.equal((delSingle.data as { deletedCount: number }).deletedCount, 1);
+
+      // Tablet #1 can now re-answer q-reset-1 and earn full points!
+      const retryAfterUnlock = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'LOP-8A',
+            tabletNumber: 1,
+            groupName: 'Nhóm 1',
+            lessonId: 'lesson-reset-test',
+            questionId: 'q-reset-1',
+            userAnswer: 'Chữ hoa, thường, số & ký tự đặc biệt',
+            elapsedMs: 3000,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(retryAfterUnlock.ok, true);
+      assert.equal((retryAfterUnlock.data as { alreadySubmitted: boolean }).alreadySubmitted, false);
+      assert.equal((retryAfterUnlock.data as { submission: { isCorrect: boolean; totalPoints: number } }).submission.isCorrect, true);
+      assert.ok((retryAfterUnlock.data as { submission: { totalPoints: number } }).submission.totalPoints >= 100);
+
+      // Teacher bulk deletes ALL submissions of Tablet #1 for this lesson -> unlocks entire lesson!
+      const delBulk = await handleLocalApi(
+        '/api/submissions/delete-bulk',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({
+            classId: 'LOP-8A',
+            lessonId: 'lesson-reset-test',
+            groupId: sub1.groupId,
+          }),
+        },
+        storage,
+      );
+      assert.equal(delBulk.ok, true);
+      assert.equal((delBulk.data as { deletedCount: number; submissions: unknown[] }).deletedCount, 2);
+      assert.equal((delBulk.data as { submissions: unknown[] }).submissions.length, 0);
+    },
+  );
+});
+
 
 
 
