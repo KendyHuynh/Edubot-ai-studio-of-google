@@ -1,0 +1,1325 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  Award,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Crown,
+  Maximize2,
+  Minimize2,
+  Play,
+  Plus,
+  Radio,
+  RotateCcw,
+  SkipForward,
+  Trophy,
+  Users,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { getCompetencyById } from '../shared/competencies';
+import {
+  buildLiveCumulativeStandings,
+  buildLiveQuestionStats,
+} from '../shared/liveSession';
+import {
+  AnswerSubmission,
+  ClassRoom,
+  Language,
+  Lesson,
+  LiveQuizPhase,
+  LiveQuizSession,
+} from '../shared/types';
+import { apiRequestJson } from '../utils/apiClient';
+import {
+  DEFAULT_PUBLIC_WORKSPACE_ID,
+  isLessonAssignedToClass,
+  LEGACY_FALLBACK_WORKSPACE_ID,
+  mergeLatestSubmissions,
+  normalizeClassCode,
+} from '../utils/firestoreHelpers';
+import {
+  defaultShareCodeForUid,
+  deleteSubmissionsFromCloud,
+  publishLiveQuizSessionToCloud,
+  subscribeLivePublicSubmissions,
+} from '../utils/firestoreSync';
+import { buildStudentJoinUrl } from '../utils/routing';
+
+interface LiveQuizPresenterModalProps {
+  lesson: Lesson;
+  classes: ClassRoom[];
+  initialClassId?: string;
+  submissions: AnswerSubmission[];
+  hostName: string;
+  cloudUid?: string | null;
+  shareOrigin: string;
+  lang: Language;
+  onRefreshData: () => Promise<void>;
+  onClose: () => void;
+}
+
+const OPTION_STYLES = [
+  { bg: 'bg-rose-600', lightBg: 'bg-rose-50', border: 'border-rose-200', bar: 'bg-rose-500', shape: '▲', letter: 'A' },
+  { bg: 'bg-blue-600', lightBg: 'bg-blue-50', border: 'border-blue-200', bar: 'bg-blue-500', shape: '◆', letter: 'B' },
+  { bg: 'bg-amber-500', lightBg: 'bg-amber-50', border: 'border-amber-200', bar: 'bg-amber-500', shape: '●', letter: 'C' },
+  { bg: 'bg-emerald-600', lightBg: 'bg-emerald-50', border: 'border-emerald-200', bar: 'bg-emerald-500', shape: '■', letter: 'D' },
+  { bg: 'bg-indigo-600', lightBg: 'bg-indigo-50', border: 'border-indigo-200', bar: 'bg-indigo-500', shape: '★', letter: 'E' },
+  { bg: 'bg-teal-600', lightBg: 'bg-teal-50', border: 'border-teal-200', bar: 'bg-teal-500', shape: '⬢', letter: 'F' },
+];
+
+const DURATION_OPTIONS = [15, 20, 30, 45, 60];
+
+function playSynthCue(kind: 'start' | 'reveal' | 'podium' | 'tick', muted: boolean): void {
+  if (muted || typeof window === 'undefined') return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const tones =
+      kind === 'start'
+        ? [523.25, 659.25, 783.99]
+        : kind === 'reveal'
+          ? [587.33, 880]
+          : kind === 'podium'
+            ? [523.25, 659.25, 783.99, 1046.5]
+            : [880];
+
+    tones.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = kind === 'tick' ? 'sine' : 'triangle';
+      osc.frequency.setValueAtTime(freq, now + i * 0.09);
+      gain.gain.setValueAtTime(kind === 'tick' ? 0.06 : 0.12, now + i * 0.09);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.09 + (kind === 'tick' ? 0.08 : 0.28));
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.09);
+      osc.stop(now + i * 0.09 + (kind === 'tick' ? 0.09 : 0.3));
+    });
+    window.setTimeout(() => {
+      ctx.close().catch(() => undefined);
+    }, 900);
+  } catch {
+    // Ignore browser audio autoplay restrictions
+  }
+}
+
+export function LiveQuizPresenterModal({
+  lesson,
+  classes,
+  initialClassId,
+  submissions,
+  hostName,
+  cloudUid,
+  shareOrigin,
+  lang,
+  onRefreshData,
+  onClose,
+}: LiveQuizPresenterModalProps) {
+  const assignedClasses = useMemo(
+    () => classes.filter((c) => isLessonAssignedToClass(lesson, c.id)),
+    [classes, lesson],
+  );
+  const selectableClasses = assignedClasses.length > 0 ? assignedClasses : classes;
+
+  const [selectedClassId, setSelectedClassId] = useState<string>(() => {
+    if (initialClassId && selectableClasses.some((c) => c.id === initialClassId)) {
+      return initialClassId;
+    }
+    return selectableClasses[0]?.id || classes[0]?.id || '';
+  });
+
+  const [durationSec, setDurationSec] = useState<number>(30);
+  const [phase, setPhase] = useState<LiveQuizPhase>('lobby');
+  const [questionIndex, setQuestionIndex] = useState<number>(0);
+  const [questionStartedAt, setQuestionStartedAt] = useState<string>(() =>
+    new Date().toISOString(),
+  );
+  const [remainingSec, setRemainingSec] = useState<number>(30);
+  const [sessionId] = useState<string>(() => `live-${Date.now()}`);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [cloudSynced, setCloudSynced] = useState<boolean>(false);
+  const [muted, setMuted] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const [resettingOld, setResettingOld] = useState<boolean>(false);
+  const [liveCloudSubs, setLiveCloudSubs] = useState<AnswerSubmission[]>([]);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const lastTickSecRef = useRef<number>(-1);
+
+  const shareCode = cloudUid ? defaultShareCodeForUid(cloudUid) : null;
+  const workspaceId = shareCode || DEFAULT_PUBLIC_WORKSPACE_ID;
+
+  const currentQuestion = lesson.questions[questionIndex] ?? lesson.questions[0] ?? null;
+  const currentComp = currentQuestion ? getCompetencyById(currentQuestion.competencyId) : null;
+
+  const mergedSubmissions = useMemo(
+    () => mergeLatestSubmissions(submissions, liveCloudSubs),
+    [liveCloudSubs, submissions],
+  );
+
+  const existingClassLessonSubs = useMemo(() => {
+    const normCls = normalizeClassCode(selectedClassId);
+    return mergedSubmissions.filter(
+      (s) => normalizeClassCode(s.classId) === normCls && s.lessonId === lesson.id,
+    );
+  }, [lesson.id, mergedSubmissions, selectedClassId]);
+
+  const questionStats = useMemo(
+    () => buildLiveQuestionStats(currentQuestion, mergedSubmissions, selectedClassId, lesson.id),
+    [currentQuestion, lesson.id, mergedSubmissions, selectedClassId],
+  );
+
+  const standings = useMemo(
+    () => buildLiveCumulativeStandings(lesson, mergedSubmissions, selectedClassId, questionIndex),
+    [lesson, mergedSubmissions, questionIndex, selectedClassId],
+  );
+
+  const pushLiveState = useCallback(
+    async (next: {
+      classId: string;
+      phase: LiveQuizPhase;
+      currentQuestionIndex: number;
+      questionDurationSec: number;
+      questionStartedAt: string;
+      active: boolean;
+    }) => {
+      if (!next.classId) return;
+      const payload: LiveQuizSession = {
+        sessionId,
+        classId: normalizeClassCode(next.classId),
+        lessonId: lesson.id,
+        lessonTitle: lesson.title,
+        hostName,
+        workspaceId,
+        phase: next.phase,
+        currentQuestionIndex: next.currentQuestionIndex,
+        totalQuestions: lesson.questions.length,
+        questionDurationSec: next.questionDurationSec,
+        questionStartedAt: next.questionStartedAt,
+        active: next.active,
+        updatedAt: new Date().toISOString(),
+      };
+
+      // 1) Local / Express API persistence
+      try {
+        await apiRequestJson(
+          '/api/live-session',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          },
+          lang,
+        );
+      } catch {
+        // Non-fatal
+      }
+
+      // 2) Real-time Cloud Firestore push so all 10 tablets on GitHub Pages sync instantaneously
+      if (cloudUid) {
+        const res = await publishLiveQuizSessionToCloud(payload, cloudUid);
+        if (res.ok) {
+          setCloudSynced(true);
+          setSyncError(null);
+        } else {
+          setCloudSynced(false);
+          setSyncError(res.error || 'Chưa đồng bộ được phiên trình chiếu lên Firestore.');
+        }
+      }
+    },
+    [cloudUid, hostName, lang, lesson.id, lesson.questions.length, lesson.title, sessionId, workspaceId],
+  );
+
+  // Publish lobby state immediately when opening or changing class/duration in lobby
+  useEffect(() => {
+    if (!selectedClassId || phase !== 'lobby') return;
+    void pushLiveState({
+      classId: selectedClassId,
+      phase: 'lobby',
+      currentQuestionIndex: 0,
+      questionDurationSec: durationSec,
+      questionStartedAt: new Date().toISOString(),
+      active: true,
+    });
+  }, [durationSec, phase, pushLiveState, selectedClassId]);
+
+  // Real-time Firestore listener + periodic server poll for live student answers
+  useEffect(() => {
+    const wsList = Array.from(
+      new Set([
+        ...(shareCode ? [shareCode] : []),
+        DEFAULT_PUBLIC_WORKSPACE_ID,
+        LEGACY_FALLBACK_WORKSPACE_ID,
+      ]),
+    );
+    const unsub = subscribeLivePublicSubmissions(wsList, (rows) => {
+      setLiveCloudSubs(rows);
+    });
+    const poll = window.setInterval(() => {
+      void onRefreshData();
+    }, 3000);
+    return () => {
+      unsub();
+      window.clearInterval(poll);
+    };
+  }, [onRefreshData, shareCode]);
+
+  // Synchronized countdown timer during `question` phase
+  useEffect(() => {
+    if (phase !== 'question') return;
+    lastTickSecRef.current = -1;
+    const updateClock = () => {
+      const startedMs = Date.parse(questionStartedAt) || Date.now();
+      const elapsedSec = (Date.now() - startedMs) / 1000;
+      const left = Math.max(0, Math.ceil(durationSec - elapsedSec));
+      setRemainingSec(left);
+      if (left <= 5 && left > 0 && left !== lastTickSecRef.current) {
+        lastTickSecRef.current = left;
+        playSynthCue('tick', muted);
+      }
+    };
+    updateClock();
+    const timer = window.setInterval(updateClock, 250);
+    return () => window.clearInterval(timer);
+  }, [durationSec, muted, phase, questionStartedAt]);
+
+  const handleStartQuestion = useCallback(
+    async (idx: number, customDuration = durationSec) => {
+      const clamped = Math.max(0, Math.min(lesson.questions.length - 1, idx));
+      const nowIso = new Date().toISOString();
+      setQuestionIndex(clamped);
+      setQuestionStartedAt(nowIso);
+      setRemainingSec(customDuration);
+      setPhase('question');
+      playSynthCue('start', muted);
+      await pushLiveState({
+        classId: selectedClassId,
+        phase: 'question',
+        currentQuestionIndex: clamped,
+        questionDurationSec: customDuration,
+        questionStartedAt: nowIso,
+        active: true,
+      });
+    },
+    [durationSec, lesson.questions.length, muted, pushLiveState, selectedClassId],
+  );
+
+  const handleRevealAnswer = useCallback(async () => {
+    setPhase('reveal');
+    playSynthCue('reveal', muted);
+    await pushLiveState({
+      classId: selectedClassId,
+      phase: 'reveal',
+      currentQuestionIndex: questionIndex,
+      questionDurationSec: durationSec,
+      questionStartedAt,
+      active: true,
+    });
+    void onRefreshData();
+  }, [durationSec, muted, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+
+  const handleShowLeaderboard = useCallback(async () => {
+    setPhase('leaderboard');
+    await pushLiveState({
+      classId: selectedClassId,
+      phase: 'leaderboard',
+      currentQuestionIndex: questionIndex,
+      questionDurationSec: durationSec,
+      questionStartedAt,
+      active: true,
+    });
+    void onRefreshData();
+  }, [durationSec, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+
+  const handleFinishSession = useCallback(async () => {
+    setPhase('finished');
+    playSynthCue('podium', muted);
+    await pushLiveState({
+      classId: selectedClassId,
+      phase: 'finished',
+      currentQuestionIndex: lesson.questions.length - 1,
+      questionDurationSec: durationSec,
+      questionStartedAt,
+      active: true,
+    });
+    void onRefreshData();
+  }, [durationSec, lesson.questions.length, muted, onRefreshData, pushLiveState, questionStartedAt, selectedClassId]);
+
+  const handleAddExtraTime = useCallback(async () => {
+    const nextDur = Math.min(180, durationSec + 10);
+    setDurationSec(nextDur);
+    await pushLiveState({
+      classId: selectedClassId,
+      phase: 'question',
+      currentQuestionIndex: questionIndex,
+      questionDurationSec: nextDur,
+      questionStartedAt,
+      active: true,
+    });
+  }, [durationSec, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+
+  const handleClosePresenter = useCallback(async () => {
+    if (selectedClassId) {
+      await pushLiveState({
+        classId: selectedClassId,
+        phase: 'finished',
+        currentQuestionIndex: questionIndex,
+        questionDurationSec: durationSec,
+        questionStartedAt,
+        active: false,
+      });
+    }
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => undefined);
+    }
+    onClose();
+  }, [durationSec, onClose, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+
+  const handleResetOldSubmissions = async () => {
+    if (!selectedClassId || existingClassLessonSubs.length === 0 || resettingOld) return;
+    setResettingOld(true);
+    try {
+      const ids = existingClassLessonSubs.map((s) => s.id);
+      await apiRequestJson(
+        '/api/submissions/delete-bulk',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ classId: selectedClassId, lessonId: lesson.id }),
+        },
+        lang,
+      );
+      if (cloudUid && ids.length > 0) {
+        await deleteSubmissionsFromCloud(ids, cloudUid).catch(() => undefined);
+      }
+      setLiveCloudSubs((prev) => prev.filter((s) => !ids.includes(s.id)));
+      await onRefreshData();
+    } finally {
+      setResettingOld(false);
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement && containerRef.current) {
+        await containerRef.current.requestFullscreen();
+        setIsFullscreen(true);
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        setIsFullscreen(false);
+      }
+    } catch {
+      // Ignore fullscreen restriction
+    }
+  };
+
+  // Keyboard shortcuts for effortless teacher board control (ArrowRight / Space)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
+        return;
+      }
+      if (e.key === 'ArrowRight' || e.key === ' ') {
+        e.preventDefault();
+        if (phase === 'lobby' && selectedClassId) {
+          void handleStartQuestion(0);
+        } else if (phase === 'question') {
+          void handleRevealAnswer();
+        } else if (phase === 'reveal') {
+          void handleShowLeaderboard();
+        } else if (phase === 'leaderboard') {
+          if (questionIndex + 1 < lesson.questions.length) {
+            void handleStartQuestion(questionIndex + 1);
+          } else {
+            void handleFinishSession();
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    handleFinishSession,
+    handleRevealAnswer,
+    handleShowLeaderboard,
+    handleStartQuestion,
+    lesson.questions.length,
+    phase,
+    questionIndex,
+    selectedClassId,
+  ]);
+
+  const joinUrl = selectedClassId
+    ? buildStudentJoinUrl(shareOrigin, selectedClassId, undefined, shareCode)
+    : shareOrigin;
+
+  const isLastQuestion = questionIndex + 1 >= lesson.questions.length;
+  const timerPercent = durationSec > 0 ? Math.max(0, Math.min(100, (remainingSec / durationSec) * 100)) : 0;
+
+  return (
+    <div
+      ref={containerRef}
+      className="fixed inset-0 z-50 bg-slate-950 text-white flex flex-col overflow-hidden"
+    >
+      {/* Top Projector Control Bar */}
+      <header className="px-4 sm:px-6 py-3 bg-slate-900 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-600 text-white text-xs font-bold tracking-wide shrink-0">
+            <Radio className="w-3.5 h-3.5 animate-pulse" />
+            <span>{lang === 'vi' ? 'TRÌNH CHIẾU TRỰC TIẾP' : 'LIVE QUIZ'}</span>
+          </span>
+          {selectedClassId && (
+            <span className="px-2.5 py-1 rounded-lg bg-sky-500/20 border border-sky-400/30 text-sky-200 text-xs font-bold font-mono shrink-0">
+              {selectedClassId}
+            </span>
+          )}
+          <h2 className="text-sm sm:text-base font-bold text-slate-100 truncate">
+            {lesson.title}
+          </h2>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {phase !== 'lobby' && (
+            <span className="px-3 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200 tabular-nums">
+              {lang === 'vi'
+                ? `Câu ${questionIndex + 1} / ${lesson.questions.length}`
+                : `Q ${questionIndex + 1} / ${lesson.questions.length}`}
+            </span>
+          )}
+          {cloudUid ? (
+            <span
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold ${
+                cloudSynced
+                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+              }`}
+            >
+              <span>
+                {cloudSynced
+                  ? lang === 'vi'
+                    ? 'Đồng bộ Cloud trực tiếp'
+                    : 'Live Cloud Sync'
+                  : lang === 'vi'
+                    ? 'Đang kết nối Cloud...'
+                    : 'Connecting Cloud...'}
+              </span>
+            </span>
+          ) : (
+            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-500/30 text-[11px] font-semibold">
+              {lang === 'vi' ? 'Chế độ cục bộ (bật Firestore để đồng bộ nhiều máy)' : 'Local mode'}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setMuted((m) => !m)}
+            title={muted ? 'Bật âm thanh' : 'Tắt âm thanh'}
+            className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+          >
+            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            title={isFullscreen ? 'Thu nhỏ' : 'Toàn màn hình (Chiếu bảng)'}
+            className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+          >
+            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={handleClosePresenter}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white text-xs font-semibold cursor-pointer transition-colors"
+          >
+            <X className="w-4 h-4" />
+            <span>{lang === 'vi' ? 'Kết thúc' : 'End'}</span>
+          </button>
+        </div>
+      </header>
+
+      {syncError && (
+        <div className="px-6 py-2 bg-amber-500/20 border-b border-amber-500/30 text-amber-200 text-xs font-medium text-center">
+          {syncError}
+        </div>
+      )}
+
+      {/* Main Stage */}
+      <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 flex flex-col justify-center">
+        {/* PHASE 1: LOBBY */}
+        {phase === 'lobby' && (
+          <div className="max-w-5xl w-full mx-auto space-y-6">
+            <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 sm:p-8 space-y-6">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="space-y-2">
+                  <p className="text-xs font-bold uppercase tracking-wider text-sky-400">
+                    {lang === 'vi'
+                      ? 'Trình chiếu theo tốc độ giáo viên · Cả lớp thi cùng lúc'
+                      : 'Teacher-Paced Live Session · Whole Class Together'}
+                  </p>
+                  <h1 className="text-2xl sm:text-4xl font-extrabold text-white tracking-tight">
+                    {lesson.title}
+                  </h1>
+                  <p className="text-sm sm:text-base text-slate-300">
+                    {lang === 'vi'
+                      ? `${lesson.questions.length} câu hỏi · Xếp hạng ngay sau từng câu & Vinh danh chung cuộc khi hết bài.`
+                      : `${lesson.questions.length} questions · Live rankings after every question & final podium.`}
+                  </p>
+                </div>
+                <div className="px-4 py-3 rounded-2xl bg-sky-500/15 border border-sky-400/30 text-center shrink-0">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                    {lang === 'vi' ? 'Mã lớp chiếu' : 'Class Code'}
+                  </p>
+                  <p className="text-2xl sm:text-3xl font-black font-mono text-white mt-0.5">
+                    {selectedClassId || '—'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Controls: Class picker & Time per question */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-2">
+                <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-2.5">
+                  <p className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                    <Users className="w-4 h-4 text-sky-400" />
+                    <span>{lang === 'vi' ? 'Chọn lớp đang học trên bảng' : 'Select Active Class'}</span>
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {selectableClasses.map((cls) => (
+                      <button
+                        key={cls.id}
+                        type="button"
+                        onClick={() => setSelectedClassId(cls.id)}
+                        className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold border transition-all cursor-pointer ${
+                          selectedClassId === cls.id
+                            ? 'bg-sky-500 border-sky-400 text-white shadow-sm'
+                            : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        {cls.id}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-2.5">
+                  <p className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                    <Clock className="w-4 h-4 text-amber-400" />
+                    <span>{lang === 'vi' ? 'Thời gian trả lời mỗi câu' : 'Timer per Question'}</span>
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {DURATION_OPTIONS.map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => setDurationSec(sec)}
+                        className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold border tabular-nums transition-all cursor-pointer ${
+                          durationSec === sec
+                            ? 'bg-amber-500 border-amber-400 text-slate-950'
+                            : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Instructions for 10 classroom tablets */}
+              <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <p className="text-sm font-bold text-emerald-300">
+                    {lang === 'vi'
+                      ? `Hướng dẫn các nhóm học sinh vào lớp ${selectedClassId}`
+                      : `How students join ${selectedClassId}`}
+                  </p>
+                  <p className="text-xs sm:text-sm text-slate-300">
+                    {lang === 'vi'
+                      ? 'Các em chỉ cần mở web → chọn đúng Mã lớp & Số máy (01–10) → màn hình máy tính bảng sẽ TỰ ĐỘNG chuyển sang chế độ Trực tiếp đồng bộ theo từng câu của thầy/cô!'
+                      : 'Students simply check into their Class & Tablet (01–10) — tablets automatically sync to every question you present!'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(joinUrl);
+                      setCopiedLink(true);
+                      window.setTimeout(() => setCopiedLink(false), 2000);
+                    } catch {
+                      // ignore clipboard restriction
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white cursor-pointer shrink-0"
+                >
+                  {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedLink ? 'Đã sao chép link vào lớp' : 'Sao chép link lớp'}</span>
+                </button>
+              </div>
+
+              {/* Warning + 1-click reset if class already has older submissions for this lesson */}
+              {existingClassLessonSubs.length > 0 && (
+                <div className="bg-amber-500/15 border border-amber-400/30 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-xs sm:text-sm text-amber-200">
+                    {lang === 'vi'
+                      ? `Lớp ${selectedClassId} hiện đang có ${existingClassLessonSubs.length} câu trả lời cũ ở bài này. Nếu muốn thi lại mới hoàn toàn từ Câu 1, hãy bấm nút Đặt lại điểm cũ.`
+                      : `Class ${selectedClassId} already has ${existingClassLessonSubs.length} prior submissions for this lesson.`}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={resettingOld}
+                    onClick={handleResetOldSubmissions}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    <RotateCcw className={`w-3.5 h-3.5 ${resettingOld ? 'animate-spin' : ''}`} />
+                    <span>
+                      {resettingOld
+                        ? 'Đang xóa điểm cũ...'
+                        : 'Đặt lại điểm cũ bài này (Thi mới)'}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
+                <p className="text-xs text-slate-400">
+                  {lang === 'vi'
+                    ? 'Mẹo chiếu bảng: Bấm phím Space hoặc Mũi tên phải (→) để chuyển nhanh giữa các bước.'
+                    : 'Projector tip: Press Space or Right Arrow (→) to advance steps.'}
+                </p>
+                <button
+                  type="button"
+                  disabled={!selectedClassId || lesson.questions.length === 0}
+                  onClick={() => handleStartQuestion(0)}
+                  className="inline-flex items-center gap-2.5 px-7 py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-base sm:text-lg font-extrabold shadow-lg disabled:opacity-50 cursor-pointer transition-transform active:scale-[0.98]"
+                >
+                  <Play className="w-5 h-5 fill-current" />
+                  <span>
+                    {lang === 'vi'
+                      ? `Bắt đầu Câu 1 / ${lesson.questions.length}`
+                      : `Start Question 1 / ${lesson.questions.length}`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* PHASE 2 & 3: QUESTION + REVEAL */}
+        {(phase === 'question' || phase === 'reveal') && currentQuestion && (
+          <div className="max-w-6xl w-full mx-auto space-y-5">
+            {/* Timer & Live Submission Counter Strip */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
+              <div className="sm:col-span-8 bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs font-bold">
+                  <span className="text-sky-300">
+                    {currentComp ? `NL ${currentComp.id} · ${currentComp.nameVi}` : `Câu ${questionIndex + 1}`}
+                  </span>
+                  <span
+                    className={`tabular-nums text-base font-black ${
+                      phase === 'reveal'
+                        ? 'text-emerald-400'
+                        : remainingSec <= 5
+                          ? 'text-rose-400 animate-pulse'
+                          : remainingSec <= 10
+                            ? 'text-amber-400'
+                            : 'text-white'
+                    }`}
+                  >
+                    {phase === 'reveal'
+                      ? lang === 'vi'
+                        ? 'ĐÃ CHỐT ĐÁP ÁN'
+                        : 'ANSWER REVEALED'
+                      : `${remainingSec}s`}
+                  </span>
+                </div>
+                <div className="h-3 w-full bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 rounded-full ${
+                      phase === 'reveal'
+                        ? 'bg-emerald-500'
+                        : remainingSec <= 5
+                          ? 'bg-rose-500'
+                          : remainingSec <= 10
+                            ? 'bg-amber-400'
+                            : 'bg-sky-500'
+                    }`}
+                    style={{ width: phase === 'reveal' ? '100%' : `${timerPercent}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="sm:col-span-4 bg-slate-900 border border-slate-800 rounded-2xl p-4 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    {lang === 'vi' ? 'Nhóm đã trả lời' : 'Teams Answered'}
+                  </p>
+                  <p className="text-2xl sm:text-3xl font-black text-white tabular-nums">
+                    {questionStats.totalAnswered}
+                    <span className="text-sm font-semibold text-slate-400 ml-1">
+                      {lang === 'vi' ? 'nhóm' : 'teams'}
+                    </span>
+                  </p>
+                </div>
+                {phase === 'reveal' ? (
+                  <div className="text-right">
+                    <p className="text-[11px] font-semibold text-emerald-300">
+                      {lang === 'vi' ? 'Trả lời đúng' : 'Correct'}
+                    </p>
+                    <p className="text-xl font-black text-emerald-400 tabular-nums">
+                      {questionStats.correctCount}/{questionStats.totalAnswered} ({questionStats.accuracyPercent}%)
+                    </p>
+                  </div>
+                ) : (
+                  <Users className="w-8 h-8 text-sky-400 shrink-0" />
+                )}
+              </div>
+            </div>
+
+            {/* Question Card (High contrast white card for projector legibility) */}
+            <div className="bg-white text-slate-900 rounded-3xl p-6 sm:p-8 shadow-xl space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="px-3 py-1 rounded-full bg-sky-100 text-sky-800 text-xs font-extrabold">
+                  {lang === 'vi'
+                    ? `CÂU ${questionIndex + 1} / ${lesson.questions.length}`
+                    : `QUESTION ${questionIndex + 1} / ${lesson.questions.length}`}
+                </span>
+                <span className="text-xs font-semibold text-slate-500">
+                  {currentQuestion.type === 'multiple_choice'
+                    ? 'Trắc nghiệm 1 đáp án'
+                    : currentQuestion.type === 'true_false'
+                      ? 'Đúng / Sai'
+                      : currentQuestion.type === 'true_false_multi'
+                        ? 'Nhiều mệnh đề Đúng / Sai'
+                        : currentQuestion.type === 'fill_blank'
+                          ? 'Điền từ khóa'
+                          : 'Tình huống ngắn'}
+                </span>
+              </div>
+
+              <h3 className="text-2xl sm:text-3xl lg:text-4xl font-extrabold text-slate-900 leading-snug">
+                {currentQuestion.questionText}
+              </h3>
+
+              {/* Answer Grid for multiple_choice & true_false */}
+              {(currentQuestion.type === 'multiple_choice' ||
+                currentQuestion.type === 'true_false') && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {(currentQuestion.type === 'true_false'
+                    ? currentQuestion.options && currentQuestion.options.length >= 2
+                      ? currentQuestion.options
+                      : ['Đúng', 'Sai']
+                    : currentQuestion.options ?? []
+                  ).map((opt, idx) => {
+                    const style = OPTION_STYLES[idx % OPTION_STYLES.length];
+                    const stat = questionStats.optionStats[idx];
+                    const isCorrectOpt = Boolean(stat?.isCorrectOption);
+                    const dimmed = phase === 'reveal' && !isCorrectOpt;
+
+                    return (
+                      <div
+                        key={`${idx}-${opt}`}
+                        className={`relative rounded-2xl p-5 transition-all ${
+                          phase === 'reveal' && isCorrectOpt
+                            ? 'bg-emerald-600 text-white ring-4 ring-emerald-300 shadow-lg scale-[1.01]'
+                            : dimmed
+                              ? 'bg-slate-100 text-slate-400 border border-slate-200 opacity-70'
+                              : `${style.bg} text-white shadow-md`
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex items-start gap-3.5">
+                            <span
+                              className={`w-10 h-10 rounded-xl flex items-center justify-center text-lg font-black shrink-0 ${
+                                dimmed ? 'bg-slate-200 text-slate-500' : 'bg-black/20 text-white'
+                              }`}
+                            >
+                              {style.shape}
+                            </span>
+                            <div className="space-y-1">
+                              <span className="text-xs font-bold uppercase opacity-80">
+                                {currentQuestion.type === 'true_false' ? '' : `Đáp án ${style.letter}`}
+                              </span>
+                              <p className="text-lg sm:text-xl font-bold leading-snug">{opt}</p>
+                            </div>
+                          </div>
+                          {phase === 'reveal' && isCorrectOpt && (
+                            <CheckCircle2 className="w-7 h-7 text-white shrink-0" />
+                          )}
+                        </div>
+
+                        {phase === 'reveal' && stat && (
+                          <div className="mt-4 space-y-1">
+                            <div className="flex items-center justify-between text-xs font-bold">
+                              <span>
+                                {stat.count} {lang === 'vi' ? 'nhóm chọn' : 'teams'}
+                              </span>
+                              <span className="tabular-nums">{stat.percent}%</span>
+                            </div>
+                            <div className="h-2.5 w-full rounded-full bg-black/20 overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${isCorrectOpt ? 'bg-white' : 'bg-slate-400'}`}
+                                style={{ width: `${stat.percent}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* True/False Multi statements */}
+              {currentQuestion.type === 'true_false_multi' && (
+                <div className="space-y-3">
+                  {(currentQuestion.options ?? []).map((stmt, idx) => (
+                    <div
+                      key={idx}
+                      className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex items-center gap-3 text-base sm:text-lg font-semibold text-slate-800"
+                    >
+                      <span className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center text-sm font-black shrink-0">
+                        {String.fromCharCode(97 + idx)})
+                      </span>
+                      <span>{stmt}</span>
+                    </div>
+                  ))}
+                  {phase === 'reveal' && currentQuestion.correctAnswer && (
+                    <div className="p-4 rounded-2xl bg-emerald-50 border-2 border-emerald-400 text-emerald-950 font-bold text-lg">
+                      {lang === 'vi' ? 'Đáp án chuẩn: ' : 'Correct Key: '}
+                      <span className="font-mono">{currentQuestion.correctAnswer}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Fill-blank / Short-answer prompt */}
+              {(currentQuestion.type === 'fill_blank' ||
+                currentQuestion.type === 'short_answer') && (
+                <div className="space-y-3">
+                  {phase === 'question' ? (
+                    <div className="p-5 rounded-2xl bg-sky-50 border border-sky-200 text-sky-900 text-base sm:text-lg font-semibold">
+                      {lang === 'vi'
+                        ? 'Các nhóm hãy nhập câu trả lời trực tiếp trên máy tính bảng của mình!'
+                        : 'Teams: type and submit your answer on your tablet!'}
+                    </div>
+                  ) : (
+                    <div className="p-5 rounded-2xl bg-emerald-50 border-2 border-emerald-400 space-y-1">
+                      <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-700">
+                        {lang === 'vi' ? 'Đáp án chuẩn' : 'Correct Answer'}
+                      </p>
+                      <p className="text-xl sm:text-2xl font-extrabold text-emerald-950">
+                        {currentQuestion.correctAnswer || '—'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Explanation callout on Reveal */}
+              {phase === 'reveal' && currentQuestion.explanation && (
+                <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-sky-950 text-sm sm:text-base">
+                  <span className="font-extrabold">
+                    {lang === 'vi' ? 'Giải thích nhanh: ' : 'Explanation: '}
+                  </span>
+                  <span>{currentQuestion.explanation}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Live teams answered chips */}
+            {questionStats.teams.length > 0 && (
+              <div className="bg-slate-900/90 border border-slate-800 rounded-2xl px-4 py-3 flex flex-wrap items-center gap-2">
+                <span className="text-xs font-bold text-slate-400 mr-1">
+                  {lang === 'vi' ? 'Đã nộp:' : 'Submitted:'}
+                </span>
+                {questionStats.teams.map((t) => (
+                  <span
+                    key={t.groupId}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold tabular-nums ${
+                      phase === 'reveal'
+                        ? t.isCorrect
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                          : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                        : 'bg-sky-500/20 text-sky-200 border border-sky-500/30'
+                    }`}
+                  >
+                    <span>{t.groupId}</span>
+                    {phase === 'reveal' && (
+                      <span>{t.isCorrect ? `+${t.totalPoints}đ` : '0đ'}</span>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {/* Teacher Action Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex items-center gap-2">
+                {phase === 'question' && (
+                  <button
+                    type="button"
+                    onClick={handleAddExtraTime}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs sm:text-sm font-bold text-slate-200 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>+10 giây</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                {phase === 'question' ? (
+                  <button
+                    type="button"
+                    onClick={handleRevealAnswer}
+                    className="inline-flex items-center gap-2 px-6 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm sm:text-base font-extrabold shadow-lg cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-5 h-5" />
+                    <span>
+                      {lang === 'vi' ? 'Chốt câu & Hiện đáp án' : 'Lock & Reveal Answer'}
+                    </span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        isLastQuestion
+                          ? handleFinishSession()
+                          : handleStartQuestion(questionIndex + 1)
+                      }
+                      className="inline-flex items-center gap-1.5 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs sm:text-sm font-bold cursor-pointer"
+                    >
+                      <SkipForward className="w-4 h-4" />
+                      <span>
+                        {isLastQuestion
+                          ? lang === 'vi'
+                            ? 'Bỏ qua BXH · Vinh danh luôn'
+                            : 'Skip to Podium'
+                          : lang === 'vi'
+                            ? `Sang luôn Câu ${questionIndex + 2}`
+                            : `Skip to Q${questionIndex + 2}`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleShowLeaderboard}
+                      className="inline-flex items-center gap-2 px-6 py-3.5 rounded-2xl bg-sky-500 hover:bg-sky-400 text-white text-sm sm:text-base font-extrabold shadow-lg cursor-pointer"
+                    >
+                      <Trophy className="w-5 h-5" />
+                      <span>
+                        {lang === 'vi'
+                          ? `Xem Bảng Xếp Hạng sau Câu ${questionIndex + 1}`
+                          : `Show Standings After Q${questionIndex + 1}`}
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* PHASE 4: PER-QUESTION LEADERBOARD */}
+        {phase === 'leaderboard' && (
+          <div className="max-w-4xl w-full mx-auto space-y-6">
+            <div className="text-center space-y-2">
+              <p className="text-xs font-extrabold uppercase tracking-widest text-amber-400">
+                {lang === 'vi'
+                  ? `Cập nhật thứ hạng sau Câu ${questionIndex + 1} / ${lesson.questions.length}`
+                  : `Live Standings After Question ${questionIndex + 1} / ${lesson.questions.length}`}
+              </p>
+              <h2 className="text-3xl sm:text-4xl font-black text-white">
+                {lang === 'vi' ? 'Bảng Xếp Hạng Các Nhóm' : 'Team Leaderboard'}
+              </h2>
+            </div>
+
+            {standings.length === 0 ? (
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-10 text-center space-y-2">
+                <Trophy className="w-10 h-10 text-slate-500 mx-auto" />
+                <p className="text-base font-semibold text-slate-300">
+                  {lang === 'vi'
+                    ? 'Chưa có nhóm nào ghi điểm ở các câu vừa rồi.'
+                    : 'No teams have scored yet.'}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {standings.slice(0, 10).map((row) => {
+                  const maxScore = Math.max(1, standings[0]?.totalScore || 1);
+                  const barWidth = Math.max(6, Math.round((row.totalScore / maxScore) * 100));
+                  const medalStyle =
+                    row.rank === 1
+                      ? 'bg-amber-400 text-slate-950'
+                      : row.rank === 2
+                        ? 'bg-slate-200 text-slate-900'
+                        : row.rank === 3
+                          ? 'bg-orange-400 text-slate-950'
+                          : 'bg-slate-800 text-slate-300';
+
+                  return (
+                    <div
+                      key={row.groupId}
+                      className={`bg-slate-900 border rounded-2xl p-4 flex items-center gap-4 transition-all ${
+                        row.rank === 1
+                          ? 'border-amber-400/60 shadow-lg shadow-amber-500/10'
+                          : 'border-slate-800'
+                      }`}
+                    >
+                      <div
+                        className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg font-black shrink-0 tabular-nums ${medalStyle}`}
+                      >
+                        #{row.rank}
+                      </div>
+
+                      <div className="flex-1 min-w-0 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <p className="text-base sm:text-lg font-extrabold text-white truncate">
+                              {row.groupId}
+                            </p>
+                            {row.rankDelta > 0 && (
+                              <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-bold">
+                                <ArrowUp className="w-3 h-3" />+{row.rankDelta}
+                              </span>
+                            )}
+                            {row.rankDelta < 0 && (
+                              <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-xs font-bold">
+                                <ArrowDown className="w-3 h-3" />
+                                {Math.abs(row.rankDelta)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            {row.lastQuestionPoints > 0 ? (
+                              <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-extrabold tabular-nums">
+                                +{row.lastQuestionPoints}đ
+                              </span>
+                            ) : row.lastQuestionCorrect === false ? (
+                              <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 text-xs font-semibold">
+                                +0đ
+                              </span>
+                            ) : null}
+                            <span className="text-xl sm:text-2xl font-black text-white tabular-nums">
+                              {row.totalScore.toLocaleString('vi-VN')}
+                              <span className="text-xs font-semibold text-slate-400 ml-1">đ</span>
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-500 ${
+                              row.rank === 1
+                                ? 'bg-amber-400'
+                                : row.rank === 2
+                                  ? 'bg-sky-400'
+                                  : row.rank === 3
+                                    ? 'bg-orange-400'
+                                    : 'bg-emerald-500'
+                            }`}
+                            style={{ width: `${barWidth}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex justify-center pt-2">
+              {isLastQuestion ? (
+                <button
+                  type="button"
+                  onClick={handleFinishSession}
+                  className="inline-flex items-center gap-2.5 px-8 py-4 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-base sm:text-lg font-extrabold shadow-lg cursor-pointer"
+                >
+                  <Crown className="w-5 h-5" />
+                  <span>
+                    {lang === 'vi'
+                      ? 'Tổng kết & Vinh danh Chung cuộc'
+                      : 'Show Final Podium'}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleStartQuestion(questionIndex + 1)}
+                  className="inline-flex items-center gap-2.5 px-8 py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-base sm:text-lg font-extrabold shadow-lg cursor-pointer"
+                >
+                  <span>
+                    {lang === 'vi'
+                      ? `Sang Câu ${questionIndex + 2} / ${lesson.questions.length}`
+                      : `Next Question (${questionIndex + 2} / ${lesson.questions.length})`}
+                  </span>
+                  <ArrowRight className="w-5 h-5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* PHASE 5: FINAL PODIUM & FULL RANKINGS */}
+        {phase === 'finished' && (
+          <div className="max-w-5xl w-full mx-auto space-y-8">
+            <div className="text-center space-y-2">
+              <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-extrabold uppercase tracking-wider">
+                <Trophy className="w-4 h-4" />
+                <span>
+                  {lang === 'vi'
+                    ? `HOÀN THÀNH ${lesson.questions.length} CÂU HỎI · LỚP ${selectedClassId}`
+                    : `COMPLETED ${lesson.questions.length} QUESTIONS · ${selectedClassId}`}
+                </span>
+              </div>
+              <h2 className="text-3xl sm:text-5xl font-black text-white">
+                {lang === 'vi' ? 'Bục Vinh Danh Chung Cuộc' : 'Final Champions Podium'}
+              </h2>
+              <p className="text-sm text-slate-300">
+                {lang === 'vi'
+                  ? 'Tất cả máy tính bảng của học sinh đã hiển thị thứ hạng và tổng điểm chung cuộc của nhóm mình!'
+                  : 'Every student tablet is now displaying its team final rank and total score!'}
+              </p>
+            </div>
+
+            {/* Top 3 Podium */}
+            {standings.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end pt-2">
+                {/* #2 Silver */}
+                <div className="order-2 md:order-1">
+                  {standings[1] ? (
+                    <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 text-center space-y-2">
+                      <span className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-slate-200 text-slate-900 text-xl font-black mx-auto">
+                        #2
+                      </span>
+                      <p className="text-xs font-bold uppercase text-slate-300">Á Quân</p>
+                      <p className="text-lg font-extrabold text-white truncate">
+                        {standings[1].groupId}
+                      </p>
+                      <p className="text-3xl font-black text-sky-300 tabular-nums">
+                        {standings[1].totalScore.toLocaleString('vi-VN')}đ
+                      </p>
+                      <p className="text-xs text-slate-400 tabular-nums">
+                        Đúng {standings[1].correctCount}/{lesson.questions.length} câu ·{' '}
+                        {standings[1].accuracyPercent}%
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+
+                {/* #1 Gold */}
+                <div className="order-1 md:order-2">
+                  {standings[0] ? (
+                    <div className="bg-gradient-to-b from-amber-400/25 to-slate-900 border-2 border-amber-400 rounded-3xl p-7 text-center space-y-2.5 shadow-2xl shadow-amber-500/15">
+                      <Crown className="w-10 h-10 text-amber-300 mx-auto" />
+                      <span className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-amber-400 text-slate-950 text-xs font-black uppercase">
+                        Quán Quân · Hạng 1
+                      </span>
+                      <p className="text-xl sm:text-2xl font-black text-white truncate">
+                        {standings[0].groupId}
+                      </p>
+                      <p className="text-4xl font-black text-amber-300 tabular-nums">
+                        {standings[0].totalScore.toLocaleString('vi-VN')}đ
+                      </p>
+                      <p className="text-xs font-semibold text-amber-100 tabular-nums">
+                        Đúng {standings[0].correctCount}/{lesson.questions.length} câu ·{' '}
+                        {standings[0].accuracyPercent}%
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+
+                {/* #3 Bronze */}
+                <div className="order-3">
+                  {standings[2] ? (
+                    <div className="bg-slate-900 border border-orange-500/40 rounded-3xl p-6 text-center space-y-2">
+                      <span className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-orange-400 text-slate-950 text-xl font-black mx-auto">
+                        #3
+                      </span>
+                      <p className="text-xs font-bold uppercase text-orange-300">Hạng Ba</p>
+                      <p className="text-lg font-extrabold text-white truncate">
+                        {standings[2].groupId}
+                      </p>
+                      <p className="text-3xl font-black text-orange-300 tabular-nums">
+                        {standings[2].totalScore.toLocaleString('vi-VN')}đ
+                      </p>
+                      <p className="text-xs text-slate-400 tabular-nums">
+                        Đúng {standings[2].correctCount}/{lesson.questions.length} câu ·{' '}
+                        {standings[2].accuracyPercent}%
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            )}
+
+            {/* Full Standings Table */}
+            {standings.length > 0 && (
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-slate-200 flex items-center gap-2">
+                    <Award className="w-4 h-4 text-amber-400" />
+                    <span>
+                      {lang === 'vi'
+                        ? `Bảng tổng sắp đầy đủ (${standings.length} nhóm)`
+                        : `Full Final Standings (${standings.length} teams)`}
+                    </span>
+                  </h3>
+                </div>
+                <div className="divide-y divide-slate-800">
+                  {standings.map((row) => (
+                    <div
+                      key={row.groupId}
+                      className="px-5 py-3 flex items-center justify-between gap-4 text-sm"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="w-8 text-center font-black text-slate-300 tabular-nums">
+                          #{row.rank}
+                        </span>
+                        <span className="font-bold text-white truncate">{row.groupId}</span>
+                      </div>
+                      <div className="flex items-center gap-5 shrink-0 tabular-nums">
+                        <span className="text-xs text-slate-400 hidden sm:inline">
+                          {row.correctCount}/{lesson.questions.length} đúng ({row.accuracyPercent}%)
+                        </span>
+                        <span className="text-xs text-slate-400 hidden sm:inline">
+                          {(row.avgElapsedMs / 1000).toFixed(1)}s/câu
+                        </span>
+                        <span className="text-base font-black text-emerald-400">
+                          {row.totalScore.toLocaleString('vi-VN')}đ
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={handleClosePresenter}
+                className="inline-flex items-center gap-2 px-8 py-4 rounded-2xl bg-sky-500 hover:bg-sky-400 text-white text-base font-extrabold shadow-lg cursor-pointer"
+              >
+                <span>
+                  {lang === 'vi'
+                    ? 'Kết thúc trình chiếu & Trở về Cổng Giáo Viên'
+                    : 'End Live Presentation & Return'}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

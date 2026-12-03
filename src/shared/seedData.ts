@@ -5,9 +5,11 @@ import {
   ClassRoom,
   LearnerProfile,
   Lesson,
+  LiveQuizSession,
   PushNotification,
   TeacherAward,
 } from './types';
+import type { TenGroupArenaStoreRecord } from './tenGroupArena';
 import { formatGroupId } from './scoring';
 
 export const PRIMARY_ADMIN_EMAIL = 'huynh.nhu.y1601@gmail.com';
@@ -52,6 +54,8 @@ export interface StoreData {
   learnerProfiles?: LearnerProfile[];
   assessmentAttempts?: AssessmentSessionAttempt[];
   teacherAwards?: TeacherAward[];
+  liveSessions?: Record<string, LiveQuizSession>;
+  tenGroupArenas?: Record<string, TenGroupArenaStoreRecord>;
   syncMeta?: SyncLedgerMeta;
 }
 
@@ -69,6 +73,8 @@ export function createEmptyStore(): StoreData {
     learnerProfiles: [],
     assessmentAttempts: [],
     teacherAwards: [],
+    liveSessions: {},
+    tenGroupArenas: {},
   };
 }
 

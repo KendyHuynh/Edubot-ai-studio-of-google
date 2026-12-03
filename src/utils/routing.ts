@@ -5,6 +5,7 @@ export type AppPortal = 'student' | 'teacher';
 export interface ParsedEntryParams {
   portal: AppPortal;
   experienceMode: StudentExperienceMode | null;
+  tenGroupArenaMode: boolean;
   classId: string | null;
   tabletNumber: number | null;
   autostart: boolean;
@@ -53,10 +54,16 @@ export function parseEntryParams(
     hash.startsWith('#/tu-danh-gia') ||
     hash.startsWith('#/home');
 
-  // If teacher sent a class/tablet join link, enforce classroom focus mode
+  const tenGroupArenaMode =
+    portal === 'student' &&
+    (roleParam === 'arena10' ||
+      roleParam === '10-groups' ||
+      hash.startsWith('#/arena10'));
+
+  // If teacher sent a class/tablet join link or arena10 link, enforce classroom focus mode
   let experienceMode: StudentExperienceMode | null = null;
   if (portal === 'student') {
-    if (classId || tabletNumber) {
+    if (classId || tabletNumber || tenGroupArenaMode) {
       experienceMode = 'classroom';
     } else if (
       isHomePath ||
@@ -70,7 +77,15 @@ export function parseEntryParams(
     }
   }
 
-  return { portal, experienceMode, classId, tabletNumber, autostart, workspaceCode };
+  return {
+    portal,
+    experienceMode,
+    tenGroupArenaMode,
+    classId,
+    tabletNumber,
+    autostart,
+    workspaceCode,
+  };
 }
 
 /**
@@ -125,6 +140,25 @@ export function buildStudentJoinUrl(
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const params = new URLSearchParams();
   params.set('class', classId.trim().toUpperCase());
+  if (tabletNumber && tabletNumber >= 1 && tabletNumber <= 10) {
+    params.set('tablet', String(tabletNumber));
+  }
+  if (workspaceCode && /^[A-Za-z0-9_-]{2,64}$/.test(workspaceCode.trim())) {
+    params.set('ws', workspaceCode.trim());
+  }
+  return `${cleanBase}/?${params.toString()}`;
+}
+
+export function buildTenGroupArenaUrl(
+  baseUrl: string,
+  classId: string,
+  tabletNumber?: number,
+  workspaceCode?: string | null,
+): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const params = new URLSearchParams();
+  params.set('class', classId.trim().toUpperCase());
+  params.set('mode', 'arena10');
   if (tabletNumber && tabletNumber >= 1 && tabletNumber <= 10) {
     params.set('tablet', String(tabletNumber));
   }

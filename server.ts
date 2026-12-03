@@ -18,10 +18,24 @@ import {
   sanitizeStoreRemoveDemoArtifacts,
 } from './src/utils/firestoreHelpers';
 import {
+  fetchLiveQuizSessionViaRest,
   fetchPublicSubmissionsViaRest,
   fetchPublicWorkspaceSnapshot,
   writePublicSubmissionViaRest,
 } from './src/utils/publicFirestoreRest';
+import {
+  fetchTenGroupArenaSubmissionsViaRest,
+  fetchTenGroupArenaViaRest,
+  writeTenGroupArenaSubmissionViaRest,
+} from './src/utils/tenGroupArenaRest';
+import {
+  applyTenGroupArenaControl,
+  buildTenGroupArenaPublicResponse,
+  gradeAndStoreTenGroupArenaAnswer,
+  TenGroupArenaControlPayload,
+  TenGroupArenaSubmitPayload,
+} from './src/shared/tenGroupArenaEngine';
+import { TenGroupArenaOfflineItem, TenGroupArenaRoundSubmission } from './src/shared/tenGroupArena';
 import { getCompetencyById } from './src/shared/competencies';
 import {
   AnswerEvaluation,
@@ -48,6 +62,7 @@ import {
   LearnerGradeBand,
   LearnerProfile,
   Lesson,
+  LiveQuizSession,
   OfflineQueueItem,
   PushNotification,
   Question,
@@ -827,6 +842,237 @@ async function startServer() {
             lessonsCount: saved.lessons.length,
           }
         : null,
+    });
+  });
+
+  // Public zero-login read of the active Teacher-Paced Live Session (Kahoot/Quizizz mode) for a class
+  app.get('/api/live-session', async (req, res) => {
+    const rawClassId = typeof req.query.classId === 'string' ? req.query.classId : '';
+    const normClassId = normalizeClassCode(rawClassId);
+    if (!normClassId) {
+      res.json({ session: null, submissions: [] });
+      return;
+    }
+    const store = loadStore();
+    const localSession = store.liveSessions?.[normClassId] ?? null;
+
+    // Also probe Cloud Firestore publicWorkspaces/LIVE-{classId} and pick whichever is fresher
+    let cloudSession: LiveQuizSession | null = null;
+    try {
+      const cfg = readFirebaseConfig();
+      if (cfg.projectId && cfg.firestoreDatabaseId && cfg.apiKey) {
+        cloudSession = await fetchLiveQuizSessionViaRest(cfg, normClassId);
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    let resolved: LiveQuizSession | null = localSession;
+    if (cloudSession) {
+      const cloudTs = Date.parse(cloudSession.updatedAt || '') || 0;
+      const localTs = Date.parse(localSession?.updatedAt || '') || 0;
+      if (!localSession || cloudTs >= localTs) {
+        resolved = cloudSession;
+        store.liveSessions = { ...(store.liveSessions ?? {}), [normClassId]: cloudSession };
+        saveStore(store);
+      }
+    }
+
+    const activeSession = resolved && resolved.active ? resolved : null;
+    const submissions = activeSession
+      ? store.submissions.filter(
+          (s) =>
+            normalizeClassCode(s.classId) === normClassId &&
+            s.lessonId === activeSession.lessonId,
+        )
+      : [];
+
+    res.json({ session: activeSession, submissions });
+  });
+
+  // Teacher-authenticated control endpoint to start, advance, reveal, rank, or end a Live Session
+  app.post('/api/live-session', requireTeacherAuth, (req, res) => {
+    const payload = req.body as Partial<LiveQuizSession>;
+    const normClassId = normalizeClassCode(payload.classId || '');
+    if (!normClassId || !payload.lessonId) {
+      res.status(400).json({ error: 'Thiếu mã lớp hoặc mã bài học cho phiên trình chiếu trực tiếp.' });
+      return;
+    }
+    const store = loadStore();
+    const lesson = store.lessons.find((l) => l.id === payload.lessonId);
+    const totalQuestions = Math.max(
+      1,
+      Number(payload.totalQuestions) || lesson?.questions.length || 1,
+    );
+    const nextSession: LiveQuizSession = {
+      sessionId: String(payload.sessionId || `live-${Date.now()}`).slice(0, 80),
+      classId: normClassId,
+      lessonId: String(payload.lessonId),
+      lessonTitle: String(payload.lessonTitle || lesson?.title || 'Bài học trực tiếp').slice(0, 240),
+      hostName: String(payload.hostName || 'Giáo viên').slice(0, 120),
+      workspaceId: String(payload.workspaceId || activePublicWorkspaceId || DEFAULT_PUBLIC_WORKSPACE_ID),
+      phase:
+        payload.phase === 'lobby' ||
+        payload.phase === 'question' ||
+        payload.phase === 'reveal' ||
+        payload.phase === 'leaderboard' ||
+        payload.phase === 'finished'
+          ? payload.phase
+          : 'lobby',
+      currentQuestionIndex: Math.max(
+        0,
+        Math.min(totalQuestions - 1, Math.round(Number(payload.currentQuestionIndex) || 0)),
+      ),
+      totalQuestions,
+      questionDurationSec: Math.max(
+        10,
+        Math.min(180, Math.round(Number(payload.questionDurationSec) || 30)),
+      ),
+      questionStartedAt: String(payload.questionStartedAt || new Date().toISOString()),
+      active: payload.active !== false,
+      updatedAt: new Date().toISOString(),
+    };
+    store.liveSessions = { ...(store.liveSessions ?? {}), [normClassId]: nextSession };
+    saveStore(store);
+    res.json({ ok: true, session: nextSession });
+  });
+
+  // =========================================================================
+  // ISOLATED MODE: ĐẤU TRƯỜNG 10 MÁY TÍNH BẢNG (10 NHÓM)
+  // Strictly isolated in `store.tenGroupArenas` & `publicWorkspaces/ARENA10-{CLASS}`.
+  // Never writes to or deletes `store.submissions`, `store.activityLogs`, or `store.liveSessions`.
+  // =========================================================================
+
+  // Public zero-login read of Ten-Group Arena state & isolated submissions for a class
+  app.get('/api/ten-group-arena', async (req, res) => {
+    const rawClassId = typeof req.query.classId === 'string' ? req.query.classId : '';
+    const normClassId = normalizeClassCode(rawClassId);
+    if (!normClassId) {
+      res.json({ arena: null, submissions: [], revealedAnswer: null });
+      return;
+    }
+
+    const store = loadStore();
+    let remoteArena = null;
+    let remoteSubs: TenGroupArenaRoundSubmission[] = [];
+    try {
+      const cfg = readFirebaseConfig();
+      if (cfg.projectId && cfg.firestoreDatabaseId && cfg.apiKey) {
+        const [a, s] = await Promise.all([
+          fetchTenGroupArenaViaRest(cfg, normClassId),
+          fetchTenGroupArenaSubmissionsViaRest(cfg, normClassId),
+        ]);
+        remoteArena = a;
+        if (s.ok) remoteSubs = s.submissions;
+      }
+    } catch {
+      // Non-fatal: local store remains authoritative when offline
+    }
+
+    const result = buildTenGroupArenaPublicResponse(store, normClassId, remoteArena, remoteSubs);
+    if (remoteArena || remoteSubs.length > 0) {
+      saveStore(store);
+    }
+    res.json(result);
+  });
+
+  // Teacher-authenticated control endpoint: open / update / reset_tablet / reset_arena / close
+  app.post('/api/ten-group-arena/control', requireTeacherAuth, (req, res) => {
+    const payload = req.body as TenGroupArenaControlPayload;
+    const store = loadStore();
+    const outcome = applyTenGroupArenaControl(store, payload);
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    saveStore(store);
+    res.json({
+      ok: true,
+      arena: outcome.record.state,
+      submissions: outcome.record.submissions,
+    });
+  });
+
+  // Public zero-login submission for Ten-Group Arena (strictly isolated from store.submissions)
+  app.post('/api/ten-group-arena/submit', (req, res) => {
+    const payload = req.body as TenGroupArenaSubmitPayload;
+    const store = loadStore();
+    const outcome = gradeAndStoreTenGroupArenaAnswer(store, payload, false);
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    saveStore(store);
+
+    // Fire-and-forget cloud backup strictly under publicWorkspaces/ARENA10-{CLASS}/submissions
+    try {
+      const cfg = readFirebaseConfig();
+      if (cfg.projectId && cfg.firestoreDatabaseId && cfg.apiKey) {
+        void writeTenGroupArenaSubmissionViaRest(cfg, outcome.submission.classId, outcome.submission);
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    res.json({
+      ok: true,
+      alreadySubmitted: outcome.alreadySubmitted,
+      submission: outcome.submission,
+    });
+  });
+
+  // Public zero-login offline queue replay for Ten-Group Arena
+  app.post('/api/ten-group-arena/sync-offline', (req, res) => {
+    const body = req.body as { items?: TenGroupArenaOfflineItem[]; lang?: Language };
+    const items = Array.isArray(body?.items) ? body.items : [];
+    const lang: Language = body?.lang === 'en' ? 'en' : 'vi';
+    const store = loadStore();
+    const syncedLocalIds: string[] = [];
+    const submissions: TenGroupArenaRoundSubmission[] = [];
+
+    for (const item of items) {
+      const outcome = gradeAndStoreTenGroupArenaAnswer(
+        store,
+        {
+          arenaId: item.arenaId,
+          classId: item.classId,
+          tabletNumber: item.tabletNumber,
+          tabletResetVersion: item.tabletResetVersion,
+          groupName: item.groupName,
+          lessonId: item.lessonId,
+          questionId: item.questionId,
+          userAnswer: item.userAnswer,
+          elapsedMs: item.elapsedMs,
+          lang,
+          submittedAt: item.submittedAt,
+        },
+        true,
+      );
+      if (outcome.ok) {
+        syncedLocalIds.push(item.localId);
+        submissions.push(outcome.submission);
+      }
+    }
+
+    if (submissions.length > 0) {
+      saveStore(store);
+      try {
+        const cfg = readFirebaseConfig();
+        if (cfg.projectId && cfg.firestoreDatabaseId && cfg.apiKey) {
+          for (const sub of submissions) {
+            void writeTenGroupArenaSubmissionViaRest(cfg, sub.classId, sub);
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    res.json({
+      ok: true,
+      syncedCount: syncedLocalIds.length,
+      syncedLocalIds,
+      submissions,
     });
   });
 

@@ -2070,6 +2070,376 @@ test('localStoreApi allows teacher to delete single or bulk submissions to unloc
   );
 });
 
+test('localStoreApi enforces teacher auth on POST /api/live-session and serves active live session + submissions to zero-login students', async () => {
+  await withMockFetch(
+    () => new Response(JSON.stringify({}), { status: 404 }),
+    async () => {
+      resetLocalHydrationCache();
+      const storage = createMemoryStorage();
+
+      // 1) Unauthenticated student CANNOT control live session (401)
+      const unauthRes = await handleLocalApi(
+        '/api/live-session',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'LOP-9-5',
+            lessonId: 'lesson-live-1',
+            phase: 'question',
+            currentQuestionIndex: 0,
+            totalQuestions: 15,
+            active: true,
+          }),
+        },
+        storage,
+      );
+      assert.equal(unauthRes.status, 401);
+
+      // 2) Authenticated teacher starts live session at Q1 (index 0)
+      const token = await seedAuthenticatedTeacherToken(storage);
+      const startRes = await handleLocalApi(
+        '/api/live-session',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({
+            sessionId: 'live-e2e-1',
+            classId: 'LOP-9-5',
+            lessonId: 'lesson-live-1',
+            lessonTitle: 'Bài 9.1 Trực tiếp',
+            phase: 'question',
+            currentQuestionIndex: 0,
+            totalQuestions: 15,
+            questionDurationSec: 30,
+            active: true,
+          }),
+        },
+        storage,
+      );
+      assert.equal(startRes.ok, true);
+
+      // 3) Zero-login student reads GET /api/live-session?classId=LOP-9-5 and sees Q1 active
+      const readQ1 = await handleLocalApi(
+        '/api/live-session?classId=LOP-9-5',
+        { method: 'GET' },
+        storage,
+      );
+      assert.equal(readQ1.ok, true);
+      const q1Data = readQ1.data as { session: { phase: string; currentQuestionIndex: number; totalQuestions: number } | null };
+      assert.equal(q1Data.session?.phase, 'question');
+      assert.equal(q1Data.session?.currentQuestionIndex, 0);
+      assert.equal(q1Data.session?.totalQuestions, 15);
+
+      // 4) Teacher advances to leaderboard, then ends session -> student gets null
+      const lbRes = await handleLocalApi(
+        '/api/live-session',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({
+            sessionId: 'live-e2e-1',
+            classId: 'LOP-9-5',
+            lessonId: 'lesson-live-1',
+            phase: 'leaderboard',
+            currentQuestionIndex: 0,
+            totalQuestions: 15,
+            active: true,
+          }),
+        },
+        storage,
+      );
+      assert.equal(lbRes.ok, true);
+
+      const readLb = await handleLocalApi('/api/live-session?classId=LOP-9-5', { method: 'GET' }, storage);
+      assert.equal((readLb.data as { session: { phase: string } | null }).session?.phase, 'leaderboard');
+
+      const endRes = await handleLocalApi(
+        '/api/live-session',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({
+            sessionId: 'live-e2e-1',
+            classId: 'LOP-9-5',
+            lessonId: 'lesson-live-1',
+            phase: 'finished',
+            currentQuestionIndex: 14,
+            totalQuestions: 15,
+            active: false,
+          }),
+        },
+        storage,
+      );
+      assert.equal(endRes.ok, true);
+
+      const readAfterEnd = await handleLocalApi('/api/live-session?classId=LOP-9-5', { method: 'GET' }, storage);
+      assert.equal((readAfterEnd.data as { session: unknown }).session, null);
+    },
+  );
+});
+
+test('Ten-Group Arena endpoints enforce teacher auth, strict answer hiding during playing, per-tablet reset, offline sync, and 100% isolation from regular submissions/logs', async () => {
+  await withMockFetch(
+    () => new Response(JSON.stringify({}), { status: 404 }),
+    async () => {
+      resetLocalHydrationCache();
+      const storage = createMemoryStorage();
+      const token = await seedAuthenticatedTeacherToken(storage, 'ArenaSecret#10');
+
+      // Seed 1 real class + 1 lesson via /api/workspace/import
+      const lessonId = 'lesson-arena10-9-5';
+      const importRes = await handleLocalApi(
+        '/api/workspace/import',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({
+            classes: [
+              {
+                id: 'LOP-9-5',
+                name: 'Lớp 9/5',
+                grade: 'Khối 9',
+                teacherName: 'Cô Ý',
+                createdAt: new Date().toISOString(),
+              },
+            ],
+            lessons: [
+              {
+                id: lessonId,
+                title: 'An toàn số lớp 9/5',
+                topic: 'An toàn thông tin',
+                sourceFileName: 'an-toan-so.txt',
+                summary: 'Bài học lớp 9/5',
+                assignedClassIds: ['LOP-9-5'],
+                createdAt: new Date().toISOString(),
+                questions: [
+                  {
+                    id: 'a10-q1',
+                    type: 'multiple_choice',
+                    questionText: 'Nên bật lớp bảo vệ nào cho tài khoản học tập?',
+                    options: ['Xác thực 2 lớp (2FA)', 'Dùng mật khẩu 123456'],
+                    aiSearchKeywordHint: '2fa',
+                    correctAnswer: 'Xác thực 2 lớp (2FA)',
+                    competencyId: '4.1',
+                    explanation: '2FA giúp bảo vệ tài khoản ngay cả khi lộ mật khẩu.',
+                  },
+                  {
+                    id: 'a10-q2',
+                    type: 'true_false',
+                    questionText: 'Chia sẻ mã OTP cho người lạ là an toàn.',
+                    options: ['Đúng', 'Sai'],
+                    aiSearchKeywordHint: 'otp',
+                    correctAnswer: 'Sai',
+                    competencyId: '4.2',
+                    explanation: 'Không bao giờ chia sẻ mã OTP.',
+                  },
+                ],
+              },
+            ],
+          }),
+        },
+        storage,
+      );
+      assert.equal(importRes.ok, true);
+
+      // Record a regular classroom submission BEFORE Arena starts
+      const regSubmit = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'LOP-9-5',
+            tabletNumber: 1,
+            groupName: 'Sao Xanh',
+            lessonId,
+            questionId: 'a10-q1',
+            userAnswer: 'Xác thực 2 lớp (2FA)',
+            elapsedMs: 6000,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(regSubmit.ok, true);
+      const beforeBoot = (
+        await handleLocalApi('/api/bootstrap?classId=LOP-9-5&role=teacher', { method: 'GET', authToken: token }, storage)
+      ).data as { submissionsCount: number; activityLogs: unknown[] };
+      const initialRegularSubsCount = beforeBoot.submissionsCount;
+      const initialLogsCount = beforeBoot.activityLogs.length;
+
+      // 1) Unauthenticated control MUST return 401
+      const unauthCtrl = await handleLocalApi(
+        '/api/ten-group-arena/control',
+        {
+          method: 'POST',
+          body: JSON.stringify({ action: 'open', classId: 'LOP-9-5', lessonId }),
+        },
+        storage,
+      );
+      assert.equal(unauthCtrl.ok, false);
+      assert.equal(unauthCtrl.status, 401);
+
+      // 2) Teacher opens Arena & starts playing Q1
+      const openRes = await handleLocalApi(
+        '/api/ten-group-arena/control',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({
+            action: 'open',
+            classId: 'LOP-9-5',
+            lessonId,
+            phase: 'playing',
+            currentQuestionIndex: 0,
+            stageSize: 3,
+            questionDurationSec: 25,
+          }),
+        },
+        storage,
+      );
+      assert.equal(openRes.ok, true);
+      const arenaId = (openRes.data as { arena: { arenaId: string } }).arena.arenaId;
+
+      // 3) Student read during 'playing' MUST hide revealedAnswer!
+      const playingRead = (
+        await handleLocalApi('/api/ten-group-arena?classId=LOP-9-5', { method: 'GET' }, storage)
+      ).data as { arena: { phase: string }; revealedAnswer: unknown };
+      assert.equal(playingRead.arena.phase, 'playing');
+      assert.equal(playingRead.revealedAnswer, null);
+
+      // 4) Tablet 01 & Tablet 02 submit in Arena
+      const subT1 = await handleLocalApi(
+        '/api/ten-group-arena/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            arenaId,
+            classId: 'LOP-9-5',
+            tabletNumber: 1,
+            groupName: 'Sao Xanh',
+            lessonId,
+            questionId: 'a10-q1',
+            userAnswer: 'Dùng mật khẩu 123456',
+            elapsedMs: 5000,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(subT1.ok, true);
+      assert.equal((subT1.data as { submission: { isCorrect: boolean } }).submission.isCorrect, false);
+
+      const subT2 = await handleLocalApi(
+        '/api/ten-group-arena/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            arenaId,
+            classId: 'LOP-9-5',
+            tabletNumber: 2,
+            groupName: 'Tia Chớp',
+            lessonId,
+            questionId: 'a10-q1',
+            userAnswer: 'Xác thực 2 lớp (2FA)',
+            elapsedMs: 3200,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(subT2.ok, true);
+      assert.equal((subT2.data as { submission: { isCorrect: boolean } }).submission.isCorrect, true);
+
+      // 5) Teacher resets ONLY Tablet 01 -> Tablet 01 gets resetVersion 1 and can replay Q1 while Tablet 02 stays intact!
+      const resetT1 = await handleLocalApi(
+        '/api/ten-group-arena/control',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({ action: 'reset_tablet', classId: 'LOP-9-5', tabletNumber: 1 }),
+        },
+        storage,
+      );
+      assert.equal(resetT1.ok, true);
+      assert.equal(
+        (resetT1.data as { arena: { resetVersionByTablet: Record<string, number> } }).arena.resetVersionByTablet['1'],
+        1,
+      );
+
+      // Replay Tablet 01 via offline sync queue!
+      const syncRes = await handleLocalApi(
+        '/api/ten-group-arena/sync-offline',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            lang: 'vi',
+            items: [
+              {
+                localId: 'off-t1-replay',
+                arenaId,
+                classId: 'LOP-9-5',
+                tabletNumber: 1,
+                tabletResetVersion: 1,
+                groupId: 'Máy-01 · Sao Xanh',
+                groupName: 'Sao Xanh',
+                lessonId,
+                lessonTitle: 'An toàn số lớp 9/5',
+                questionId: 'a10-q1',
+                competencyId: '4.1',
+                userAnswer: 'Xác thực 2 lớp (2FA)',
+                elapsedMs: 4100,
+                submittedAt: new Date().toISOString(),
+              },
+            ],
+          }),
+        },
+        storage,
+      );
+      assert.equal(syncRes.ok, true);
+      assert.equal((syncRes.data as { syncedCount: number }).syncedCount, 1);
+
+      // 6) Teacher moves to round_reveal -> revealedAnswer now exposed!
+      await handleLocalApi(
+        '/api/ten-group-arena/control',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({
+            action: 'update',
+            classId: 'LOP-9-5',
+            phase: 'round_reveal',
+            currentQuestionIndex: 0,
+          }),
+        },
+        storage,
+      );
+      const revealRead = (
+        await handleLocalApi('/api/ten-group-arena?classId=LOP-9-5', { method: 'GET' }, storage)
+      ).data as { revealedAnswer: { correctAnswer: string } | null };
+      assert.equal(revealRead.revealedAnswer?.correctAnswer, 'Xác thực 2 lớp (2FA)');
+
+      // 7) Teacher resets entire Arena -> regular classroom submissions & activityLogs MUST be 100% untouched!
+      await handleLocalApi(
+        '/api/ten-group-arena/control',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({ action: 'reset_arena', classId: 'LOP-9-5', lessonId }),
+        },
+        storage,
+      );
+
+      const afterBoot = (
+        await handleLocalApi('/api/bootstrap?classId=LOP-9-5&role=teacher', { method: 'GET', authToken: token }, storage)
+      ).data as { submissionsCount: number; activityLogs: unknown[] };
+      assert.equal(afterBoot.submissionsCount, initialRegularSubsCount);
+      assert.equal(afterBoot.activityLogs.length, initialLogsCount);
+    },
+  );
+});
+
+
+
 
 
 

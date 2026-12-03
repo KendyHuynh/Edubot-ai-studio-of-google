@@ -2,7 +2,7 @@ import { CopyDict } from '../shared/i18n';
 import { Language, SessionIdentity } from '../shared/types';
 import { AppPortal } from '../utils/routing';
 
-export type ActiveTab = 'identity' | 'play' | 'self_assess' | 'honor' | 'teacher';
+export type ActiveTab = 'identity' | 'play' | 'arena10' | 'self_assess' | 'honor' | 'teacher';
 
 interface TopNavProps {
   portal: AppPortal;
@@ -35,6 +35,10 @@ export function TopNav({
   const studentNavItems: Array<{ id: ActiveTab; label: string }> = [
     { id: 'identity', label: copy.navIdentity },
     { id: 'play', label: copy.navPlay },
+    {
+      id: 'arena10',
+      label: lang === 'vi' ? '10 Nhóm · Chơi & Học' : '10-Group Arena',
+    },
     ...(showSelfAssessTab
       ? [
           {

@@ -5,6 +5,7 @@ import {
   Compass,
   Focus,
   Link2,
+  Radio,
   RotateCcw,
   Sparkles,
   Tablet,
@@ -20,7 +21,9 @@ interface IdentityGateProps {
   initialClassId?: string | null;
   initialTabletNumber?: number | null;
   isLockedStudentLink?: boolean;
+  preferTenGroupArena?: boolean;
   onConfirmSession: (session: SessionIdentity) => void;
+  onEnterTenGroupArena?: (session: SessionIdentity) => void;
   onClearSession: () => void;
   onSwitchToHomeAssessment?: () => void;
   copy: CopyDict;
@@ -47,7 +50,9 @@ export function IdentityGate({
   initialClassId,
   initialTabletNumber,
   isLockedStudentLink = false,
+  preferTenGroupArena = false,
   onConfirmSession,
+  onEnterTenGroupArena,
   onClearSession,
   onSwitchToHomeAssessment,
   copy,
@@ -103,8 +108,7 @@ export function IdentityGate({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const buildValidatedSession = (): SessionIdentity | null => {
     const cleanClass = selectedClassId.trim().toUpperCase();
     const cleanGroup = groupName.trim();
     if (!cleanClass) {
@@ -113,7 +117,7 @@ export function IdentityGate({
           ? 'Vui lòng chọn hoặc nhập Mã lớp học trước khi bắt đầu.'
           : 'Please select or enter a Class Code first.',
       );
-      return;
+      return null;
     }
     if (!cleanGroup) {
       setErrorMsg(
@@ -121,49 +125,106 @@ export function IdentityGate({
           ? 'Vui lòng nhập Tên nhóm của em trên máy tính bảng này.'
           : 'Please enter your Team / Group Name.',
       );
-      return;
+      return null;
     }
     setErrorMsg('');
-    onConfirmSession({
+    return {
       classId: cleanClass,
       tabletNumber,
       groupName: cleanGroup,
       groupId: formatGroupId(tabletNumber, cleanGroup),
-    });
+    };
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const built = buildValidatedSession();
+    if (!built) return;
+    if (preferTenGroupArena && onEnterTenGroupArena) {
+      onEnterTenGroupArena(built);
+    } else {
+      onConfirmSession(built);
+    }
+  };
+
+  const handleQuickEnterArena10 = () => {
+    const built = buildValidatedSession();
+    if (!built) return;
+    if (onEnterTenGroupArena) {
+      onEnterTenGroupArena(built);
+    } else {
+      onConfirmSession(built);
+    }
   };
 
   return (
     <section className="max-w-4xl mx-auto space-y-5">
       {/* Mode Choice Banner (Only shown when NOT opened from a teacher-locked classroom link) */}
       {!isLockedStudentLink && onSwitchToHomeAssessment && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
           <div className="p-4 rounded-2xl border-2 border-sky-600 bg-sky-50/60 flex items-start gap-3">
             <div className="w-10 h-10 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0">
               <Focus className="w-5 h-5" />
             </div>
             <div className="space-y-1">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <p className="text-sm font-bold text-slate-900">
                   {lang === 'vi'
-                    ? 'Trên Lớp Học · Chế độ Tập trung'
-                    : 'Classroom Focus Mode'}
+                    ? 'Trên Lớp · Tập trung'
+                    : 'Classroom Focus'}
                 </p>
                 <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-sky-600 text-white">
-                  {lang === 'vi' ? 'Đang chọn' : 'Active'}
+                  {lang === 'vi' ? 'Mặc định' : 'Default'}
                 </span>
               </div>
               <p className="text-xs text-slate-600 leading-relaxed">
                 {lang === 'vi'
-                  ? 'Vào đúng Lớp học và đúng Máy (01–10) để nhận thông báo trực tiếp và làm bài tập Thầy/Cô giao.'
-                  : 'Check into your exact Class & Tablet (01–10) for live teacher alerts and assigned class lessons.'}
+                  ? 'Làm bài nhóm tự chủ hoặc trình chiếu trực tiếp theo lớp & Máy (01–10).'
+                  : 'Self-paced group lessons or live teacher quiz by Class & Tablet (01–10).'}
               </p>
             </div>
           </div>
 
+          {onEnterTenGroupArena && (
+            <button
+              type="button"
+              onClick={handleQuickEnterArena10}
+              className={`text-left p-4 rounded-2xl border transition-all flex items-start justify-between gap-2.5 cursor-pointer ${
+                preferTenGroupArena
+                  ? 'border-2 border-teal-600 bg-teal-50/70'
+                  : 'border-teal-200 bg-white hover:border-teal-500 hover:bg-teal-50/40'
+              }`}
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-teal-600 text-white flex items-center justify-center shrink-0">
+                  <Radio className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <p className="text-sm font-bold text-slate-900">
+                      {lang === 'vi'
+                        ? 'Chế độ 10 Nhóm · Chơi & Học'
+                        : '10-Group Arena · Play & Learn'}
+                    </p>
+                    <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-teal-100 text-teal-800">
+                      {lang === 'vi' ? 'Mới' : 'New'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    {lang === 'vi'
+                      ? 'Đấu trường 10 máy tính bảng: chặng ngắn bấm giờ, luân phiên cầm máy, xếp hạng tức thì & Top 3!'
+                      : '10-tablet timed arena: short stages, teammate rotation, live rankings & Top 3 podium!'}
+                  </p>
+                </div>
+              </div>
+              <ArrowRight className="w-4 h-4 text-teal-700 shrink-0 mt-1" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onSwitchToHomeAssessment}
-            className="text-left p-4 rounded-2xl border border-emerald-200 bg-white hover:border-emerald-500 hover:bg-emerald-50/40 transition-all flex items-start justify-between gap-3 cursor-pointer"
+            className="text-left p-4 rounded-2xl border border-emerald-200 bg-white hover:border-emerald-500 hover:bg-emerald-50/40 transition-all flex items-start justify-between gap-2.5 cursor-pointer"
           >
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
@@ -173,15 +234,15 @@ export function IdentityGate({
                 <p className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
                   <span>
                     {lang === 'vi'
-                      ? 'Ở Nhà · Tự Đánh Giá 24 Năng Lực'
-                      : 'At Home · 24-Competency Self-Assessment'}
+                      ? 'Ở Nhà · Tự Đánh Giá 24 NL'
+                      : 'At Home · 24-Skill Check'}
                   </span>
                   <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
                 </p>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   {lang === 'vi'
-                    ? 'Bắt buộc đăng nhập Google để lưu tiến độ & tránh xem trước đề. Kho 96 → 144 bài tập mở khóa thêm khi lên cấp cao hơn!'
-                    : 'Google Sign-In required to save progress & keep questions fair. Unlock 96 → 144 progressive exercises as you level up!'}
+                    ? 'Đăng nhập Google để tự rèn luyện 24 năng lực số (144 bài tập mở khóa theo cấp).'
+                    : 'Google Sign-In to practice 24 digital competencies (144 progressive exercises).'}
                 </p>
               </div>
             </div>
@@ -406,15 +467,40 @@ export function IdentityGate({
               </span>
             )}
 
-            <button
-              type="submit"
-              className={`inline-flex items-center gap-2 px-6 font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-xl transition-colors cursor-pointer ${
-                uiMode === 'kid' ? 'py-3.5 text-base' : 'py-2.5 text-sm'
-              }`}
-            >
-              <span>{copy.startMissionBtn}</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {onEnterTenGroupArena && !preferTenGroupArena && (
+                <button
+                  type="button"
+                  onClick={handleQuickEnterArena10}
+                  className={`inline-flex items-center gap-2 px-5 font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-300 rounded-xl transition-colors cursor-pointer ${
+                    uiMode === 'kid' ? 'py-3.5 text-base' : 'py-2.5 text-sm'
+                  }`}
+                >
+                  <Radio className="w-4 h-4 text-teal-600" />
+                  <span>
+                    {lang === 'vi' ? 'Vào 10 Nhóm · Chơi & Học' : 'Enter 10-Group Arena'}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="submit"
+                className={`inline-flex items-center gap-2 px-6 font-semibold text-white rounded-xl transition-colors cursor-pointer ${
+                  preferTenGroupArena
+                    ? 'bg-teal-600 hover:bg-teal-700'
+                    : 'bg-sky-600 hover:bg-sky-700'
+                } ${uiMode === 'kid' ? 'py-3.5 text-base' : 'py-2.5 text-sm'}`}
+              >
+                <span>
+                  {preferTenGroupArena
+                    ? lang === 'vi'
+                      ? 'Vào Đấu Trường 10 Nhóm'
+                      : 'Join 10-Group Arena'
+                    : copy.startMissionBtn}
+                </span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         </form>
       </div>

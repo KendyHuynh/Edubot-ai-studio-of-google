@@ -302,3 +302,29 @@ export interface PublicLearnerHonorEntry {
   lastActiveAt: string;
 }
 
+// --- Teacher-Paced Live Classroom Presentation (Kahoot / Quizizz Mode) ---
+
+export type LiveQuizPhase =
+  | 'lobby'
+  | 'question'
+  | 'reveal'
+  | 'leaderboard'
+  | 'finished';
+
+export interface LiveQuizSession {
+  sessionId: string;
+  classId: string;
+  lessonId: string;
+  lessonTitle: string;
+  hostName: string;
+  workspaceId: string;
+  phase: LiveQuizPhase;
+  currentQuestionIndex: number; // 0 .. totalQuestions - 1
+  totalQuestions: number;
+  questionDurationSec: number; // 15 | 20 | 30 | 45 | 60
+  questionStartedAt: string; // ISO timestamp for synchronized countdown
+  active: boolean;
+  updatedAt: string;
+}
+
+

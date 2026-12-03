@@ -2,8 +2,13 @@ import {
   AnswerSubmission,
   ClassRoom,
   Lesson,
+  LiveQuizSession,
   PushNotification,
 } from '../shared/types';
+import {
+  decodeLiveSessionFromPublicDoc,
+  getLiveSessionDocId,
+} from '../shared/liveSession';
 import {
   buildPublicSubmissionRestFields,
   dedupeById,
@@ -345,3 +350,37 @@ export async function writePublicSubmissionViaRest(
     return false;
   }
 }
+
+/**
+ * Fetches the active teacher-paced Live Classroom Session for a class (`publicWorkspaces/LIVE-{classId}`)
+ * via zero-login Firestore REST GET.
+ */
+export async function fetchLiveQuizSessionViaRest(
+  cfg: PublicFirestoreConfig,
+  classId: string,
+): Promise<LiveQuizSession | null> {
+  if (!isValidConfig(cfg) || !classId?.trim()) return null;
+  const docId = getLiveSessionDocId(classId);
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId,
+    )}/databases/${encodeURIComponent(
+      cfg.firestoreDatabaseId,
+    )}/documents/publicWorkspaces/${encodeURIComponent(
+      docId,
+    )}?key=${encodeURIComponent(cfg.apiKey)}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const raw = (await res.json()) as {
+      fields?: Record<string, FirestoreRestValue>;
+    };
+    if (!raw.fields) return null;
+    const decoded = fromFirestoreRestValue({
+      mapValue: { fields: raw.fields },
+    }) as Record<string, unknown>;
+    return decodeLiveSessionFromPublicDoc(decoded);
+  } catch {
+    return null;
+  }
+}
+

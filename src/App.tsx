@@ -14,6 +14,7 @@ import { IdentityGate } from './components/IdentityGate';
 import { NotificationDrawer } from './components/NotificationDrawer';
 import { SelfAssessmentHub } from './components/SelfAssessmentHub';
 import { GroupLessonProgress, StudentArena } from './components/StudentArena';
+import { TenGroupArenaStudentView } from './components/TenGroupArenaStudentView';
 import { TeacherPinGate } from './components/TeacherPinGate';
 import { TeacherStudio } from './components/TeacherStudio';
 import { ActiveTab, TopNav } from './components/TopNav';
@@ -27,6 +28,7 @@ import {
   Language,
   LeaderboardEntry,
   Lesson,
+  LiveQuizSession,
   OfflineQueueItem,
   PushNotification,
   SessionIdentity,
@@ -43,6 +45,15 @@ import {
 } from './utils/offlineSync';
 import { apiRequestJson } from './utils/apiClient';
 import { clearAdminSession, getAdminToken } from './utils/authSession';
+import {
+  DEFAULT_PUBLIC_WORKSPACE_ID,
+  LEGACY_FALLBACK_WORKSPACE_ID,
+  mergeLatestSubmissions,
+} from './utils/firestoreHelpers';
+import {
+  subscribeLivePublicSubmissions,
+  subscribeLiveQuizSession,
+} from './utils/firestoreSync';
 import { AppPortal, parseEntryParams } from './utils/routing';
 import type { StudentMemoryMeta } from './utils/studentPublicMemory';
 
@@ -99,7 +110,12 @@ export default function App() {
 
   // Classroom Focus Mode: keeps students strictly focused on their class & tablet assignments
   const [classroomFocusMode, setClassroomFocusMode] = useState<boolean>(() =>
-    Boolean(entryParams.classId || entryParams.tabletNumber || entryParams.autostart),
+    Boolean(
+      entryParams.classId ||
+        entryParams.tabletNumber ||
+        entryParams.autostart ||
+        entryParams.tenGroupArenaMode,
+    ),
   );
   const [honorInitialMode, setHonorInitialMode] = useState<'classroom' | 'self_learners'>(
     'classroom',
@@ -108,7 +124,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     if (entryParams.portal === 'teacher') return 'teacher';
     if (entryParams.experienceMode === 'home') return 'self_assess';
-    if (entryParams.autostart && entryParams.classId) return 'play';
+    if (entryParams.autostart && entryParams.classId) {
+      return entryParams.tenGroupArenaMode ? 'arena10' : 'play';
+    }
     return 'identity';
   });
 
@@ -137,6 +155,8 @@ export default function App() {
   const [honorLessonId, setHonorLessonId] = useState<string>('');
   const [groupProgress, setGroupProgress] = useState<Record<string, GroupLessonProgress>>({});
   const [selectedLessonId, setSelectedLessonId] = useState<string | null>(null);
+  const [liveSession, setLiveSession] = useState<LiveQuizSession | null>(null);
+  const [liveSubmissions, setLiveSubmissions] = useState<AnswerSubmission[]>([]);
 
   const [browserOnline, setBrowserOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true,
@@ -352,6 +372,109 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [fetchBootstrap]);
 
+  // Real-time zero-login listener for Teacher-Paced Live Classroom Session (Kahoot/Quizizz mode)
+  useEffect(() => {
+    if (portal !== 'student' || !session?.classId || isOfflineEffective) {
+      setLiveSession(null);
+      return;
+    }
+    let cancelled = false;
+    const targetClassId = session.classId;
+
+    const applyIncoming = (incoming: LiveQuizSession | null) => {
+      if (cancelled) return;
+      if (incoming && incoming.active) {
+        setLiveSession((prev) => {
+          if (!prev) return incoming;
+          const prevTs = Date.parse(prev.updatedAt || '') || 0;
+          const nextTs = Date.parse(incoming.updatedAt || '') || 0;
+          return nextTs >= prevTs ? incoming : prev;
+        });
+      } else {
+        setLiveSession((prev) => {
+          if (!prev) return null;
+          if (!incoming) return null;
+          const prevTs = Date.parse(prev.updatedAt || '') || 0;
+          const nextTs = Date.parse(incoming.updatedAt || '') || 0;
+          return nextTs >= prevTs ? null : prev;
+        });
+      }
+    };
+
+    // 1) Instant push from Cloud Firestore (zero login!)
+    const unsubCloud = subscribeLiveQuizSession(targetClassId, applyIncoming);
+
+    // 2) Express/Static API fallback poll every 3s (also refreshes live submissions)
+    const pollLive = async () => {
+      try {
+        const res = await apiRequestJson<{
+          session?: LiveQuizSession | null;
+          submissions?: AnswerSubmission[];
+        }>(
+          `/api/live-session?classId=${encodeURIComponent(targetClassId)}`,
+          {},
+          lang,
+        );
+        if (cancelled || !res.ok || !res.data) return;
+        applyIncoming(res.data.session ?? null);
+        if (Array.isArray(res.data.submissions) && res.data.submissions.length > 0) {
+          setLiveSubmissions((prev) => mergeLatestSubmissions(prev, res.data.submissions ?? []));
+        }
+      } catch {
+        // Non-fatal
+      }
+    };
+    void pollLive();
+    const pollTimer = window.setInterval(() => {
+      void pollLive();
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      unsubCloud();
+      window.clearInterval(pollTimer);
+    };
+  }, [isOfflineEffective, lang, portal, session?.classId]);
+
+  // Real-time submissions stream while a Live Classroom Session is active (for instant per-question ranks)
+  useEffect(() => {
+    if (portal !== 'student' || !session?.classId || !liveSession?.active || isOfflineEffective) {
+      return;
+    }
+    const wsSources = Array.from(
+      new Set([
+        ...(liveSession.workspaceId ? [liveSession.workspaceId] : []),
+        ...(workspaceCode ? [workspaceCode] : []),
+        DEFAULT_PUBLIC_WORKSPACE_ID,
+        LEGACY_FALLBACK_WORKSPACE_ID,
+      ]),
+    );
+    const unsub = subscribeLivePublicSubmissions(wsSources, (rows) => {
+      const relevant = rows.filter((s) => s.lessonId === liveSession.lessonId);
+      setLiveSubmissions((prev) => mergeLatestSubmissions(prev, relevant));
+    });
+    return () => unsub();
+  }, [
+    isOfflineEffective,
+    liveSession?.active,
+    liveSession?.lessonId,
+    liveSession?.workspaceId,
+    portal,
+    session?.classId,
+    workspaceCode,
+  ]);
+
+  // If teacher starts a live session for a lesson not yet cached on tablet, fetch it right away
+  useEffect(() => {
+    if (
+      portal === 'student' &&
+      liveSession?.active &&
+      !lessons.some((l) => l.id === liveSession.lessonId)
+    ) {
+      void fetchBootstrap(true);
+    }
+  }, [fetchBootstrap, lessons, liveSession?.active, liveSession?.lessonId, portal]);
+
   const handleConfirmSession = (next: SessionIdentity) => {
     setSession(next);
     saveSession(next);
@@ -360,6 +483,16 @@ export default function App() {
     setSelectedLessonId(null);
     setClassroomFocusMode(true);
     setActiveTab('play');
+  };
+
+  const handleEnterTenGroupArena = (next: SessionIdentity) => {
+    setSession(next);
+    saveSession(next);
+    setHonorClassId(next.classId);
+    setHonorInitialMode('classroom');
+    setSelectedLessonId(null);
+    setClassroomFocusMode(true);
+    setActiveTab('arena10');
   };
 
   const handleClearSession = () => {
@@ -669,7 +802,9 @@ export default function App() {
                 initialClassId={entryParams.classId}
                 initialTabletNumber={entryParams.tabletNumber}
                 isLockedStudentLink={isLockedStudentLink}
+                preferTenGroupArena={entryParams.tenGroupArenaMode}
                 onConfirmSession={handleConfirmSession}
+                onEnterTenGroupArena={handleEnterTenGroupArena}
                 onClearSession={handleClearSession}
                 onSwitchToHomeAssessment={() => {
                   setClassroomFocusMode(false);
@@ -685,6 +820,8 @@ export default function App() {
               <StudentArena
                 session={session}
                 lessons={lessons}
+                liveSession={liveSession}
+                liveSubmissions={liveSubmissions}
                 selectedLessonId={selectedLessonId}
                 onSelectLesson={setSelectedLessonId}
                 groupProgress={groupProgress}
@@ -698,7 +835,8 @@ export default function App() {
                 }}
                 onRefreshLessons={() => fetchBootstrap(true)}
                 isOfflineEffective={isOfflineEffective}
-                onOnlineSubmission={() => {
+                onOnlineSubmission={(sub) => {
+                  setLiveSubmissions((prev) => mergeLatestSubmissions(prev, [sub]));
                   fetchBootstrap(true);
                 }}
                 onQueueOffline={handleQueueOffline}
@@ -707,6 +845,38 @@ export default function App() {
                 uiMode={uiMode}
               />
             )}
+
+            {activeTab === 'arena10' &&
+              (session ? (
+                <TenGroupArenaStudentView
+                  session={session}
+                  classes={classes}
+                  lessons={lessons}
+                  lang={lang}
+                  uiMode={uiMode}
+                  isOfflineEffective={isOfflineEffective}
+                  onBackToSelfPaced={() => setActiveTab('play')}
+                />
+              ) : (
+                <IdentityGate
+                  classes={classes}
+                  activeSession={session}
+                  initialClassId={entryParams.classId}
+                  initialTabletNumber={entryParams.tabletNumber}
+                  isLockedStudentLink={isLockedStudentLink}
+                  preferTenGroupArena
+                  onConfirmSession={handleConfirmSession}
+                  onEnterTenGroupArena={handleEnterTenGroupArena}
+                  onClearSession={handleClearSession}
+                  onSwitchToHomeAssessment={() => {
+                    setClassroomFocusMode(false);
+                    setActiveTab('self_assess');
+                  }}
+                  copy={copy}
+                  lang={lang}
+                  uiMode={uiMode}
+                />
+              ))}
 
             {activeTab === 'self_assess' && !isLockedStudentLink && (
               <SelfAssessmentHub

@@ -8,6 +8,7 @@ import {
   getDocs,
   getFirestore,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -22,11 +23,17 @@ import {
   ClassRoom,
   LearnerProfile,
   Lesson,
+  LiveQuizSession,
   PublicLearnerHonorEntry,
   PushNotification,
   Question,
   TeacherAward,
 } from '../shared/types';
+import {
+  decodeLiveSessionFromPublicDoc,
+  encodeLiveSessionForPublicDoc,
+  getLiveSessionDocId,
+} from '../shared/liveSession';
 import {
   computeOverallLevel,
   sanitizeMasteryForFirestore,
@@ -1455,3 +1462,182 @@ export async function deleteTeacherAwardFromFirestore(
     return false;
   }
 }
+
+// =========================================================================
+// TEACHER-PACED LIVE CLASSROOM PRESENTATION (KAHOOT / QUIZIZZ REAL-TIME SYNC)
+// =========================================================================
+
+/**
+ * Publishes or updates the live teacher-paced session state at `publicWorkspaces/LIVE-{classId}`.
+ * Uses `classes: [encodedSession]` and `lessons: []` so it satisfies deployed `firestore.rules`
+ * (`isValidPublicWorkspace`) natively with zero rules changes and supports instant zero-login
+ * `onSnapshot` push to all 10 student tablets!
+ */
+export async function publishLiveQuizSessionToCloud(
+  session: LiveQuizSession,
+  ownerUid: string,
+): Promise<{ ok: boolean; docId: string; error?: string }> {
+  const docId = getLiveSessionDocId(session.classId);
+  if (!isActiveOwner(ownerUid)) {
+    return { ok: false, docId, error: 'Chưa đăng nhập tài khoản Google Giáo viên.' };
+  }
+  const encoded = encodeLiveSessionForPublicDoc({
+    ...session,
+    updatedAt: session.updatedAt || new Date().toISOString(),
+  });
+  try {
+    const ref = doc(db, 'publicWorkspaces', docId);
+    const snap = await getDoc(ref);
+    if (!isActiveOwner(ownerUid)) {
+      return { ok: false, docId };
+    }
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: docId,
+        ownerUid,
+        classes: [encoded],
+        lessons: [],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        classes: [encoded],
+        lessons: [],
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return { ok: true, docId };
+  } catch (err) {
+    return {
+      ok: false,
+      docId,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Subscribes in real time (zero-login!) to the teacher's live presentation state
+ * for `classId` (`publicWorkspaces/LIVE-{classId}`).
+ */
+export function subscribeLiveQuizSession(
+  classId: string,
+  onChange: (session: LiveQuizSession | null) => void,
+): () => void {
+  if (!classId?.trim()) {
+    onChange(null);
+    return () => undefined;
+  }
+  const docId = getLiveSessionDocId(classId);
+  try {
+    const ref = doc(db, 'publicWorkspaces', docId);
+    return onSnapshot(
+      ref,
+      (snap) => {
+        if (!snap.exists()) {
+          onChange(null);
+          return;
+        }
+        const parsed = decodeLiveSessionFromPublicDoc(
+          snap.data() as Record<string, unknown>,
+        );
+        onChange(parsed);
+      },
+      () => {
+        // Non-fatal: polling fallback remains active
+      },
+    );
+  } catch {
+    return () => undefined;
+  }
+}
+
+/**
+ * Subscribes in real time (zero-login!) to student submissions under one or more
+ * `publicWorkspaces/{wsId}/submissions` collections so the Teacher Projector and Student Tablets
+ * show live answer counts and instant per-question rankings.
+ */
+export function subscribeLivePublicSubmissions(
+  workspaceIds: string[],
+  onSubmissions: (subs: AnswerSubmission[]) => void,
+): () => void {
+  const uniqueIds = Array.from(
+    new Set(
+      workspaceIds
+        .map((id) => toFirestoreDocId(id, 64))
+        .filter(Boolean),
+    ),
+  );
+  if (uniqueIds.length === 0) return () => undefined;
+
+  const byWorkspace = new Map<string, AnswerSubmission[]>();
+  const emitMerged = () => {
+    let merged: AnswerSubmission[] = [];
+    for (const rows of byWorkspace.values()) {
+      merged = mergeLatestSubmissions(merged, rows);
+    }
+    onSubmissions(merged);
+  };
+
+  const unsubs: Array<() => void> = [];
+  for (const wsId of uniqueIds) {
+    try {
+      const q = query(
+        collection(db, 'publicWorkspaces', wsId, 'submissions'),
+        where('workspaceId', '==', wsId),
+        limit(300),
+      );
+      const unsub = onSnapshot(
+        q,
+        (snap) => {
+          const rows: AnswerSubmission[] = [];
+          for (const d of snap.docs) {
+            const data = d.data();
+            if (!data?.id || !data?.classId || !data?.lessonId || !data?.questionId) continue;
+            if (isDemoSeedArtifactId(String(data.id))) continue;
+            rows.push({
+              id: String(data.id),
+              classId: String(data.classId),
+              groupId: String(data.groupId ?? ''),
+              tabletNumber: Number(data.tabletNumber ?? 1),
+              groupName: String(data.groupName ?? ''),
+              lessonId: String(data.lessonId),
+              lessonTitle: String(data.lessonTitle ?? ''),
+              questionId: String(data.questionId),
+              competencyId: String(data.competencyId ?? '1.1'),
+              competencyIds: Array.isArray(data.competencyIds)
+                ? data.competencyIds.map((c) => String(c))
+                : undefined,
+              userAnswer: String(data.userAnswer ?? ''),
+              isCorrect: Boolean(data.isCorrect),
+              basePoints: Number(data.basePoints ?? 0),
+              speedBonus: Number(data.speedBonus ?? 0),
+              totalPoints: Number(data.totalPoints ?? 0),
+              elapsedMs: Number(data.elapsedMs ?? 0),
+              submittedAt: String(
+                data.submittedAt ?? normalizeTimestampToIso(data.createdAt),
+              ),
+              feedbackText: String(data.feedbackText ?? ''),
+              explanation: String(data.explanation ?? ''),
+              syncedFromOffline: Boolean(data.syncedFromOffline),
+            });
+          }
+          byWorkspace.set(wsId, rows);
+          emitMerged();
+        },
+        () => {
+          // Non-fatal: polling fallback remains active
+        },
+      );
+      unsubs.push(unsub);
+    } catch {
+      // Ignore individual workspace listener errors
+    }
+  }
+
+  return () => {
+    for (const u of unsubs) u();
+  };
+}
+

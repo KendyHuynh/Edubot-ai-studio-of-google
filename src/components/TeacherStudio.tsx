@@ -25,12 +25,14 @@ import {
   LogOut,
   Pencil,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   Shield,
   Sparkles,
   Trash2,
   Upload,
+  Users,
   XCircle,
 } from 'lucide-react';
 import { COMPETENCIES_24, COMPETENCY_DOMAINS, getCompetencyById } from '../shared/competencies';
@@ -102,6 +104,8 @@ import { AdminSecurityPanel } from './AdminSecurityPanel';
 import { AuthErrorBanner } from './AuthErrorBanner';
 import { GoogleDrivePanel } from './GoogleDrivePanel';
 import { LessonEditorModal } from './LessonEditorModal';
+import { LiveQuizPresenterModal } from './LiveQuizPresenterModal';
+import { TenGroupArenaHostModal } from './TenGroupArenaHostModal';
 import { TeacherLearnersPanel } from './TeacherLearnersPanel';
 import { TeacherPreviewModal } from './TeacherPreviewModal';
 
@@ -191,6 +195,8 @@ export function TeacherStudio({
   // Lesson editor, isolated Teacher Sandbox preview & delete confirmation
   const [editingLesson, setEditingLesson] = useState<Lesson | null>(null);
   const [previewLesson, setPreviewLesson] = useState<Lesson | null>(null);
+  const [presentingLesson, setPresentingLesson] = useState<Lesson | null>(null);
+  const [arena10Lesson, setArena10Lesson] = useState<Lesson | null>(null);
   const [confirmDeleteLessonId, setConfirmDeleteLessonId] = useState<string | null>(null);
 
   // Student Submissions Archive & Manual Review/Override state
@@ -2061,7 +2067,31 @@ export function TeacherStudio({
                       )}
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-4">
+                  <div className="flex flex-wrap items-center gap-3.5">
+                    <button
+                      type="button"
+                      onClick={() => setPresentingLesson(lesson)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                    >
+                      <Radio className="w-3.5 h-3.5" />
+                      <span>
+                        {lang === 'vi'
+                          ? 'Trình chiếu trực tiếp (Kahoot)'
+                          : 'Live Present (Kahoot)'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setArena10Lesson(lesson)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                    >
+                      <Users className="w-3.5 h-3.5" />
+                      <span>
+                        {lang === 'vi'
+                          ? 'Đấu trường 10 Nhóm'
+                          : '10-Group Arena'}
+                      </span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => setPreviewLesson(lesson)}
@@ -2646,7 +2676,23 @@ export function TeacherStudio({
                     <h3 className="text-sm font-bold text-slate-900">
                       {lesson.title}
                     </h3>
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setPresentingLesson(lesson)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                      >
+                        <Radio className="w-3.5 h-3.5" />
+                        <span>{lang === 'vi' ? 'Trình chiếu trực tiếp' : 'Live Present'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setArena10Lesson(lesson)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        <span>{lang === 'vi' ? 'Đấu trường 10 Nhóm' : '10-Group Arena'}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => setPreviewLesson(lesson)}
@@ -3307,6 +3353,38 @@ export function TeacherStudio({
           lesson={previewLesson}
           lang={lang}
           onClose={() => setPreviewLesson(null)}
+        />
+      )}
+
+      {/* Teacher-Paced Live Classroom Presentation Modal (Kahoot / Quizizz Mode) */}
+      {presentingLesson && (
+        <LiveQuizPresenterModal
+          lesson={presentingLesson}
+          classes={classes}
+          initialClassId={selectedClassId}
+          submissions={submissions}
+          hostName={cloudUser?.displayName || cloudUser?.email || 'Giáo viên'}
+          cloudUid={cloudUser?.uid ?? null}
+          shareOrigin={shareOrigin}
+          lang={lang}
+          onRefreshData={onRefreshData}
+          onClose={() => setPresentingLesson(null)}
+        />
+      )}
+
+      {/* Isolated 10-Tablet / 10-Group Classroom Arena Host Console */}
+      {arena10Lesson && (
+        <TenGroupArenaHostModal
+          initialLesson={arena10Lesson}
+          classes={classes}
+          lessons={lessons}
+          initialClassId={selectedClassId}
+          hostName={cloudUser?.displayName || cloudUser?.email || 'Giáo viên'}
+          ownerUid={cloudUser?.uid ?? null}
+          workspaceId={shareCode || ''}
+          shareBaseUrl={shareOrigin}
+          lang={lang}
+          onClose={() => setArena10Lesson(null)}
         />
       )}
 

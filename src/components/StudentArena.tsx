@@ -25,6 +25,7 @@ import {
   AnswerSubmission,
   Language,
   Lesson,
+  LiveQuizSession,
   OfflineQueueItem,
   PushNotification,
   Question,
@@ -32,6 +33,7 @@ import {
   UiMode,
 } from '../shared/types';
 import { isLessonAssignedToClass } from '../utils/firestoreHelpers';
+import { LiveStudentView } from './LiveStudentView';
 
 export interface GroupLessonProgress {
   answeredQuestionIds: string[];
@@ -42,6 +44,8 @@ export interface GroupLessonProgress {
 interface StudentArenaProps {
   session: SessionIdentity | null;
   lessons: Lesson[];
+  liveSession?: LiveQuizSession | null;
+  liveSubmissions?: AnswerSubmission[];
   selectedLessonId: string | null;
   onSelectLesson: (lessonId: string | null) => void;
   groupProgress?: Record<string, GroupLessonProgress>;
@@ -75,6 +79,8 @@ const OPTION_LABELS = ['A', 'B', 'C', 'D', 'E', 'F'];
 export function StudentArena({
   session,
   lessons,
+  liveSession = null,
+  liveSubmissions = [],
   selectedLessonId,
   onSelectLesson,
   groupProgress = {},
@@ -161,6 +167,25 @@ export function StudentArena({
           <ArrowRight className="w-4 h-4" />
         </button>
       </section>
+    );
+  }
+
+  // Teacher-Paced Live Classroom Mode (Kahoot / Quizizz) — takes over tablet automatically while active!
+  if (liveSession && liveSession.active) {
+    const liveLesson =
+      lessons.find((l) => l.id === liveSession.lessonId) ?? null;
+    return (
+      <LiveStudentView
+        liveSession={liveSession}
+        lesson={liveLesson}
+        session={session}
+        liveSubmissions={liveSubmissions}
+        isOfflineEffective={isOfflineEffective}
+        onOnlineSubmission={onOnlineSubmission}
+        onQueueOffline={onQueueOffline}
+        onGoToHonorBoard={onGoToHonorBoard}
+        lang={lang}
+      />
     );
   }
 

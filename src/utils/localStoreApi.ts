@@ -30,6 +30,7 @@ import {
   LearnerGradeBand,
   LearnerProfile,
   Lesson,
+  LiveQuizSession,
   OfflineQueueItem,
   PushNotification,
   Question,
@@ -61,10 +62,24 @@ import {
   sanitizeStoreRemoveDemoArtifacts,
 } from './firestoreHelpers';
 import {
+  fetchLiveQuizSessionViaRest,
   fetchPublicSubmissionsViaRestDetailed,
   fetchPublicWorkspaceSnapshot,
   writePublicSubmissionViaRest,
 } from './publicFirestoreRest';
+import {
+  fetchTenGroupArenaSubmissionsViaRest,
+  fetchTenGroupArenaViaRest,
+  writeTenGroupArenaSubmissionViaRest,
+} from './tenGroupArenaRest';
+import {
+  applyTenGroupArenaControl,
+  buildTenGroupArenaPublicResponse,
+  gradeAndStoreTenGroupArenaAnswer,
+  TenGroupArenaControlPayload,
+  TenGroupArenaSubmitPayload,
+} from '../shared/tenGroupArenaEngine';
+import { TenGroupArenaOfflineItem, TenGroupArenaRoundSubmission } from '../shared/tenGroupArena';
 import {
   hashPinWebCrypto,
   validateTeacherPin,
@@ -1023,10 +1038,237 @@ export async function handleLocalApi(
     };
   }
 
+  // GET /api/live-session (Public zero-login read of active Teacher-Paced Live Session for a class)
+  if (pathname === '/api/live-session' && method === 'GET') {
+    const rawClassId = parsedUrl.searchParams.get('classId') || '';
+    const normClassId = normalizeClassCode(rawClassId);
+    if (!normClassId) {
+      return { ok: true, status: 200, data: { session: null, submissions: [] } };
+    }
+    const store = loadLocalStore(storage);
+    const localSession = store.liveSessions?.[normClassId] ?? null;
+
+    let cloudSession: LiveQuizSession | null = null;
+    try {
+      cloudSession = await fetchLiveQuizSessionViaRest(firebaseConfig, normClassId);
+    } catch {
+      // Non-fatal
+    }
+
+    let resolved: LiveQuizSession | null = localSession;
+    if (cloudSession) {
+      const cloudTs = Date.parse(cloudSession.updatedAt || '') || 0;
+      const localTs = Date.parse(localSession?.updatedAt || '') || 0;
+      if (!localSession || cloudTs >= localTs) {
+        resolved = cloudSession;
+        store.liveSessions = { ...(store.liveSessions ?? {}), [normClassId]: cloudSession };
+        saveLocalStore(store, storage);
+      }
+    }
+
+    const activeSession = resolved && resolved.active ? resolved : null;
+
+    // Also pull fresh public submissions for live per-question standings on static host
+    let submissions: AnswerSubmission[] = activeSession
+      ? store.submissions.filter(
+          (s) =>
+            normalizeClassCode(s.classId) === normClassId &&
+            s.lessonId === activeSession.lessonId,
+        )
+      : [];
+
+    if (activeSession) {
+      const wsSources = Array.from(
+        new Set([
+          activeSession.workspaceId || DEFAULT_PUBLIC_WORKSPACE_ID,
+          DEFAULT_PUBLIC_WORKSPACE_ID,
+          LEGACY_FALLBACK_WORKSPACE_ID,
+        ]),
+      );
+      for (const wsId of wsSources) {
+        try {
+          const { ok, submissions: rows } = await fetchPublicSubmissionsViaRestDetailed(firebaseConfig, wsId);
+          if (ok && rows.length > 0) {
+            const matching = rows.filter(
+              (s) =>
+                !isDemoSeedArtifactId(s.id) &&
+                normalizeClassCode(s.classId) === normClassId &&
+                s.lessonId === activeSession.lessonId,
+            );
+            if (matching.length > 0) {
+              submissions = mergeLatestSubmissions(submissions, matching);
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    return { ok: true, status: 200, data: { session: activeSession, submissions } };
+  }
+
+  // =========================================================================
+  // ISOLATED MODE: ĐẤU TRƯỜNG 10 MÁY TÍNH BẢNG (10 NHÓM)
+  // Strictly isolated in `store.tenGroupArenas` & `publicWorkspaces/ARENA10-{CLASS}`.
+  // Never touches `store.submissions`, `store.activityLogs`, or `store.liveSessions`.
+  // =========================================================================
+
+  // GET /api/ten-group-arena (Public zero-login read)
+  if (pathname === '/api/ten-group-arena' && method === 'GET') {
+    const rawClassId = parsedUrl.searchParams.get('classId') || '';
+    const normClassId = normalizeClassCode(rawClassId);
+    if (!normClassId) {
+      return { ok: true, status: 200, data: { arena: null, submissions: [], revealedAnswer: null } };
+    }
+
+    const store = loadLocalStore(storage);
+    let remoteArena = null;
+    let remoteSubs: TenGroupArenaRoundSubmission[] = [];
+    try {
+      const [a, s] = await Promise.all([
+        fetchTenGroupArenaViaRest(firebaseConfig, normClassId),
+        fetchTenGroupArenaSubmissionsViaRest(firebaseConfig, normClassId),
+      ]);
+      remoteArena = a;
+      if (s.ok) remoteSubs = s.submissions;
+    } catch {
+      // Non-fatal: local store & cache remain active offline
+    }
+
+    // Read-only fallback to dedicated studentPublicMemory if store.lessons is empty on static host
+    const mem = loadStudentPublicMemory(storage);
+    const readOnlyStore: StoreData =
+      store.lessons.length > 0 || !mem?.lessons?.length
+        ? store
+        : { ...store, lessons: mem.lessons };
+
+    const result = buildTenGroupArenaPublicResponse(
+      readOnlyStore,
+      normClassId,
+      remoteArena,
+      remoteSubs,
+    );
+    if (readOnlyStore !== store && readOnlyStore.tenGroupArenas) {
+      store.tenGroupArenas = readOnlyStore.tenGroupArenas;
+    }
+    if (remoteArena || remoteSubs.length > 0) {
+      saveLocalStore(store, storage);
+    }
+    return { ok: true, status: 200, data: result };
+  }
+
+  // POST /api/ten-group-arena/submit (Public zero-login isolated grading & storage)
+  if (pathname === '/api/ten-group-arena/submit' && method === 'POST') {
+    const payload = body as TenGroupArenaSubmitPayload;
+    const store = loadLocalStore(storage);
+    const mem = loadStudentPublicMemory(storage);
+    const readOnlyStore: StoreData =
+      store.lessons.some((l) => l.id === payload?.lessonId) || !mem?.lessons?.length
+        ? store
+        : { ...store, lessons: [...store.lessons, ...mem.lessons] };
+
+    const outcome = gradeAndStoreTenGroupArenaAnswer(readOnlyStore, payload, false);
+    if (!outcome.ok) {
+      return { ok: false, status: outcome.status, data: { error: outcome.error } };
+    }
+    if (readOnlyStore !== store && readOnlyStore.tenGroupArenas) {
+      store.tenGroupArenas = readOnlyStore.tenGroupArenas;
+    }
+    saveLocalStore(store, storage);
+
+    try {
+      void writeTenGroupArenaSubmissionViaRest(
+        firebaseConfig,
+        outcome.submission.classId,
+        outcome.submission,
+      );
+    } catch {
+      // Non-fatal
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        alreadySubmitted: outcome.alreadySubmitted,
+        submission: outcome.submission,
+      },
+    };
+  }
+
+  // POST /api/ten-group-arena/sync-offline (Public zero-login offline queue replay)
+  if (pathname === '/api/ten-group-arena/sync-offline' && method === 'POST') {
+    const payload = body as { items?: TenGroupArenaOfflineItem[]; lang?: Language };
+    const items = Array.isArray(payload?.items) ? payload.items : [];
+    const lang: Language = payload?.lang === 'en' ? 'en' : 'vi';
+    const store = loadLocalStore(storage);
+    const mem = loadStudentPublicMemory(storage);
+    const readOnlyStore: StoreData =
+      !mem?.lessons?.length
+        ? store
+        : { ...store, lessons: dedupeById([...store.lessons, ...mem.lessons]) };
+
+    const syncedLocalIds: string[] = [];
+    const submissions: TenGroupArenaRoundSubmission[] = [];
+
+    for (const item of items) {
+      const outcome = gradeAndStoreTenGroupArenaAnswer(
+        readOnlyStore,
+        {
+          arenaId: item.arenaId,
+          classId: item.classId,
+          tabletNumber: item.tabletNumber,
+          tabletResetVersion: item.tabletResetVersion,
+          groupName: item.groupName,
+          lessonId: item.lessonId,
+          questionId: item.questionId,
+          userAnswer: item.userAnswer,
+          elapsedMs: item.elapsedMs,
+          lang,
+          submittedAt: item.submittedAt,
+        },
+        true,
+      );
+      if (outcome.ok) {
+        syncedLocalIds.push(item.localId);
+        submissions.push(outcome.submission);
+      }
+    }
+
+    if (readOnlyStore !== store && readOnlyStore.tenGroupArenas) {
+      store.tenGroupArenas = readOnlyStore.tenGroupArenas;
+    }
+    if (submissions.length > 0) {
+      saveLocalStore(store, storage);
+      try {
+        for (const sub of submissions) {
+          void writeTenGroupArenaSubmissionViaRest(firebaseConfig, sub.classId, sub);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        syncedCount: syncedLocalIds.length,
+        syncedLocalIds,
+        submissions,
+      },
+    };
+  }
+
   const isTeacherOnlyPath =
     pathname.startsWith('/api/workspace/') ||
     pathname === '/api/sync/cloud-hydrate' ||
     pathname === '/api/student-memory/publish' ||
+    (pathname === '/api/live-session' && method !== 'GET') ||
+    pathname === '/api/ten-group-arena/control' ||
     pathname.startsWith('/api/classes') ||
     pathname.startsWith('/api/lessons') ||
     pathname.startsWith('/api/submissions/');
@@ -1043,6 +1285,76 @@ export async function handleLocalApi(
         },
       };
     }
+  }
+
+  // POST /api/live-session (Teacher-authenticated update for Kahoot/Quizizz live presentation)
+  if (pathname === '/api/live-session' && method === 'POST') {
+    const payload = body as Partial<LiveQuizSession>;
+    const normClassId = normalizeClassCode(payload.classId || '');
+    if (!normClassId || !payload.lessonId) {
+      return {
+        ok: false,
+        status: 400,
+        data: { error: 'Thiếu mã lớp hoặc mã bài học cho phiên trình chiếu trực tiếp.' },
+      };
+    }
+    const store = loadLocalStore(storage);
+    const lesson = store.lessons.find((l) => l.id === payload.lessonId);
+    const totalQuestions = Math.max(
+      1,
+      Number(payload.totalQuestions) || lesson?.questions.length || 1,
+    );
+    const nextSession: LiveQuizSession = {
+      sessionId: String(payload.sessionId || `live-${Date.now()}`).slice(0, 80),
+      classId: normClassId,
+      lessonId: String(payload.lessonId),
+      lessonTitle: String(payload.lessonTitle || lesson?.title || 'Bài học trực tiếp').slice(0, 240),
+      hostName: String(payload.hostName || 'Giáo viên').slice(0, 120),
+      workspaceId: String(payload.workspaceId || activePublicWorkspaceId || DEFAULT_PUBLIC_WORKSPACE_ID),
+      phase:
+        payload.phase === 'lobby' ||
+        payload.phase === 'question' ||
+        payload.phase === 'reveal' ||
+        payload.phase === 'leaderboard' ||
+        payload.phase === 'finished'
+          ? payload.phase
+          : 'lobby',
+      currentQuestionIndex: Math.max(
+        0,
+        Math.min(totalQuestions - 1, Math.round(Number(payload.currentQuestionIndex) || 0)),
+      ),
+      totalQuestions,
+      questionDurationSec: Math.max(
+        10,
+        Math.min(180, Math.round(Number(payload.questionDurationSec) || 30)),
+      ),
+      questionStartedAt: String(payload.questionStartedAt || new Date().toISOString()),
+      active: payload.active !== false,
+      updatedAt: new Date().toISOString(),
+    };
+    store.liveSessions = { ...(store.liveSessions ?? {}), [normClassId]: nextSession };
+    saveLocalStore(store, storage);
+    return { ok: true, status: 200, data: { ok: true, session: nextSession } };
+  }
+
+  // POST /api/ten-group-arena/control (Teacher-authenticated control for Ten-Group Arena)
+  if (pathname === '/api/ten-group-arena/control' && method === 'POST') {
+    const payload = body as TenGroupArenaControlPayload;
+    const store = loadLocalStore(storage);
+    const outcome = applyTenGroupArenaControl(store, payload);
+    if (!outcome.ok) {
+      return { ok: false, status: outcome.status, data: { error: outcome.error } };
+    }
+    saveLocalStore(store, storage);
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        arena: outcome.record.state,
+        submissions: outcome.record.submissions,
+      },
+    };
   }
 
   // POST /api/student-memory/publish (Teacher-authenticated publish into dedicated Student Public Memory)

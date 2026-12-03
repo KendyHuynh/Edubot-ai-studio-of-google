@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildStudentJoinUrl,
   buildTeacherPortalUrl,
+  buildTenGroupArenaUrl,
   parseEntryParams,
   resolveShareableBaseUrl,
   resolveShareableOrigin,
@@ -77,4 +78,19 @@ test('parseEntryParams distinguishes classroom focus mode vs home self-assessmen
   const classLocked = parseEntryParams('/', '?class=LOP-5A&tablet=2&mode=home');
   assert.equal(classLocked.experienceMode, 'classroom');
   assert.equal(classLocked.classId, 'LOP-5A');
+});
+
+test('buildTenGroupArenaUrl and parseEntryParams detect locked 10-Group Arena links', () => {
+  const url = buildTenGroupArenaUrl('https://huynhnhuy.github.io/edubot', 'lop-9-5', 6, 'WS-99');
+  assert.equal(
+    url,
+    'https://huynhnhuy.github.io/edubot/?class=LOP-9-5&mode=arena10&tablet=6&ws=WS-99',
+  );
+  const parsed = parseEntryParams('/edubot/', '?class=LOP-9-5&mode=arena10&tablet=6&ws=WS-99');
+  assert.equal(parsed.portal, 'student');
+  assert.equal(parsed.experienceMode, 'classroom');
+  assert.equal(parsed.tenGroupArenaMode, true);
+  assert.equal(parsed.classId, 'LOP-9-5');
+  assert.equal(parsed.tabletNumber, 6);
+  assert.equal(parsed.workspaceCode, 'WS-99');
 });
