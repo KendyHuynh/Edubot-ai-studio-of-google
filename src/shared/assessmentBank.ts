@@ -1,4 +1,9 @@
 import { ASSESSMENT_EXPANSION_48 } from './assessmentExpansionBank';
+import {
+  ASSESSMENT_MASTERY_96,
+  ASSESSMENT_MASTERY_L5_48,
+  ASSESSMENT_MASTERY_L6_48,
+} from './assessmentMasteryBank';
 import { AssessmentExercise, AssessmentLevel } from './types';
 
 export interface AssessmentLevelMeta {
@@ -62,6 +67,30 @@ export const ASSESSMENT_LEVELS: AssessmentLevelMeta[] = [
     minCompetenciesForRank: 20,
     badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
     accentHex: '#E11D48',
+  },
+  {
+    level: 5,
+    code: 'L5',
+    nameVi: 'Cấp 5 · Thủ lĩnh Số',
+    nameEn: 'Level 5 · Digital Leader',
+    subtitleVi: 'Điều phối dự án số, kiểm chứng đa nguồn, bảo mật đa lớp & tự học bền bỉ',
+    subtitleEn: 'Lead digital projects, multi-source verification, layered security & sustained habits',
+    xpPerCorrect: 110,
+    minCompetenciesForRank: 24,
+    badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    accentHex: '#4338CA',
+  },
+  {
+    level: 6,
+    code: 'L6',
+    nameVi: 'Cấp 6 · Đại sứ Công dân Số',
+    nameEn: 'Level 6 · Digital Ambassador',
+    subtitleVi: 'Tiên phong đạo đức AI, ứng phó khủng hoảng số & lan tỏa văn hóa số chuẩn mực',
+    subtitleEn: 'Champion ethical AI, crisis response & school-wide digital citizenship leadership',
+    xpPerCorrect: 140,
+    minCompetenciesForRank: 24,
+    badgeClass: 'bg-violet-50 text-violet-800 border-violet-300',
+    accentHex: '#6D28D9',
   },
 ];
 
@@ -1713,13 +1742,21 @@ export const ASSESSMENT_BANK_96: AssessmentExercise[] = [
   },
 ];
 
-export { ASSESSMENT_EXPANSION_48 };
+export {
+  ASSESSMENT_EXPANSION_48,
+  ASSESSMENT_MASTERY_96,
+  ASSESSMENT_MASTERY_L5_48,
+  ASSESSMENT_MASTERY_L6_48,
+};
 
 /**
- * Full progressive 144-exercise bank:
- * 96 core exercises (24 competencies × 4 levels) + 48 unlockable higher-level expansion exercises.
+ * Full progressive 240-exercise bank:
+ * 96 core exercises (24 competencies × L1..L4)
+ * + 48 unlockable expansion exercises (L2+..L4+)
+ * + 96 unlockable mastery exercises (48 L5 Thủ lĩnh Số + 48 L6 Đại sứ Công dân Số).
  */
 export const ASSESSMENT_BANK_ALL: AssessmentExercise[] = [
   ...ASSESSMENT_BANK_96,
   ...ASSESSMENT_EXPANSION_48,
+  ...ASSESSMENT_MASTERY_96,
 ];

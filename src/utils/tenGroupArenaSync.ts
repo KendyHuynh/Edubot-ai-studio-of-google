@@ -10,7 +10,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { Language } from '../shared/types';
+import { Language, Lesson } from '../shared/types';
 import {
   decodeTenGroupArenaFromPublicDoc,
   encodeTenGroupArenaForPublicDoc,
@@ -21,7 +21,10 @@ import {
   TenGroupArenaRoundSubmission,
   TenGroupArenaState,
 } from '../shared/tenGroupArena';
-import { toFirestoreDocId } from './firestoreHelpers';
+import {
+  sanitizeLessonFieldsForFirestore,
+  toFirestoreDocId,
+} from './firestoreHelpers';
 import { db } from './firestoreSync';
 import { auth } from './googleDrive';
 import { apiRequestJson } from './apiClient';
@@ -185,6 +188,7 @@ export function loadCachedTenGroupArena(classId: string): CachedTenGroupArenaBun
 export async function publishTenGroupArenaToCloud(
   arena: TenGroupArenaState,
   ownerUid: string,
+  lesson?: Lesson | null,
 ): Promise<{ ok: boolean; docId: string; error?: string }> {
   const docId = getTenGroupArenaDocId(arena.classId);
   if (!isActiveOwner(ownerUid)) {
@@ -194,6 +198,17 @@ export async function publishTenGroupArenaToCloud(
     ...arena,
     updatedAt: arena.updatedAt || new Date().toISOString(),
   });
+  const embeddedLessons = lesson
+    ? [
+        (() => {
+          const lessonDocId = toFirestoreDocId(lesson.id, 80);
+          return {
+            id: lessonDocId,
+            ...sanitizeLessonFieldsForFirestore(lesson, lessonDocId),
+          };
+        })(),
+      ]
+    : [];
   try {
     const ref = doc(db, 'publicWorkspaces', docId);
     const snap = await getDoc(ref);
@@ -205,14 +220,14 @@ export async function publishTenGroupArenaToCloud(
         id: docId,
         ownerUid,
         classes: [encoded],
-        lessons: [],
+        lessons: embeddedLessons,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
         classes: [encoded],
-        lessons: [],
+        lessons: embeddedLessons,
         updatedAt: serverTimestamp(),
       });
     }
@@ -227,14 +242,15 @@ export async function publishTenGroupArenaToCloud(
 }
 
 /**
- * Zero-login real-time subscription to `publicWorkspaces/ARENA10-{CLASS}`.
+ * Zero-login real-time subscription to `publicWorkspaces/ARENA10-{CLASS}`
+ * including any embedded active lesson.
  */
 export function subscribeTenGroupArena(
   classId: string,
-  onChange: (arena: TenGroupArenaState | null) => void,
+  onChange: (arena: TenGroupArenaState | null, embeddedLesson?: Lesson | null) => void,
 ): () => void {
   if (!classId?.trim()) {
-    onChange(null);
+    onChange(null, null);
     return () => undefined;
   }
   const docId = getTenGroupArenaDocId(classId);
@@ -244,13 +260,20 @@ export function subscribeTenGroupArena(
       ref,
       (snap) => {
         if (!snap.exists()) {
-          onChange(null);
+          onChange(null, null);
           return;
         }
-        const parsed = decodeTenGroupArenaFromPublicDoc(
-          snap.data() as Record<string, unknown>,
-        );
-        onChange(parsed);
+        const raw = snap.data() as Record<string, unknown>;
+        const parsed = decodeTenGroupArenaFromPublicDoc(raw);
+        const lessonsArr = Array.isArray(raw.lessons) ? (raw.lessons as Lesson[]) : [];
+        const embeddedLesson =
+          lessonsArr[0] &&
+          lessonsArr[0].id &&
+          Array.isArray(lessonsArr[0].questions) &&
+          lessonsArr[0].questions.length > 0
+            ? lessonsArr[0]
+            : null;
+        onChange(parsed, embeddedLesson);
       },
       () => {
         // Non-fatal: REST polling fallback remains active

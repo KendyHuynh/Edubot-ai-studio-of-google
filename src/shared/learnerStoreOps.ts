@@ -197,7 +197,12 @@ export interface RecordAssessmentInput {
 export function recordAssessmentAttemptInStore(
   store: StoreData,
   input: RecordAssessmentInput,
-): { profile: LearnerProfile; attempt: AssessmentSessionAttempt } {
+): {
+  profile: LearnerProfile;
+  attempt: AssessmentSessionAttempt;
+  dailyBonusXp: number;
+  dailyCapApplied: boolean;
+} {
   const { learnerProfiles, assessmentAttempts } = ensureLearnerCollections(store);
   const uid = String(input.learnerUid || '').trim().slice(0, 128);
   let idx = learnerProfiles.findIndex((p) => p.uid === uid);
@@ -231,10 +236,13 @@ export function recordAssessmentAttemptInStore(
     profile: updatedProfile,
     normalizedOutcomes,
     xpAdded,
+    dailyBonusXp,
+    dailyCapApplied,
   } = applyAssessmentOutcomesDetailed(
     learnerProfiles[idx],
     safeOutcomes,
     Math.max(0, Math.round(input.maxCombo || 0)),
+    { mode: input.mode },
   );
   learnerProfiles[idx] = updatedProfile;
 
@@ -269,7 +277,7 @@ export function recordAssessmentAttemptInStore(
     assessmentAttempts.length = 500;
   }
 
-  return { profile: updatedProfile, attempt };
+  return { profile: updatedProfile, attempt, dailyBonusXp, dailyCapApplied };
 }
 
 export interface CreateTeacherAwardInput {

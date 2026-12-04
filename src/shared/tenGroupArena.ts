@@ -76,6 +76,7 @@ export interface TenGroupArenaOfflineItem {
 export interface TenGroupArenaStoreRecord {
   state: TenGroupArenaState;
   submissions: TenGroupArenaRoundSubmission[];
+  embeddedLesson?: Lesson;
 }
 
 const VALID_PHASES = new Set<TenGroupArenaPhase>([

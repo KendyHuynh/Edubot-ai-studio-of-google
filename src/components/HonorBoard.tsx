@@ -405,11 +405,28 @@ export function HonorBoard({
                           </p>
                         </td>
                         <td className="py-3.5 px-4">
-                          <span
-                            className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border ${lvl.badgeClass}`}
-                          >
-                            {lang === 'vi' ? lvl.nameVi : lvl.nameEn}
-                          </span>
+                          <div className="space-y-1">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border ${lvl.badgeClass}`}
+                            >
+                              {lang === 'vi' ? lvl.nameVi : lvl.nameEn}
+                            </span>
+                            {(Boolean(row.prestigeStars && row.prestigeStars > 0) ||
+                              Boolean(row.streakDays && row.streakDays > 0)) && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                                {row.prestigeStars && row.prestigeStars > 0 && (
+                                  <span className="text-amber-600">
+                                    {'★'.repeat(Math.min(5, row.prestigeStars))}
+                                  </span>
+                                )}
+                                {row.streakDays && row.streakDays > 0 && (
+                                  <span className="text-orange-600">
+                                    🔥 {row.streakDays} {lang === 'vi' ? 'ngày' : 'd'}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono-num font-bold text-slate-900">
                           {row.masteredCount}/24

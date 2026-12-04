@@ -144,7 +144,7 @@ export interface OfflineQueueItem {
 // --- Personal Home 24-Competency Self-Assessment & Teacher Rewards ---
 
 export type StudentExperienceMode = 'classroom' | 'home';
-export type AssessmentLevel = 1 | 2 | 3 | 4;
+export type AssessmentLevel = 1 | 2 | 3 | 4 | 5 | 6;
 export type LearnerGradeBand = 'primary' | 'middle' | 'high';
 export type AssessmentExerciseType =
   | 'scenario_choice'
@@ -158,7 +158,8 @@ export type AssessmentSessionMode =
   | 'level_challenge'
   | 'competency_focus'
   | 'variety_sprint'
-  | 'advanced_pack';
+  | 'advanced_pack'
+  | 'daily_challenge';
 
 export type ExerciseRetryScoringTier =
   | 'first_mastery'
@@ -182,10 +183,10 @@ export interface ClassifyItem {
 
 export interface AssessmentExercise {
   id: string;
-  competencyId: string; // 1.1 .. 6.3
-  level: AssessmentLevel; // 1 = Khám phá, 2 = Thực hành, 3 = Thành thạo, 4 = Chuyên gia
+  competencyId: string; // 1.1 .. 6.4
+  level: AssessmentLevel; // 1..4 core/expansion, 5 = Thủ lĩnh Số, 6 = Đại sứ Công dân Số
   type: AssessmentExerciseType;
-  tier?: 'core' | 'expansion'; // expansion questions unlock at higher levels (L2/L3/L4)
+  tier?: 'core' | 'expansion' | 'mastery'; // expansion (L2-L4+) & mastery (L5-L6) unlock progressively
   unlockMinLevel?: AssessmentLevel;
   contextBadge: string;
   prompt: string;
@@ -235,6 +236,13 @@ export interface LearnerProfile {
   totalExercisesDone: number;
   totalCorrect: number;
   masteryByCompetency: Record<string, CompetencyMasteryRecord>;
+  streakDays?: number;
+  bestStreakDays?: number;
+  activeDaysCount?: number;
+  lastStudyDate?: string; // YYYY-MM-DD
+  dailyChallengeCompletedDates?: string[]; // Recent YYYY-MM-DD dates completed
+  dailyXpDate?: string; // YYYY-MM-DD
+  dailyXpEarned?: number;
   createdAt: string;
   updatedAt: string;
   lastActiveAt: string;
@@ -299,6 +307,9 @@ export interface PublicLearnerHonorEntry {
   totalExercisesDone: number;
   awardsCount: number;
   latestBadgeTitle?: string;
+  prestigeStars?: number;
+  streakDays?: number;
+  domainBadgesCount?: number;
   lastActiveAt: string;
 }
 

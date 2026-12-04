@@ -3,12 +3,23 @@ import {
   ASSESSMENT_BANK_ALL,
   ASSESSMENT_EXPANSION_48,
   ASSESSMENT_LEVELS,
+  ASSESSMENT_MASTERY_96,
 } from './assessmentBank';
+import {
+  computeNextStreakFields,
+  computePrestigeAndBadges,
+  DAILY_CHALLENGE_BONUS_XP,
+  DAILY_XP_CAP,
+  getLocalDateKey,
+  hasCompletedDailyChallenge,
+  PROGRESSION_META_KEY,
+} from './assessmentProgression';
 import { COMPETENCIES_24, COMPETENCY_DOMAINS } from './competencies';
 import {
   AssessmentExercise,
   AssessmentExerciseOutcome,
   AssessmentLevel,
+  AssessmentSessionMode,
   CompetencyMasteryRecord,
   ExerciseAttemptRecord,
   ExerciseRetryScoringTier,
@@ -34,12 +45,12 @@ export function getLevelMeta(level: AssessmentLevel) {
 
 /**
  * Base XP for an exercise.
- * Higher-level Expansion Pack questions award a +20% challenge bonus over standard level XP
- * (L2+ = 50 XP, L3+ = 75 XP, L4+ = 105 XP) to reward climbing to harder unlocked content.
+ * - Expansion packs (L2+..L4+) award +20% challenge bonus (50 / 75 / 105 XP).
+ * - Mastery packs (L5 = 110 XP, L6 = 140 XP) reward solving deep THCS/THPT digital leadership challenges.
  */
 export function getExerciseBaseXp(
   level: AssessmentLevel,
-  tier?: 'core' | 'expansion',
+  tier?: 'core' | 'expansion' | 'mastery',
 ): number {
   const base = getLevelMeta(level).xpPerCorrect;
   if (tier === 'expansion') {
@@ -129,7 +140,7 @@ export interface RetryXpCalculationResult {
  */
 export function calculateExerciseXpWithRetryPolicy(params: {
   level: AssessmentLevel;
-  tier?: 'core' | 'expansion';
+  tier?: 'core' | 'expansion' | 'mastery';
   isCorrect: boolean;
   nextCombo?: number;
   priorRecord?: ExerciseAttemptRecord;
@@ -173,13 +184,17 @@ export function calculateExerciseXpWithRetryPolicy(params: {
       multiplierPercent: 100,
       retryTier: 'first_mastery',
       badgeVi:
-        params.tier === 'expansion'
-          ? 'Chinh phục Câu Mở rộng · 100% XP'
-          : 'Chinh phục lần đầu · 100% XP',
+        params.tier === 'mastery'
+          ? `Chinh phục Cấp ${params.level} Chuyên sâu · 100% XP`
+          : params.tier === 'expansion'
+            ? 'Chinh phục Câu Mở rộng · 100% XP'
+            : 'Chinh phục lần đầu · 100% XP',
       badgeEn:
-        params.tier === 'expansion'
-          ? 'Expansion Mastered · 100% XP'
-          : 'First-Try Mastery · 100% XP',
+        params.tier === 'mastery'
+          ? `Level ${params.level} Mastery · 100% XP`
+          : params.tier === 'expansion'
+            ? 'Expansion Mastered · 100% XP'
+            : 'First-Try Mastery · 100% XP',
     };
   }
 
@@ -227,19 +242,25 @@ export function calculateExerciseXpWithRetryPolicy(params: {
 /**
  * Returns all exercises unlocked for the student's current level:
  * - All 96 core exercises (24 competencies × L1..L4) are always available.
- * - Expansion packs unlock progressively as students climb:
- *   Level 2 unlocks +12 (L2+), Level 3 unlocks +18 (L3+), Level 4 unlocks +18 (L4+).
+ * - Expansion packs unlock progressively: L2 (+12), L3 (+18), L4 (+18) = 144.
+ * - Mastery packs unlock for advanced learners: L4 unlocks +48 L5 Thủ lĩnh Số (192);
+ *   L5 unlocks +48 L6 Đại sứ Công dân Số (240 total!).
  */
 export function getUnlockedAssessmentBank(
   currentLevel: AssessmentLevel = 1,
 ): AssessmentExercise[] {
-  return ASSESSMENT_BANK_ALL.filter(
-    (ex) => ex.tier !== 'expansion' || (ex.unlockMinLevel ?? ex.level) <= currentLevel,
-  );
+  return ASSESSMENT_BANK_ALL.filter((ex) => {
+    if (ex.tier === 'expansion' || ex.tier === 'mastery') {
+      return (ex.unlockMinLevel ?? ex.level) <= currentLevel;
+    }
+    return true;
+  });
 }
 
 export interface ExpansionLevelPackInfo {
-  level: 2 | 3 | 4;
+  level: 2 | 3 | 4 | 5 | 6;
+  tier: 'expansion' | 'mastery';
+  unlockMinLevel: AssessmentLevel;
   totalCount: number;
   unlocked: boolean;
   masteredCount: number;
@@ -250,9 +271,13 @@ export interface ExpansionLevelPackInfo {
 export interface ExpansionUnlockSummary {
   coreTotal: number;
   expansionTotal: number;
+  masteryTotal: number;
   unlockedExpansionCount: number;
+  unlockedMasteryCount: number;
   totalUnlockedBankSize: number;
+  totalBankSize: number;
   masteredExpansionCount: number;
+  masteredMasteryCount: number;
   packs: ExpansionLevelPackInfo[];
 }
 
@@ -260,8 +285,8 @@ export function getExpansionUnlockSummary(
   currentLevel: AssessmentLevel,
   mastery: Record<string, CompetencyMasteryRecord> = {},
 ): ExpansionUnlockSummary {
-  const levels: Array<2 | 3 | 4> = [2, 3, 4];
-  const packs: ExpansionLevelPackInfo[] = levels.map((lvl) => {
+  const expansionLevels: Array<2 | 3 | 4> = [2, 3, 4];
+  const expansionPacks: ExpansionLevelPackInfo[] = expansionLevels.map((lvl) => {
     const list = ASSESSMENT_EXPANSION_48.filter((ex) => ex.level === lvl);
     const unlocked = currentLevel >= lvl;
     const masteredCount = list.filter(
@@ -269,6 +294,8 @@ export function getExpansionUnlockSummary(
     ).length;
     return {
       level: lvl,
+      tier: 'expansion',
+      unlockMinLevel: lvl,
       totalCount: list.length,
       unlocked,
       masteredCount,
@@ -277,18 +304,49 @@ export function getExpansionUnlockSummary(
     };
   });
 
-  const unlockedExpansionCount = packs
+  const masterySpecs: Array<{ level: 5 | 6; unlockMinLevel: AssessmentLevel }> = [
+    { level: 5, unlockMinLevel: 4 },
+    { level: 6, unlockMinLevel: 5 },
+  ];
+  const masteryPacks: ExpansionLevelPackInfo[] = masterySpecs.map((spec) => {
+    const list = ASSESSMENT_MASTERY_96.filter((ex) => ex.level === spec.level);
+    const unlocked = currentLevel >= spec.unlockMinLevel;
+    const masteredCount = list.filter(
+      (ex) => (getExerciseAttemptRecord(mastery, ex.competencyId, ex.id)?.correctCount ?? 0) > 0,
+    ).length;
+    return {
+      level: spec.level,
+      tier: 'mastery',
+      unlockMinLevel: spec.unlockMinLevel,
+      totalCount: list.length,
+      unlocked,
+      masteredCount,
+      remainingNewCount: Math.max(0, list.length - masteredCount),
+      xpPerCorrect: getExerciseBaseXp(spec.level, 'mastery'),
+    };
+  });
+
+  const unlockedExpansionCount = expansionPacks
     .filter((p) => p.unlocked)
     .reduce((sum, p) => sum + p.totalCount, 0);
-  const masteredExpansionCount = packs.reduce((sum, p) => sum + p.masteredCount, 0);
+  const unlockedMasteryCount = masteryPacks
+    .filter((p) => p.unlocked)
+    .reduce((sum, p) => sum + p.totalCount, 0);
+  const masteredExpansionCount = expansionPacks.reduce((sum, p) => sum + p.masteredCount, 0);
+  const masteredMasteryCount = masteryPacks.reduce((sum, p) => sum + p.masteredCount, 0);
 
   return {
     coreTotal: ASSESSMENT_BANK_96.length,
     expansionTotal: ASSESSMENT_EXPANSION_48.length,
+    masteryTotal: ASSESSMENT_MASTERY_96.length,
     unlockedExpansionCount,
-    totalUnlockedBankSize: ASSESSMENT_BANK_96.length + unlockedExpansionCount,
+    unlockedMasteryCount,
+    totalUnlockedBankSize:
+      ASSESSMENT_BANK_96.length + unlockedExpansionCount + unlockedMasteryCount,
+    totalBankSize: ASSESSMENT_BANK_ALL.length,
     masteredExpansionCount,
-    packs,
+    masteredMasteryCount,
+    packs: [...expansionPacks, ...masteryPacks],
   };
 }
 
@@ -404,12 +462,38 @@ export function gradeAssessmentExercise(
 export function computeOverallLevel(
   masteryByCompetency: Record<string, CompetencyMasteryRecord>,
   totalXp: number,
+  stats?: {
+    totalExercisesDone?: number;
+    totalCorrect?: number;
+    activeDaysCount?: number;
+  },
 ): AssessmentLevel {
-  const records = Object.values(masteryByCompetency);
+  const records = Object.entries(masteryByCompetency)
+    .filter(([k]) => k !== PROGRESSION_META_KEY)
+    .map(([, v]) => v);
   const reachedL1 = records.filter((r) => r.highestLevel >= 1).length;
   const reachedL2 = records.filter((r) => r.highestLevel >= 2).length;
   const reachedL3 = records.filter((r) => r.highestLevel >= 3).length;
   const reachedL4 = records.filter((r) => r.highestLevel >= 4).length;
+  const reachedL5 = records.filter((r) => r.highestLevel >= 5).length;
+  const reachedL6 = records.filter((r) => r.highestLevel >= 6).length;
+
+  const totalDone = stats?.totalExercisesDone ?? 0;
+  const totalCorrect = stats?.totalCorrect ?? 0;
+  const accuracy = totalDone > 0 ? Math.round((totalCorrect / totalDone) * 100) : 100;
+  const activeDays = Math.max(totalDone > 0 ? 1 : 0, stats?.activeDaysCount ?? 1);
+
+  // Level 6 (Đại sứ Công dân Số): full 24/24 L5+, 16+ L6, ≥85% accuracy, ≥5 distinct study days
+  if (reachedL6 >= 16 && reachedL5 >= 24 && accuracy >= 85 && activeDays >= 5) {
+    return 6;
+  }
+  // Level 5 (Thủ lĩnh Số): 12+ L5, 20+ L4+, ≥80% accuracy, ≥3 study days (or 18+ L5 with ≥85% accuracy)
+  if (
+    (reachedL5 >= 12 && reachedL4 >= 20 && accuracy >= 80 && activeDays >= 3) ||
+    (reachedL5 >= 18 && accuracy >= 85)
+  ) {
+    return 5;
+  }
 
   if (reachedL4 >= 12 || (reachedL3 >= 18 && totalXp >= 1500)) {
     return 4;
@@ -427,31 +511,47 @@ const EXERCISE_BY_ID = new Map<string, AssessmentExercise>(
   ASSESSMENT_BANK_ALL.map((ex) => [ex.id, ex]),
 );
 
+export interface ApplyOutcomesOptions {
+  mode?: AssessmentSessionMode;
+  dateKey?: string;
+}
+
 export interface ApplyOutcomesResult {
   profile: LearnerProfile;
   normalizedOutcomes: AssessmentExerciseOutcome[];
   xpAdded: number;
+  dailyBonusXp: number;
+  dailyCapApplied: boolean;
 }
 
 /**
- * Authoritatively applies session outcomes to a learner profile, updating per-exercise history
- * and strictly enforcing the anti-farming retry XP caps server-side.
+ * Authoritatively applies session outcomes to a learner profile, updating per-exercise history,
+ * enforcing anti-farming retry XP caps + sustainable 600 XP/day reward cap, and updating
+ * daily study streak & Daily Challenge completion (+150 XP bonus once per day).
  */
 export function applyAssessmentOutcomesDetailed(
   profile: LearnerProfile,
   outcomes: AssessmentExerciseOutcome[],
   maxCombo: number,
+  options: ApplyOutcomesOptions = {},
 ): ApplyOutcomesResult {
   const now = new Date().toISOString();
+  const dateKey = options.dateKey || getLocalDateKey(now);
   const nextMastery: Record<string, CompetencyMasteryRecord> = {};
   for (const [cid, rec] of Object.entries(profile.masteryByCompetency ?? {})) {
+    if (cid === PROGRESSION_META_KEY) continue;
     nextMastery[cid] = {
       ...rec,
       exerciseHistory: rec.exerciseHistory ? { ...rec.exerciseHistory } : {},
     };
   }
 
-  let addedXp = 0;
+  const prevDailyXp =
+    profile.dailyXpDate === dateKey ? Math.max(0, profile.dailyXpEarned ?? 0) : 0;
+  let remainingDailyCap = Math.max(0, DAILY_XP_CAP - prevDailyXp);
+  let dailyCapApplied = false;
+
+  let addedRegularXp = 0;
   let addedCorrect = 0;
   let runningCombo = 0;
   const normalizedOutcomes: AssessmentExerciseOutcome[] = [];
@@ -485,12 +585,19 @@ export function applyAssessmentOutcomesDetailed(
 
     // Authoritative XP: never exceed the policy ceiling (prevents client spoofing & XP farming)
     const requestedXp = Math.max(0, Math.round(out.xpEarned || 0));
-    const authoritativeXp =
+    const uncappedXp =
       requestedXp > 0
         ? Math.min(requestedXp, policy.xpEarned)
         : policy.retryTier === 'practice_no_xp' || policy.retryTier === 'repeat_wrong_no_xp'
           ? 0
           : policy.xpEarned;
+
+    // Sustainable daily reward cap (600 XP/day): students can still practice freely & raise mastery!
+    const authoritativeXp = Math.min(uncappedXp, remainingDailyCap);
+    if (uncappedXp > authoritativeXp) {
+      dailyCapApplied = true;
+    }
+    remainingDailyCap = Math.max(0, remainingDailyCap - authoritativeXp);
 
     history[out.exerciseId] = {
       attempts: (priorEx?.attempts ?? 0) + 1,
@@ -514,7 +621,7 @@ export function applyAssessmentOutcomesDetailed(
       exerciseHistory: history,
     };
 
-    addedXp += authoritativeXp;
+    addedRegularXp += authoritativeXp;
     if (out.isCorrect) addedCorrect += 1;
 
     normalizedOutcomes.push({
@@ -525,17 +632,52 @@ export function applyAssessmentOutcomesDetailed(
     });
   }
 
-  const nextTotalXp = profile.totalXp + addedXp;
-  const computedLevel = computeOverallLevel(nextMastery, nextTotalXp);
+  // Daily Challenge completion bonus (+150 XP once per calendar day when finishing >= 50% right)
+  const isDailyChallenge = options.mode === 'daily_challenge';
+  const alreadyCompletedToday = hasCompletedDailyChallenge(profile, dateKey);
+  const qualifiedDailyBonus =
+    isDailyChallenge &&
+    !alreadyCompletedToday &&
+    outcomes.length > 0 &&
+    addedCorrect >= Math.ceil(outcomes.length * 0.5);
+  const dailyBonusXp = qualifiedDailyBonus ? DAILY_CHALLENGE_BONUS_XP : 0;
+
+  const streakUpdate =
+    outcomes.length > 0
+      ? computeNextStreakFields(profile, dateKey, qualifiedDailyBonus)
+      : {
+          streakDays: profile.streakDays ?? 0,
+          bestStreakDays: profile.bestStreakDays ?? 0,
+          activeDaysCount: profile.activeDaysCount ?? 0,
+          lastStudyDate: profile.lastStudyDate ?? '',
+          dailyChallengeCompletedDates: profile.dailyChallengeCompletedDates ?? [],
+        };
+
+  const totalXpAdded = addedRegularXp + dailyBonusXp;
+  const nextTotalXp = profile.totalXp + totalXpAdded;
+  const nextTotalDone = profile.totalExercisesDone + outcomes.length;
+  const nextTotalCorrect = profile.totalCorrect + addedCorrect;
+  const computedLevel = computeOverallLevel(nextMastery, nextTotalXp, {
+    totalExercisesDone: nextTotalDone,
+    totalCorrect: nextTotalCorrect,
+    activeDaysCount: streakUpdate.activeDaysCount,
+  });
 
   const updatedProfile: LearnerProfile = {
     ...profile,
     currentLevel: Math.max(profile.currentLevel, computedLevel) as AssessmentLevel,
     totalXp: nextTotalXp,
     bestCombo: Math.max(profile.bestCombo, maxCombo),
-    totalExercisesDone: profile.totalExercisesDone + outcomes.length,
-    totalCorrect: profile.totalCorrect + addedCorrect,
+    totalExercisesDone: nextTotalDone,
+    totalCorrect: nextTotalCorrect,
     masteryByCompetency: nextMastery,
+    streakDays: streakUpdate.streakDays,
+    bestStreakDays: streakUpdate.bestStreakDays,
+    activeDaysCount: streakUpdate.activeDaysCount,
+    lastStudyDate: streakUpdate.lastStudyDate || undefined,
+    dailyChallengeCompletedDates: streakUpdate.dailyChallengeCompletedDates,
+    dailyXpDate: dateKey,
+    dailyXpEarned: prevDailyXp + addedRegularXp,
     updatedAt: now,
     lastActiveAt: now,
   };
@@ -543,7 +685,9 @@ export function applyAssessmentOutcomesDetailed(
   return {
     profile: updatedProfile,
     normalizedOutcomes,
-    xpAdded: addedXp,
+    xpAdded: totalXpAdded,
+    dailyBonusXp,
+    dailyCapApplied,
   };
 }
 
@@ -551,8 +695,9 @@ export function applyAssessmentOutcomesToProfile(
   profile: LearnerProfile,
   outcomes: AssessmentExerciseOutcome[],
   maxCombo: number,
+  options: ApplyOutcomesOptions = {},
 ): LearnerProfile {
-  return applyAssessmentOutcomesDetailed(profile, outcomes, maxCombo).profile;
+  return applyAssessmentOutcomesDetailed(profile, outcomes, maxCombo, options).profile;
 }
 
 /**
@@ -668,8 +813,70 @@ export function buildAdvancedExpansionDeck(
 }
 
 /**
- * Progressive climb (Level 1 -> Level 4) for one specific competency (1.1 .. 6.3),
- * automatically appending any unlocked higher-level expansion exercises for that competency!
+ * Dedicated Mastery Pack deck for Level 5 (Thủ lĩnh Số · 48 questions) or
+ * Level 6 (Đại sứ Công dân Số · 48 questions), prioritizing unattempted items.
+ */
+export function buildMasteryPackDeck(
+  level: 5 | 6,
+  mastery: Record<string, CompetencyMasteryRecord>,
+  count = 10,
+  seed = String(Date.now()),
+  currentLevel: AssessmentLevel = level,
+): AssessmentExercise[] {
+  const minRequired: AssessmentLevel = level === 5 ? 4 : 5;
+  if (currentLevel < minRequired) return [];
+  const pool = ASSESSMENT_MASTERY_96.filter((ex) => ex.level === level);
+  const ordered = deterministicShuffle(pool, `${seed}-mastery-l${level}`).sort((a, b) => {
+    const bucketDiff = exerciseFreshnessBucket(a, mastery) - exerciseFreshnessBucket(b, mastery);
+    if (bucketDiff !== 0) return bucketDiff;
+    const compUnmasteredA = (mastery[a.competencyId]?.highestLevel ?? 0) < level ? 0 : 1;
+    const compUnmasteredB = (mastery[b.competencyId]?.highestLevel ?? 0) < level ? 0 : 1;
+    return compUnmasteredA - compUnmasteredB;
+  });
+  return ordered.slice(0, Math.min(count, ordered.length));
+}
+
+/**
+ * Deterministic 6-question Daily Challenge (1 question from each of the 6 official domains),
+ * seeded by local calendar date (`YYYY-MM-DD`). Prioritizes unmastered & higher-tier unlocked
+ * questions (including L5-L6 for L4+ learners) so returning every day feels fresh and purposeful.
+ */
+export function buildDailyChallengeDeck(
+  currentLevel: AssessmentLevel,
+  mastery: Record<string, CompetencyMasteryRecord> = {},
+  dateKey = getLocalDateKey(),
+): AssessmentExercise[] {
+  const unlockedBank = getUnlockedAssessmentBank(currentLevel);
+  const picked: AssessmentExercise[] = [];
+  const usedIds = new Set<string>();
+
+  for (const domain of COMPETENCY_DOMAINS) {
+    const domainComps = COMPETENCIES_24.filter((c) => c.domainId === domain.id);
+    const domainPool = unlockedBank.filter((ex) =>
+      domainComps.some((c) => c.id === ex.competencyId),
+    );
+    const ordered = deterministicShuffle(domainPool, `daily-${dateKey}-d${domain.id}`).sort(
+      (a, b) => {
+        const bucketDiff = exerciseFreshnessBucket(a, mastery) - exerciseFreshnessBucket(b, mastery);
+        if (bucketDiff !== 0) return bucketDiff;
+        // Prefer questions matching or 1 step above the student's current level
+        const desired = Math.min(6, currentLevel + (currentLevel >= 4 ? 1 : 0));
+        return Math.abs(a.level - desired) - Math.abs(b.level - desired);
+      },
+    );
+    const chosen = ordered.find((ex) => !usedIds.has(ex.id));
+    if (chosen) {
+      picked.push(chosen);
+      usedIds.add(chosen.id);
+    }
+  }
+
+  return picked;
+}
+
+/**
+ * Progressive climb (Level 1 -> Level 6) for one specific competency (1.1 .. 6.3),
+ * automatically appending any unlocked expansion & mastery exercises for that competency!
  */
 export function buildCompetencyFocusDeck(
   competencyId: string,
@@ -680,7 +887,8 @@ export function buildCompetencyFocusDeck(
     .filter((ex) => ex.competencyId === competencyId)
     .sort((a, b) => {
       if (a.level !== b.level) return a.level - b.level;
-      return (a.tier === 'expansion' ? 1 : 0) - (b.tier === 'expansion' ? 1 : 0);
+      const tierRank = (t?: string) => (t === 'mastery' ? 2 : t === 'expansion' ? 1 : 0);
+      return tierRank(a.tier) - tierRank(b.tier);
     });
 }
 
@@ -713,8 +921,8 @@ export function buildVarietySprintDeck(
     const recB = mastery[b.competencyId];
     const attemptsA = recA?.attempts ?? 0;
     const attemptsB = recB?.attempts ?? 0;
-    const targetLevelA = Math.min(4, Math.max(currentLevel, (recA?.highestLevel ?? 0) + 1));
-    const targetLevelB = Math.min(4, Math.max(currentLevel, (recB?.highestLevel ?? 0) + 1));
+    const targetLevelA = Math.min(6, Math.max(currentLevel, (recA?.highestLevel ?? 0) + 1));
+    const targetLevelB = Math.min(6, Math.max(currentLevel, (recB?.highestLevel ?? 0) + 1));
     const distA = Math.abs(a.level - targetLevelA);
     const distB = Math.abs(b.level - targetLevelB);
     return attemptsA * 2 + distA - (attemptsB * 2 + distB);
@@ -781,7 +989,7 @@ export function computeDomainMasterySummary(
       masteredCount,
       proficientCount,
       averageLevel: Number((levelSum / total).toFixed(1)),
-      percentComplete: Math.round((levelSum / (total * 4)) * 100),
+      percentComplete: Math.min(100, Math.round((levelSum / (total * 6)) * 100)),
     };
   });
 }
@@ -826,7 +1034,9 @@ export function buildPublicLearnerHonorList(
       return true;
     })
     .map((p) => {
-      const records = Object.values(p.masteryByCompetency ?? {});
+      const records = Object.entries(p.masteryByCompetency ?? {})
+        .filter(([k]) => k !== PROGRESSION_META_KEY)
+        .map(([, v]) => v);
       const masteredCount = records.filter((r) => r.highestLevel >= 1).length;
       const expertCount = records.filter((r) => r.highestLevel >= 3).length;
       const accuracyPercent =
@@ -836,6 +1046,7 @@ export function buildPublicLearnerHonorList(
       const learnerAwards = (awardsByUid.get(p.uid) ?? []).sort((a, b) =>
         b.createdAt.localeCompare(a.createdAt),
       );
+      const prestige = computePrestigeAndBadges(p);
 
       return {
         uid: p.uid,
@@ -852,6 +1063,9 @@ export function buildPublicLearnerHonorList(
         totalExercisesDone: p.totalExercisesDone,
         awardsCount: learnerAwards.length,
         latestBadgeTitle: learnerAwards[0]?.badgeTitle,
+        prestigeStars: prestige.stars,
+        streakDays: Math.max(0, p.streakDays ?? 0),
+        domainBadgesCount: prestige.earnedDomainBadgesCount,
         lastActiveAt: p.lastActiveAt,
       };
     })
@@ -863,8 +1077,8 @@ export function buildPublicLearnerHonorList(
 }
 
 /**
- * Deep-sanitizes masteryByCompetency for Firestore (strips undefined values,
- * enforces finite integer bounds and string length limits).
+ * Deep-sanitizes masteryByCompetency for Firestore (strips undefined values and reserved
+ * progression metadata keys, enforces finite integer bounds up to L6 and string limits).
  */
 export function sanitizeMasteryForFirestore(
   mastery: Record<string, CompetencyMasteryRecord> | undefined,
@@ -873,9 +1087,10 @@ export function sanitizeMasteryForFirestore(
   if (!mastery || typeof mastery !== 'object') return clean;
 
   for (const [rawCompId, rec] of Object.entries(mastery)) {
+    if (rawCompId === PROGRESSION_META_KEY) continue;
     if (!rec || typeof rec !== 'object') continue;
     const compId = String(rec.competencyId || rawCompId).trim().slice(0, 16);
-    if (!compId) continue;
+    if (!compId || compId === PROGRESSION_META_KEY) continue;
 
     const cleanHistory: Record<string, ExerciseAttemptRecord> = {};
     if (rec.exerciseHistory && typeof rec.exerciseHistory === 'object') {
@@ -898,7 +1113,7 @@ export function sanitizeMasteryForFirestore(
       }
     }
 
-    const lvlNum = Math.max(0, Math.min(4, Math.round(Number(rec.highestLevel) || 0)));
+    const lvlNum = Math.max(0, Math.min(6, Math.round(Number(rec.highestLevel) || 0)));
     clean[compId] = {
       competencyId: compId,
       highestLevel: lvlNum as 0 | AssessmentLevel,
@@ -915,7 +1130,7 @@ export function sanitizeMasteryForFirestore(
 /**
  * Monotonically merges two LearnerProfile snapshots for the same uid so switching devices,
  * reloading a browser, or reconciling Cloud Firestore + local storage NEVER wipes prior
- * 24-competency mastery, per-exercise history, XP, or unlocked levels.
+ * 24-competency mastery, per-exercise history, XP, streaks, daily progress, or unlocked levels.
  */
 export function mergeLearnerProfiles(
   a: LearnerProfile,
@@ -986,7 +1201,42 @@ export function mergeLearnerProfiles(
     Math.max(a.totalCorrect || 0, b.totalCorrect || 0),
   );
   const mergedBestCombo = Math.max(a.bestCombo || 0, b.bestCombo || 0);
-  const computedLevel = computeOverallLevel(mergedMastery, mergedTotalXp);
+  const mergedStreakDays = Math.max(a.streakDays ?? 0, b.streakDays ?? 0);
+  const mergedBestStreak = Math.max(a.bestStreakDays ?? 0, b.bestStreakDays ?? 0, mergedStreakDays);
+  const mergedActiveDays = Math.max(
+    mergedTotalDone > 0 ? 1 : 0,
+    a.activeDaysCount ?? 0,
+    b.activeDaysCount ?? 0,
+  );
+  const mergedLastStudyDate =
+    (a.lastStudyDate || '') >= (b.lastStudyDate || '')
+      ? a.lastStudyDate || b.lastStudyDate
+      : b.lastStudyDate;
+  const mergedDailyDates = Array.from(
+    new Set([
+      ...(a.dailyChallengeCompletedDates ?? []),
+      ...(b.dailyChallengeCompletedDates ?? []),
+    ]),
+  )
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    .sort()
+    .slice(-30);
+  const latestDailyXpDate =
+    (a.dailyXpDate || '') >= (b.dailyXpDate || '')
+      ? a.dailyXpDate || b.dailyXpDate
+      : b.dailyXpDate;
+  const mergedDailyXpEarned =
+    a.dailyXpDate === latestDailyXpDate && b.dailyXpDate === latestDailyXpDate
+      ? Math.max(a.dailyXpEarned ?? 0, b.dailyXpEarned ?? 0)
+      : a.dailyXpDate === latestDailyXpDate
+        ? a.dailyXpEarned ?? 0
+        : b.dailyXpEarned ?? 0;
+
+  const computedLevel = computeOverallLevel(mergedMastery, mergedTotalXp, {
+    totalExercisesDone: mergedTotalDone,
+    totalCorrect: mergedTotalCorrect,
+    activeDaysCount: mergedActiveDays,
+  });
   const mergedLevel = Math.max(
     a.currentLevel || 1,
     b.currentLevel || 1,
@@ -1018,6 +1268,13 @@ export function mergeLearnerProfiles(
     totalExercisesDone: mergedTotalDone,
     totalCorrect: mergedTotalCorrect,
     masteryByCompetency: mergedMastery,
+    streakDays: mergedStreakDays,
+    bestStreakDays: mergedBestStreak,
+    activeDaysCount: mergedActiveDays,
+    lastStudyDate: mergedLastStudyDate || undefined,
+    dailyChallengeCompletedDates: mergedDailyDates,
+    dailyXpDate: latestDailyXpDate || undefined,
+    dailyXpEarned: mergedDailyXpEarned,
     createdAt:
       a.createdAt && b.createdAt
         ? a.createdAt <= b.createdAt
@@ -1308,11 +1565,11 @@ export function buildHomeHonorNominations(
       categoryId: 'expert_pioneer',
       titleVi: 'Tiên phong Cấp độ Cao',
       titleEn: 'Advanced Level Pioneer',
-      reasonVi: `Đạt Cấp ${pioneer.currentLevel}/4 với ${expertOf(pioneer)} năng lực đạt mức Thành thạo – Chuyên gia.`,
-      reasonEn: `Reached Level ${pioneer.currentLevel}/4 with ${expertOf(pioneer)} proficient/expert skills.`,
+      reasonVi: `Đạt Cấp ${pioneer.currentLevel}/6 với ${expertOf(pioneer)} năng lực đạt mức Thành thạo – Chuyên gia – Đại sứ.`,
+      reasonEn: `Reached Level ${pioneer.currentLevel}/6 with ${expertOf(pioneer)} proficient/expert/ambassador skills.`,
       suggestedBadgeId: 'ai_explorer',
       learner: pioneer,
-      metricLabel: `Cấp ${pioneer.currentLevel}/4 · ${expertOf(pioneer)} NL cao`,
+      metricLabel: `Cấp ${pioneer.currentLevel}/6 · ${expertOf(pioneer)} NL cao`,
     });
   }
 

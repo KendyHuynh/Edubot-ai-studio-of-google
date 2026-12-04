@@ -66,9 +66,15 @@ export function ensureTenGroupArenasStore(
   return store.tenGroupArenas;
 }
 
-function findLessonReadOnly(store: StoreData, lessonId: string): Lesson | null {
-  const raw = (store.lessons ?? []).find((l) => l.id === lessonId);
-  if (!raw) return null;
+function findLessonReadOnly(
+  store: StoreData,
+  lessonId: string,
+  classKey?: string,
+): Lesson | null {
+  const raw =
+    (store.lessons ?? []).find((l) => l.id === lessonId) ??
+    (classKey ? store.tenGroupArenas?.[classKey]?.embeddedLesson : undefined);
+  if (!raw || raw.id !== lessonId) return null;
   const recovered = recoverMissingCorrectAnswers([raw]);
   return recovered[0] ?? raw;
 }
@@ -286,7 +292,7 @@ export function gradeAndStoreTenGroupArenaAnswer(
     };
   }
 
-  const lesson = findLessonReadOnly(store, lessonId);
+  const lesson = findLessonReadOnly(store, lessonId, classKey);
   if (!lesson) {
     return { ok: false, status: 404, error: 'Không tìm thấy bài học của phiên Đấu trường.' };
   }
@@ -375,15 +381,30 @@ export function gradeAndStoreTenGroupArenaAnswer(
         updatedAt: new Date().toISOString(),
       },
       submissions: [submission],
+      embeddedLesson: lesson,
     };
   } else {
     arenas[classKey].submissions = mergeTenGroupArenaSubmissions(
       arenas[classKey].submissions ?? [],
       [submission],
     );
+    if (!arenas[classKey].embeddedLesson) {
+      arenas[classKey].embeddedLesson = lesson;
+    }
   }
 
   return { ok: true, submission, alreadySubmitted: false };
+}
+
+function stripAnswersForStudent(lesson: Lesson | null): Lesson | null {
+  if (!lesson) return null;
+  return {
+    ...lesson,
+    questions: lesson.questions.map((q) => ({
+      ...q,
+      correctAnswer: undefined,
+    })),
+  };
 }
 
 /**
@@ -395,14 +416,16 @@ export function buildTenGroupArenaPublicResponse(
   classId: string,
   remoteArena?: TenGroupArenaState | null,
   remoteSubmissions: TenGroupArenaRoundSubmission[] = [],
+  remoteEmbeddedLesson?: Lesson | null,
 ): {
   arena: TenGroupArenaState | null;
   submissions: TenGroupArenaRoundSubmission[];
   revealedAnswer: TenGroupArenaRevealedAnswer | null;
+  lesson: Lesson | null;
 } {
   const classKey = normalizeClassCode(classId);
   if (!classKey) {
-    return { arena: null, submissions: [], revealedAnswer: null };
+    return { arena: null, submissions: [], revealedAnswer: null, lesson: null };
   }
 
   const arenas = ensureTenGroupArenasStore(store);
@@ -418,8 +441,13 @@ export function buildTenGroupArenaPublicResponse(
       arenas[classKey] = {
         state: remoteArena,
         submissions: mergeTenGroupArenaSubmissions(localRec?.submissions ?? [], remoteSubmissions),
+        embeddedLesson: remoteEmbeddedLesson ?? localRec?.embeddedLesson,
       };
+    } else if (remoteEmbeddedLesson && arenas[classKey]) {
+      arenas[classKey].embeddedLesson = remoteEmbeddedLesson;
     }
+  } else if (remoteEmbeddedLesson && arenas[classKey]) {
+    arenas[classKey].embeddedLesson = remoteEmbeddedLesson;
   }
 
   const mergedSubmissions = mergeTenGroupArenaSubmissions(
@@ -430,6 +458,10 @@ export function buildTenGroupArenaPublicResponse(
     arenas[classKey].submissions = mergedSubmissions;
   }
 
+  const resolvedLesson = arena
+    ? findLessonReadOnly(store, arena.lessonId, classKey) ?? remoteEmbeddedLesson ?? null
+    : null;
+
   let revealedAnswer: TenGroupArenaRevealedAnswer | null = null;
   if (
     arena &&
@@ -438,8 +470,7 @@ export function buildTenGroupArenaPublicResponse(
       arena.phase === 'round_leaderboard' ||
       arena.phase === 'podium')
   ) {
-    const lesson = findLessonReadOnly(store, arena.lessonId);
-    const currentQ = lesson?.questions[arena.currentQuestionIndex];
+    const currentQ = resolvedLesson?.questions[arena.currentQuestionIndex];
     if (currentQ) {
       revealedAnswer = {
         questionId: currentQ.id,
@@ -453,5 +484,6 @@ export function buildTenGroupArenaPublicResponse(
     arena,
     submissions: mergedSubmissions,
     revealedAnswer,
+    lesson: stripAnswersForStudent(resolvedLesson),
   };
 }

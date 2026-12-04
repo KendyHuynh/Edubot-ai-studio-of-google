@@ -31,8 +31,10 @@ import { ASSESSMENT_LEVELS } from '../shared/assessmentBank';
 import {
   buildAdvancedExpansionDeck,
   buildCompetencyFocusDeck,
+  buildDailyChallengeDeck,
   buildDiagnosticDeck,
   buildLevelChallengeDeck,
+  buildMasteryPackDeck,
   buildVarietySprintDeck,
   computeDomainMasterySummary,
   getExpansionUnlockSummary,
@@ -40,6 +42,7 @@ import {
   getRecommendedCompetencies,
   mergeLearnerProfiles,
 } from '../shared/assessmentEngine';
+import { AssessmentMasteryDashboard } from './AssessmentMasteryDashboard';
 import { COMPETENCIES_24, COMPETENCY_DOMAINS, getCompetencyById } from '../shared/competencies';
 import {
   AssessmentExercise,
@@ -1272,7 +1275,48 @@ export function SelfAssessmentHub({
           </div>
         </div>
 
-        {/* Progressive Higher-Level Expansion Bank (96 -> 144 Questions!) */}
+        {/* Daily Challenge, Streak, Daily XP Cap, L5-L6 Mastery Packs, Prestige Stars & 6 Domain Badges */}
+        {profile && (
+          <AssessmentMasteryDashboard
+            profile={profile}
+            unlockSummary={expansionSummary}
+            lang={lang}
+            onStartDailyChallenge={() =>
+              setActiveRun({
+                title:
+                  lang === 'vi'
+                    ? 'Thử thách Hôm nay · 6 Miền Năng lực (+150 XP)'
+                    : 'Daily Challenge · 6 Domains (+150 XP)',
+                mode: 'daily_challenge',
+                targetLevel: currentLevel,
+                exercises: buildDailyChallengeDeck(currentLevel, mastery),
+              })
+            }
+            onStartMasteryPack={(lvl) =>
+              setActiveRun({
+                title:
+                  lang === 'vi'
+                    ? lvl === 5
+                      ? 'Kho Chuyên Sâu Cấp 5 · Thủ lĩnh Số'
+                      : 'Kho Đại Sứ Cấp 6 · Công dân Số'
+                    : lvl === 5
+                      ? 'Level 5 Mastery · Digital Leader'
+                      : 'Level 6 Mastery · Digital Ambassador',
+                mode: 'level_challenge',
+                targetLevel: lvl,
+                exercises: buildMasteryPackDeck(
+                  lvl,
+                  mastery,
+                  10,
+                  `mastery-l${lvl}-${Date.now()}`,
+                  currentLevel,
+                ),
+              })
+            }
+          />
+        )}
+
+        {/* Progressive Higher-Level Expansion Bank (96 -> 144 -> 240 Questions!) */}
         <div className="bg-indigo-50/50 border border-indigo-200 rounded-2xl p-6 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="space-y-1">
@@ -1280,19 +1324,19 @@ export function SelfAssessmentHub({
                 <Sparkles className="w-4 h-4" />
                 <span>
                   {lang === 'vi'
-                    ? `Kho Mở Rộng Theo Cấp Độ · Đã mở ${expansionSummary.totalUnlockedBankSize} / ${expansionSummary.coreTotal + expansionSummary.expansionTotal} bài tập`
-                    : `Progressive Expansion Bank · ${expansionSummary.totalUnlockedBankSize} / ${expansionSummary.coreTotal + expansionSummary.expansionTotal} Unlocked`}
+                    ? `Kho Mở Rộng & Chuyên Sâu · Đã mở ${expansionSummary.totalUnlockedBankSize} / ${expansionSummary.totalBankSize} bài tập`
+                    : `Progressive Bank · ${expansionSummary.totalUnlockedBankSize} / ${expansionSummary.totalBankSize} Unlocked`}
                 </span>
               </div>
               <h2 className="text-lg font-bold text-slate-900">
                 {lang === 'vi'
-                  ? 'Lên cấp cao hơn để mở thêm +48 câu hỏi thực chiến chuyên sâu (+20% XP)'
-                  : 'Level Up to Unlock +48 Deeper Practice Challenges (+20% XP)'}
+                  ? 'Lên cấp cao hơn để mở khóa từ 96 → 144 → 240 câu hỏi thực chiến chuyên sâu'
+                  : 'Level Up to Unlock 96 → 144 → 240 Deeper Practice Challenges'}
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 max-w-2xl">
                 {lang === 'vi'
-                  ? 'Ngoài 96 câu hỏi cốt lõi (đủ 24 năng lực × 4 cấp), mỗi khi em thăng hạng lên Cấp 2, Cấp 3 và Cấp 4, hệ thống sẽ tự động mở khóa thêm các gói câu hỏi nâng cao thưởng XP cao hơn để em luyện tập càng nhiều càng giỏi!'
-                  : 'Beyond the 96 core items, reaching Levels 2, 3, and 4 automatically unlocks bonus expansion packs with +20% XP for deeper practice!'}
+                  ? 'Ngoài 96 câu hỏi cốt lõi, đạt Cấp 2–4 mở thêm +48 câu Mở rộng (+20% XP); đạt Cấp 4 mở +48 câu Cấp 5 (Thủ lĩnh Số) và đạt Cấp 5 mở +48 câu Cấp 6 (Đại sứ Công dân Số)!'
+                  : 'Beyond 96 core items, Levels 2–4 unlock +48 expansion challenges, Level 4 unlocks +48 L5 Digital Leader items, and Level 5 unlocks +48 L6 Digital Ambassador items!'}
               </p>
             </div>
 
@@ -1303,10 +1347,10 @@ export function SelfAssessmentHub({
                 setActiveRun({
                   title:
                     lang === 'vi'
-                      ? `Kho Mở Rộng Cấp ${currentLevel} (+20% XP)`
-                      : `Level ${currentLevel} Expansion Pack (+20% XP)`,
+                      ? `Kho Mở Rộng Cấp ${Math.min(4, currentLevel)} (+20% XP)`
+                      : `Level ${Math.min(4, currentLevel)} Expansion Pack (+20% XP)`,
                   mode: 'advanced_pack',
-                  targetLevel: currentLevel,
+                  targetLevel: Math.min(4, currentLevel) as AssessmentLevel,
                   exercises: buildAdvancedExpansionDeck(
                     currentLevel,
                     mastery,
@@ -1338,67 +1382,69 @@ export function SelfAssessmentHub({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {expansionSummary.packs.map((pack) => (
-              <div
-                key={pack.level}
-                className={`p-4 rounded-xl border flex flex-col justify-between gap-2.5 ${
-                  pack.unlocked
-                    ? 'bg-white border-indigo-200'
-                    : 'bg-white/60 border-slate-200 opacity-80'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-0.5 rounded-full border ${
-                      pack.unlocked
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        : 'bg-slate-100 text-slate-600 border-slate-200'
-                    }`}
-                  >
-                    {pack.unlocked ? (
-                      <Unlock className="w-3 h-3" />
-                    ) : (
-                      <Lock className="w-3 h-3" />
-                    )}
-                    <span>
-                      {pack.unlocked
-                        ? lang === 'vi'
-                          ? `Gói Cấp ${pack.level}+ · Đã mở`
-                          : `Level ${pack.level}+ · Unlocked`
-                        : lang === 'vi'
-                          ? `Gói Cấp ${pack.level}+ · Khóa`
-                          : `Level ${pack.level}+ · Locked`}
+            {expansionSummary.packs
+              .filter((p) => p.tier === 'expansion')
+              .map((pack) => (
+                <div
+                  key={pack.level}
+                  className={`p-4 rounded-xl border flex flex-col justify-between gap-2.5 ${
+                    pack.unlocked
+                      ? 'bg-white border-indigo-200'
+                      : 'bg-white/60 border-slate-200 opacity-80'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-0.5 rounded-full border ${
+                        pack.unlocked
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      {pack.unlocked ? (
+                        <Unlock className="w-3 h-3" />
+                      ) : (
+                        <Lock className="w-3 h-3" />
+                      )}
+                      <span>
+                        {pack.unlocked
+                          ? lang === 'vi'
+                            ? `Gói Cấp ${pack.level}+ · Đã mở`
+                            : `Level ${pack.level}+ · Unlocked`
+                          : lang === 'vi'
+                            ? `Gói Cấp ${pack.level}+ · Khóa`
+                            : `Level ${pack.level}+ · Locked`}
+                      </span>
                     </span>
-                  </span>
-                  <span className="font-mono-num text-xs font-bold text-indigo-700">
-                    +{pack.xpPerCorrect} XP/câu
-                  </span>
+                    <span className="font-mono-num text-xs font-bold text-indigo-700">
+                      +{pack.xpPerCorrect} XP/câu
+                    </span>
+                  </div>
+                  <p className="text-sm font-bold text-slate-900">
+                    +{pack.totalCount}{' '}
+                    {lang === 'vi'
+                      ? pack.level === 2
+                        ? 'câu Thực hành mở rộng (đủ 6 miền)'
+                        : pack.level === 3
+                          ? 'câu Thành thạo chuyên sâu (đủ 6 miền)'
+                          : 'câu Chuyên gia Số & Đạo đức AI'
+                      : `Level ${pack.level}+ Expansion Exercises`}
+                  </p>
+                  <p className="text-xs text-slate-600 tabular-nums">
+                    {pack.unlocked
+                      ? lang === 'vi'
+                        ? `Đã chinh phục: ${pack.masteredCount}/${pack.totalCount} câu (Còn ${pack.remainingNewCount} câu mới)`
+                        : `Mastered: ${pack.masteredCount}/${pack.totalCount} (${pack.remainingNewCount} new left)`
+                      : lang === 'vi'
+                        ? `Đạt Cấp độ ${pack.level} để tự động mở khóa thêm ${pack.totalCount} câu hỏi mới.`
+                        : `Reach Level ${pack.level} to unlock ${pack.totalCount} new questions.`}
+                  </p>
                 </div>
-                <p className="text-sm font-bold text-slate-900">
-                  +{pack.totalCount}{' '}
-                  {lang === 'vi'
-                    ? pack.level === 2
-                      ? 'câu Thực hành mở rộng (đủ 6 miền)'
-                      : pack.level === 3
-                        ? 'câu Thành thạo chuyên sâu (đủ 6 miền)'
-                        : 'câu Chuyên gia Số & Đạo đức AI'
-                    : `Level ${pack.level}+ Expansion Exercises`}
-                </p>
-                <p className="text-xs text-slate-600 tabular-nums">
-                  {pack.unlocked
-                    ? lang === 'vi'
-                      ? `Đã chinh phục: ${pack.masteredCount}/${pack.totalCount} câu (Còn ${pack.remainingNewCount} câu mới)`
-                      : `Mastered: ${pack.masteredCount}/${pack.totalCount} (${pack.remainingNewCount} new left)`
-                    : lang === 'vi'
-                      ? `Đạt Cấp độ ${pack.level} để tự động mở khóa thêm ${pack.totalCount} câu hỏi mới.`
-                      : `Reach Level ${pack.level} to unlock ${pack.totalCount} new questions.`}
-                </p>
-              </div>
-            ))}
+              ))}
           </div>
         </div>
 
-        {/* Level Challenges (Level 1 -> Level 4) */}
+        {/* Level Challenges (Level 1 -> Level 6) */}
         <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1406,50 +1452,72 @@ export function SelfAssessmentHub({
                 <Layers className="w-5 h-5 text-sky-600" />
                 <span>
                   {lang === 'vi'
-                    ? 'Chinh phục 4 Cấp độ Năng lực Số'
-                    : 'Conquer 4 Digital Competency Levels'}
+                    ? 'Chinh phục 6 Cấp độ Năng lực Số (L1 → L6)'
+                    : 'Conquer 6 Digital Competency Levels (L1 → L6)'}
                 </span>
               </h2>
               <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
                 {lang === 'vi'
-                  ? 'Mỗi lượt tự động ưu tiên câu chưa làm đúng và tự động trộn thêm các câu Mở rộng đã mở khóa ở cấp độ tương ứng.'
-                  : 'Prioritizes unmastered questions and automatically mixes in unlocked higher-level expansion items.'}
+                  ? 'Mỗi lượt ưu tiên câu mới chưa chinh phục. Cấp 5 (Thủ lĩnh Số) mở từ L4; Cấp 6 (Đại sứ Công dân Số) mở từ L5.'
+                  : 'Prioritizes fresh unmastered questions. Level 5 unlocks at L4; Level 6 unlocks at L5.'}
               </p>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
             {ASSESSMENT_LEVELS.map((lvl) => {
               const clearedAtLevel = Object.values(mastery).filter(
                 (m) => m.highestLevel >= lvl.level,
               ).length;
               const pct = Math.round((clearedAtLevel / 24) * 100);
               const expPack = expansionSummary.packs.find((p) => p.level === lvl.level);
+              const isLockedLevel =
+                (lvl.level === 5 && currentLevel < 4) ||
+                (lvl.level === 6 && currentLevel < 5);
+
               return (
                 <button
                   key={lvl.level}
                   type="button"
-                  onClick={() =>
+                  disabled={isLockedLevel}
+                  onClick={() => {
+                    if (isLockedLevel) return;
+                    const exercises =
+                      lvl.level === 5 || lvl.level === 6
+                        ? buildMasteryPackDeck(
+                            lvl.level,
+                            mastery,
+                            10,
+                            `lvl-${lvl.level}-${Date.now()}`,
+                            currentLevel,
+                          )
+                        : buildLevelChallengeDeck(
+                            lvl.level,
+                            mastery,
+                            10,
+                            `lvl-${lvl.level}-${Date.now()}`,
+                            currentLevel,
+                          );
+                    if (exercises.length === 0) return;
                     setActiveRun({
                       title: lang === 'vi' ? `Thử thách ${lvl.nameVi}` : `${lvl.nameEn} Challenge`,
                       mode: 'level_challenge',
                       targetLevel: lvl.level,
-                      exercises: buildLevelChallengeDeck(
-                        lvl.level,
-                        mastery,
-                        10,
-                        `lvl-${lvl.level}-${Date.now()}`,
-                        currentLevel,
-                      ),
-                    })
-                  }
-                  className="text-left p-4 rounded-xl border border-slate-200 hover:border-sky-400 hover:bg-sky-50/30 transition-all flex flex-col justify-between gap-3 cursor-pointer"
+                      exercises,
+                    });
+                  }}
+                  className={`text-left p-4 rounded-xl border transition-all flex flex-col justify-between gap-3 ${
+                    isLockedLevel
+                      ? 'border-slate-200 bg-slate-50 opacity-70 cursor-not-allowed'
+                      : 'border-slate-200 hover:border-sky-400 hover:bg-sky-50/30 cursor-pointer'
+                  }`}
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span
-                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border ${lvl.badgeClass}`}
+                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold border ${lvl.badgeClass}`}
                       >
+                        {isLockedLevel && <Lock className="w-3 h-3" />}
                         {lvl.code}
                       </span>
                       <span className="font-mono-num text-xs font-bold text-slate-500">
@@ -1468,13 +1536,21 @@ export function SelfAssessmentHub({
                           expPack.unlocked ? 'text-indigo-700' : 'text-slate-500'
                         }`}
                       >
-                        {expPack.unlocked
-                          ? lang === 'vi'
-                            ? `Đã mở thêm +${expPack.totalCount} câu nâng cao (${24 + expPack.totalCount} câu)`
-                            : `+${expPack.totalCount} expansion unlocked (${24 + expPack.totalCount} total)`
-                          : lang === 'vi'
-                            ? `Đạt Cấp ${lvl.level} để mở thêm +${expPack.totalCount} câu`
-                            : `Reach L${lvl.level} for +${expPack.totalCount} more`}
+                        {expPack.tier === 'mastery'
+                          ? expPack.unlocked
+                            ? lang === 'vi'
+                              ? `Đã mở ${expPack.totalCount} câu Chuyên sâu L${lvl.level} (Còn ${expPack.remainingNewCount} câu mới)`
+                              : `${expPack.totalCount} L${lvl.level} Mastery items unlocked (${expPack.remainingNewCount} new)`
+                            : lang === 'vi'
+                              ? `Đạt Cấp ${expPack.unlockMinLevel} để mở khóa ${expPack.totalCount} câu L${lvl.level}`
+                              : `Reach L${expPack.unlockMinLevel} to unlock ${expPack.totalCount} L${lvl.level} items`
+                          : expPack.unlocked
+                            ? lang === 'vi'
+                              ? `Đã mở thêm +${expPack.totalCount} câu nâng cao (${24 + expPack.totalCount} câu)`
+                              : `+${expPack.totalCount} expansion unlocked (${24 + expPack.totalCount} total)`
+                            : lang === 'vi'
+                              ? `Đạt Cấp ${lvl.level} để mở thêm +${expPack.totalCount} câu`
+                              : `Reach L${lvl.level} for +${expPack.totalCount} more`}
                       </p>
                     )}
                   </div>

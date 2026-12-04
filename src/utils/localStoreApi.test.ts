@@ -9,6 +9,8 @@ import {
 } from './localStoreApi';
 import { hashPinWebCrypto } from './pinCrypto';
 import { PRIMARY_ADMIN_EMAIL } from '../shared/seedData';
+import { encodeLiveSessionForPublicDoc } from '../shared/liveSession';
+import { encodeTenGroupArenaForPublicDoc } from '../shared/tenGroupArena';
 import { toFirestoreRestValue } from './firestoreHelpers';
 
 function createMemoryStorage(): StorageLike {
@@ -2434,6 +2436,209 @@ test('Ten-Group Arena endpoints enforce teacher auth, strict answer hiding durin
       ).data as { submissionsCount: number; activityLogs: unknown[] };
       assert.equal(afterBoot.submissionsCount, initialRegularSubsCount);
       assert.equal(afterBoot.activityLogs.length, initialLogsCount);
+    },
+  );
+});
+
+test('zero-login student on unsynced class TEST-AI hydrates embedded lessons from LIVE-TEST-AI and ARENA10-TEST-AI, hides answers during play, and grades cleanly', async () => {
+  const embeddedLiveLesson = {
+    id: 'lesson-test-ai-live',
+    title: '8.2 Giao tiếp và hợp tác trên môi trường số',
+    topic: 'Giao tiếp số',
+    sourceFileName: 'bai82.txt',
+    summary: 'Bài học mới tạo chưa kịp đồng bộ workspace chung',
+    assignedClassIds: ['TEST-AI'],
+    createdAt: '2026-12-03T10:00:00.000Z',
+    questions: [
+      {
+        id: 'q-live-1',
+        type: 'multiple_choice' as const,
+        questionText: 'Nguyên tắc ứng xử văn minh trên mạng là gì?',
+        options: ['Tôn trọng người khác', 'Đăng tin chưa kiểm chứng', 'Chia sẻ mật khẩu', 'Bình luận công kích'],
+        correctAnswer: 'Tôn trọng người khác',
+        competencyId: '2.5',
+        competencyIds: ['2.5'],
+        explanation: 'Chuẩn mực giao tiếp số đòi hỏi tôn trọng và lịch sự.',
+      },
+    ],
+  };
+
+  const embeddedArenaLesson = {
+    id: 'lesson-test-ai-arena',
+    title: 'Bài 2: Tìm kiếm thông minh & Đánh giá công cụ AI',
+    topic: 'Tìm kiếm & AI',
+    sourceFileName: 'bai2.txt',
+    summary: 'Bài học Đấu trường 10 nhóm cho lớp TEST-AI',
+    assignedClassIds: ['TEST-AI'],
+    createdAt: '2026-12-03T10:05:00.000Z',
+    questions: [
+      {
+        id: 'q-arena-1',
+        type: 'multiple_choice' as const,
+        questionText: 'Cách tìm cụm từ chính xác trên công cụ tìm kiếm là gì?',
+        options: ['Đặt trong dấu ngoặc kép "..."', 'Viết hoa toàn bộ', 'Thêm dấu chấm hỏi', 'Bỏ dấu tiếng Việt'],
+        correctAnswer: 'Đặt trong dấu ngoặc kép "..."',
+        competencyId: '1.1',
+        competencyIds: ['1.1'],
+        explanation: 'Dấu ngoặc kép giúp tìm kiếm khớp chính xác cụm từ.',
+      },
+    ],
+  };
+
+  const liveEncoded = encodeLiveSessionForPublicDoc({
+    sessionId: 'live-test-ai-01',
+    classId: 'TEST-AI',
+    lessonId: embeddedLiveLesson.id,
+    lessonTitle: embeddedLiveLesson.title,
+    hostName: 'Cô Ý',
+    workspaceId: 'default',
+    phase: 'question',
+    currentQuestionIndex: 0,
+    totalQuestions: 1,
+    questionDurationSec: 30,
+    questionStartedAt: new Date().toISOString(),
+    active: true,
+    updatedAt: new Date().toISOString(),
+  });
+
+  const arenaEncoded = encodeTenGroupArenaForPublicDoc({
+    arenaId: 'a10-test-ai-01',
+    classId: 'TEST-AI',
+    lessonId: embeddedArenaLesson.id,
+    lessonTitle: embeddedArenaLesson.title,
+    hostName: 'Cô Ý',
+    workspaceId: 'ARENA10-TEST-AI',
+    phase: 'playing',
+    currentQuestionIndex: 0,
+    totalQuestions: 1,
+    stageSize: 3,
+    questionDurationSec: 25,
+    questionStartedAt: new Date().toISOString(),
+    resetVersionByTablet: {},
+    active: true,
+    updatedAt: new Date().toISOString(),
+  });
+
+  await withMockFetch(
+    (url) => {
+      if (url.includes('/publicWorkspaces/LIVE-TEST-AI')) {
+        return new Response(
+          JSON.stringify({
+            fields: {
+              id: toFirestoreRestValue('LIVE-TEST-AI'),
+              classes: toFirestoreRestValue([liveEncoded]),
+              lessons: toFirestoreRestValue([embeddedLiveLesson]),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/publicWorkspaces/ARENA10-TEST-AI')) {
+        return new Response(
+          JSON.stringify({
+            fields: {
+              id: toFirestoreRestValue('ARENA10-TEST-AI'),
+              classes: toFirestoreRestValue([arenaEncoded]),
+              lessons: toFirestoreRestValue([embeddedArenaLesson]),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/submissions')) {
+        return new Response(JSON.stringify({ documents: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    },
+    async () => {
+      const storage = createMemoryStorage();
+      resetLocalHydrationCache();
+
+      // 1) Student tablet has ZERO lessons locally -> GET /api/ten-group-arena hydrates embeddedLesson read-only (with correctAnswer stripped!)
+      const arenaGet = await handleLocalApi(
+        '/api/ten-group-arena?classId=TEST-AI',
+        { method: 'GET' },
+        storage,
+      );
+      assert.equal(arenaGet.ok, true);
+      const arenaData = arenaGet.data as {
+        arena: { active: boolean; arenaId: string } | null;
+        lesson: { id: string; questions: Array<{ id: string; correctAnswer?: string }> } | null;
+        revealedAnswer: unknown;
+      };
+      assert.equal(arenaData.arena?.active, true);
+      assert.equal(arenaData.lesson?.id, embeddedArenaLesson.id);
+      assert.equal(arenaData.lesson?.questions[0]?.correctAnswer, undefined);
+      assert.equal(arenaData.revealedAnswer, null);
+
+      // Verify store.lessons was NOT polluted by Ten-Group Arena!
+      assert.equal(loadLocalStore(storage).lessons.length, 0);
+
+      // 2) Student submits answer in Ten-Group Arena -> graded cleanly using isolated embeddedLesson!
+      const arenaSubmit = await handleLocalApi(
+        '/api/ten-group-arena/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            arenaId: 'a10-test-ai-01',
+            classId: 'TEST-AI',
+            tabletNumber: 1,
+            tabletResetVersion: 0,
+            groupName: 'Sao Xanh',
+            lessonId: embeddedArenaLesson.id,
+            questionId: 'q-arena-1',
+            userAnswer: 'Đặt trong dấu ngoặc kép "..."',
+            elapsedMs: 4200,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(arenaSubmit.ok, true);
+      assert.equal(
+        (arenaSubmit.data as { submission: { isCorrect: boolean } }).submission.isCorrect,
+        true,
+      );
+      assert.equal(loadLocalStore(storage).lessons.length, 0);
+      assert.equal(loadLocalStore(storage).submissions.length, 0);
+
+      // 3) Student on Live Quiz receives embedded lesson with correctAnswer stripped, AND can submit cleanly!
+      const liveGet = await handleLocalApi(
+        '/api/live-session?classId=TEST-AI',
+        { method: 'GET' },
+        storage,
+      );
+      assert.equal(liveGet.ok, true);
+      const liveData = liveGet.data as {
+        session: { active: boolean; sessionId: string } | null;
+        lesson: { id: string; questions: Array<{ id: string; correctAnswer?: string }> } | null;
+      };
+      assert.equal(liveData.session?.active, true);
+      assert.equal(liveData.lesson?.id, embeddedLiveLesson.id);
+      assert.equal(liveData.lesson?.questions[0]?.correctAnswer, undefined);
+
+      const liveSubmit = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'TEST-AI',
+            tabletNumber: 1,
+            groupName: 'Sao Xanh',
+            lessonId: embeddedLiveLesson.id,
+            questionId: 'q-live-1',
+            userAnswer: 'Tôn trọng người khác',
+            elapsedMs: 3800,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(liveSubmit.ok, true);
+      assert.equal(
+        (liveSubmit.data as { submission: { isCorrect: boolean } }).submission.isCorrect,
+        true,
+      );
     },
   );
 });

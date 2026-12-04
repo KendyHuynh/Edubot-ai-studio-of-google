@@ -39,6 +39,11 @@ import {
   sanitizeMasteryForFirestore,
 } from '../shared/assessmentEngine';
 import {
+  computePrestigeAndBadges,
+  packProgressionIntoMastery,
+  unpackProgressionFromRawMastery,
+} from '../shared/assessmentProgression';
+import {
   hasStrippedAnswers,
   recoverMissingCorrectAnswers,
 } from './answerRecovery';
@@ -990,6 +995,32 @@ function isPermissionDeniedError(err: unknown): boolean {
 }
 
 function parseLearnerDoc(id: string, d: Record<string, unknown>): LearnerProfile {
+  const cleanMastery =
+    d.masteryByCompetency && typeof d.masteryByCompetency === 'object'
+      ? sanitizeMasteryForFirestore(
+          d.masteryByCompetency as LearnerProfile['masteryByCompetency'],
+        )
+      : {};
+  const unpacked = unpackProgressionFromRawMastery(d.masteryByCompetency);
+  const totalXp = Number(d.totalXp ?? 0);
+  const totalExercisesDone = Number(d.totalExercisesDone ?? 0);
+  const totalCorrect = Number(d.totalCorrect ?? 0);
+  const activeDaysCount = Math.max(
+    totalExercisesDone > 0 ? 1 : 0,
+    unpacked.activeDaysCount ?? 0,
+  );
+  const computedLevel = computeOverallLevel(cleanMastery, totalXp, {
+    totalExercisesDone,
+    totalCorrect,
+    activeDaysCount,
+  });
+  const wireLevel = Math.max(1, Math.min(6, Number(d.currentLevel ?? 1)));
+  const resolvedLevel = Math.max(
+    wireLevel,
+    unpacked.trueLevel ?? 1,
+    computedLevel,
+  ) as LearnerProfile['currentLevel'];
+
   return {
     uid: String(d.uid ?? id),
     authType: d.authType === 'guest' ? 'guest' : 'google',
@@ -1002,17 +1033,19 @@ function parseLearnerDoc(id: string, d: Record<string, unknown>): LearnerProfile
       d.gradeBand === 'middle' || d.gradeBand === 'high' ? d.gradeBand : 'primary',
     role: 'student',
     profileCompleted: Boolean(d.profileCompleted),
-    currentLevel: Math.max(1, Math.min(4, Number(d.currentLevel ?? 1))) as 1 | 2 | 3 | 4,
-    totalXp: Number(d.totalXp ?? 0),
+    currentLevel: resolvedLevel,
+    totalXp,
     bestCombo: Number(d.bestCombo ?? 0),
-    totalExercisesDone: Number(d.totalExercisesDone ?? 0),
-    totalCorrect: Number(d.totalCorrect ?? 0),
-    masteryByCompetency:
-      d.masteryByCompetency && typeof d.masteryByCompetency === 'object'
-        ? sanitizeMasteryForFirestore(
-            d.masteryByCompetency as LearnerProfile['masteryByCompetency'],
-          )
-        : {},
+    totalExercisesDone,
+    totalCorrect,
+    masteryByCompetency: cleanMastery,
+    streakDays: unpacked.streakDays ?? 0,
+    bestStreakDays: unpacked.bestStreakDays ?? 0,
+    activeDaysCount,
+    lastStudyDate: unpacked.lastStudyDate || undefined,
+    dailyChallengeCompletedDates: unpacked.dailyChallengeCompletedDates ?? [],
+    dailyXpDate: unpacked.dailyXpDate || undefined,
+    dailyXpEarned: unpacked.dailyXpEarned ?? 0,
     createdAt: normalizeTimestampToIso(d.createdAt),
     updatedAt: normalizeTimestampToIso(d.updatedAt),
     lastActiveAt: String(d.lastActiveAt ?? normalizeTimestampToIso(d.updatedAt)),
@@ -1042,7 +1075,8 @@ function parseAttemptDoc(id: string, d: Record<string, unknown>): AssessmentSess
     rawMode === 'diagnostic' ||
     rawMode === 'level_challenge' ||
     rawMode === 'competency_focus' ||
-    rawMode === 'advanced_pack'
+    rawMode === 'advanced_pack' ||
+    rawMode === 'daily_challenge'
       ? rawMode
       : 'variety_sprint';
   const rawTargetLvl = Number(d.targetLevel);
@@ -1054,8 +1088,8 @@ function parseAttemptDoc(id: string, d: Record<string, unknown>): AssessmentSess
     schoolName: String(d.schoolName ?? ''),
     mode,
     targetLevel:
-      Number.isInteger(rawTargetLvl) && rawTargetLvl >= 1 && rawTargetLvl <= 4
-        ? (rawTargetLvl as 1 | 2 | 3 | 4)
+      Number.isInteger(rawTargetLvl) && rawTargetLvl >= 1 && rawTargetLvl <= 6
+        ? (rawTargetLvl as 1 | 2 | 3 | 4 | 5 | 6)
         : undefined,
     targetCompetencyId: d.targetCompetencyId ? String(d.targetCompetencyId) : undefined,
     totalQuestions: Number(d.totalQuestions ?? 0),
@@ -1092,8 +1126,17 @@ export async function savePublicLearnerHonorToFirestore(
     const totalCorrect = Math.max(0, Math.min(totalDone, Math.round(profile.totalCorrect || 0)));
     const accuracyPercent =
       totalDone > 0 ? Math.min(100, Math.round((totalCorrect / totalDone) * 100)) : 0;
+    const prestige = computePrestigeAndBadges({ ...profile, masteryByCompetency: cleanMastery });
+    const autoBadge =
+      profile.currentLevel >= 5 || prestige.stars > 0
+        ? `Cấp ${profile.currentLevel}${prestige.stars > 0 ? ` · ${'★'.repeat(prestige.stars)}` : ''}${
+            (profile.streakDays ?? 0) >= 2 ? ` · Chuỗi ${profile.streakDays} ngày` : ''
+          }`
+        : '';
+    const resolvedBadgeTitle = (latestBadgeTitle?.trim() || autoBadge).slice(0, 140);
 
     // Publicly readable honor summary (NO email or photoUrl PII!)
+    // Keeps wire `currentLevel <= 4` for 100% live firestore.rules compatibility
     await setDoc(doc(db, 'publicLearnerHonor', docId), {
       uid: docId,
       fullName: (profile.fullName || 'Học sinh').trim().slice(0, 120) || 'Học sinh',
@@ -1111,9 +1154,7 @@ export async function savePublicLearnerHonorToFirestore(
       accuracyPercent,
       totalExercisesDone: totalDone,
       awardsCount: Math.max(0, Math.min(1000, Math.round(awardsCount || 0))),
-      ...(latestBadgeTitle?.trim()
-        ? { latestBadgeTitle: latestBadgeTitle.trim().slice(0, 140) }
-        : {}),
+      ...(resolvedBadgeTitle ? { latestBadgeTitle: resolvedBadgeTitle } : {}),
       lastActiveAt: (profile.lastActiveAt || new Date().toISOString()).slice(0, 64),
       updatedAt: serverTimestamp(),
     });
@@ -1150,6 +1191,7 @@ export async function saveLearnerProfileToFirestore(
     const ref = doc(db, 'learnerProfiles', docId);
     const snap = await getDoc(ref);
     const cleanMastery = sanitizeMasteryForFirestore(profile.masteryByCompetency);
+    const packedMastery = packProgressionIntoMastery(profile, cleanMastery);
     const cleanFullName = (profile.fullName || 'Học sinh').trim().slice(0, 120) || 'Học sinh';
     const cleanClassName = (profile.className || 'Tự học').trim().slice(0, 60) || 'Tự học';
     const cleanSchoolName =
@@ -1157,6 +1199,8 @@ export async function saveLearnerProfileToFirestore(
     const totalDone = Math.max(0, Math.min(100000, Math.round(profile.totalExercisesDone || 0)));
     const totalCorrect = Math.max(0, Math.min(totalDone, Math.round(profile.totalCorrect || 0)));
 
+    // Keep top-level wire currentLevel <= 4 for live firestore.rules compatibility;
+    // true L5/L6 level, streaks & daily challenge progress live cleanly in packedMastery.__progression!
     const payload = {
       uid: docId,
       authType: 'google' as const,
@@ -1176,7 +1220,7 @@ export async function saveLearnerProfileToFirestore(
       bestCombo: Math.max(0, Math.min(1000, Math.round(profile.bestCombo || 0))),
       totalExercisesDone: totalDone,
       totalCorrect,
-      masteryByCompetency: cleanMastery,
+      masteryByCompetency: packedMastery,
       lastActiveAt: (profile.lastActiveAt || new Date().toISOString()).slice(0, 64),
       updatedAt: serverTimestamp(),
     };
@@ -1220,13 +1264,15 @@ export async function saveAssessmentAttemptToFirestore(
   }
   try {
     const docId = toFirestoreDocId(attempt.id, 80);
+    // Map daily_challenge -> advanced_pack on Firestore wire for 100% live firestore.rules compatibility
+    const wireMode = attempt.mode === 'daily_challenge' ? 'advanced_pack' : attempt.mode;
     await setDoc(doc(db, 'assessmentAttempts', docId), {
       id: docId,
       learnerUid: toFirestoreDocId(attempt.learnerUid, 128),
       learnerName: (attempt.learnerName || 'Học sinh').slice(0, 120),
       className: (attempt.className || 'Tự học').slice(0, 60),
       schoolName: (attempt.schoolName || 'Trường học').slice(0, 160),
-      mode: attempt.mode,
+      mode: wireMode,
       ...(typeof attempt.targetLevel === 'number'
         ? { targetLevel: Math.max(1, Math.min(4, Math.round(attempt.targetLevel))) }
         : {}),
@@ -1360,6 +1406,14 @@ export async function fetchPublicLearnerHonorFromFirestore(): Promise<
     return snap.docs
       .map((row) => {
         const d = row.data();
+        const badgeStr = d.latestBadgeTitle ? String(d.latestBadgeTitle) : undefined;
+        let resolvedLvl = Math.max(1, Math.min(6, Number(d.currentLevel ?? 1)));
+        if (badgeStr) {
+          const lvlMatch = badgeStr.match(/Cấp\s*([56])/i);
+          if (lvlMatch) resolvedLvl = Math.max(resolvedLvl, Number(lvlMatch[1]));
+        }
+        const starCount = badgeStr ? (badgeStr.match(/★/g) ?? []).length : 0;
+        const streakMatch = badgeStr?.match(/Chuỗi\s*(\d+)/i);
         return {
           uid: String(d.uid ?? row.id),
           fullName: String(d.fullName ?? ''),
@@ -1369,14 +1423,16 @@ export async function fetchPublicLearnerHonorFromFirestore(): Promise<
             d.gradeBand === 'middle' || d.gradeBand === 'high' ? d.gradeBand : 'primary'
           ) as PublicLearnerHonorEntry['gradeBand'],
           authType: 'google' as PublicLearnerHonorEntry['authType'],
-          currentLevel: Math.max(1, Math.min(4, Number(d.currentLevel ?? 1))) as 1 | 2 | 3 | 4,
+          currentLevel: resolvedLvl as 1 | 2 | 3 | 4 | 5 | 6,
           totalXp: Number(d.totalXp ?? 0),
           masteredCount: Number(d.masteredCount ?? 0),
           expertCount: Number(d.expertCount ?? 0),
           accuracyPercent: Number(d.accuracyPercent ?? 0),
           totalExercisesDone: Number(d.totalExercisesDone ?? 0),
           awardsCount: Number(d.awardsCount ?? 0),
-          latestBadgeTitle: d.latestBadgeTitle ? String(d.latestBadgeTitle) : undefined,
+          latestBadgeTitle: badgeStr,
+          prestigeStars: starCount > 0 ? Math.min(5, starCount) : undefined,
+          streakDays: streakMatch ? Number(streakMatch[1]) : undefined,
           lastActiveAt: String(d.lastActiveAt ?? normalizeTimestampToIso(d.updatedAt)),
         };
       })
@@ -1476,6 +1532,7 @@ export async function deleteTeacherAwardFromFirestore(
 export async function publishLiveQuizSessionToCloud(
   session: LiveQuizSession,
   ownerUid: string,
+  lesson?: Lesson | null,
 ): Promise<{ ok: boolean; docId: string; error?: string }> {
   const docId = getLiveSessionDocId(session.classId);
   if (!isActiveOwner(ownerUid)) {
@@ -1485,6 +1542,17 @@ export async function publishLiveQuizSessionToCloud(
     ...session,
     updatedAt: session.updatedAt || new Date().toISOString(),
   });
+  const embeddedLessons = lesson
+    ? [
+        (() => {
+          const lessonDocId = toFirestoreDocId(lesson.id, 80);
+          return {
+            id: lessonDocId,
+            ...sanitizeLessonFieldsForFirestore(lesson, lessonDocId),
+          };
+        })(),
+      ]
+    : [];
   try {
     const ref = doc(db, 'publicWorkspaces', docId);
     const snap = await getDoc(ref);
@@ -1496,14 +1564,14 @@ export async function publishLiveQuizSessionToCloud(
         id: docId,
         ownerUid,
         classes: [encoded],
-        lessons: [],
+        lessons: embeddedLessons,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
         classes: [encoded],
-        lessons: [],
+        lessons: embeddedLessons,
         updatedAt: serverTimestamp(),
       });
     }
@@ -1519,14 +1587,14 @@ export async function publishLiveQuizSessionToCloud(
 
 /**
  * Subscribes in real time (zero-login!) to the teacher's live presentation state
- * for `classId` (`publicWorkspaces/LIVE-{classId}`).
+ * AND embedded active lesson for `classId` (`publicWorkspaces/LIVE-{classId}`).
  */
 export function subscribeLiveQuizSession(
   classId: string,
-  onChange: (session: LiveQuizSession | null) => void,
+  onChange: (session: LiveQuizSession | null, embeddedLesson?: Lesson | null) => void,
 ): () => void {
   if (!classId?.trim()) {
-    onChange(null);
+    onChange(null, null);
     return () => undefined;
   }
   const docId = getLiveSessionDocId(classId);
@@ -1536,13 +1604,20 @@ export function subscribeLiveQuizSession(
       ref,
       (snap) => {
         if (!snap.exists()) {
-          onChange(null);
+          onChange(null, null);
           return;
         }
-        const parsed = decodeLiveSessionFromPublicDoc(
-          snap.data() as Record<string, unknown>,
-        );
-        onChange(parsed);
+        const raw = snap.data() as Record<string, unknown>;
+        const parsed = decodeLiveSessionFromPublicDoc(raw);
+        const lessonsArr = Array.isArray(raw.lessons) ? (raw.lessons as Lesson[]) : [];
+        const embeddedLesson =
+          lessonsArr[0] &&
+          lessonsArr[0].id &&
+          Array.isArray(lessonsArr[0].questions) &&
+          lessonsArr[0].questions.length > 0
+            ? lessonsArr[0]
+            : null;
+        onChange(parsed, embeddedLesson);
       },
       () => {
         // Non-fatal: polling fallback remains active

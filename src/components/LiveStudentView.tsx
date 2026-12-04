@@ -75,6 +75,7 @@ export function LiveStudentView({
   const [remainingSec, setRemainingSec] = useState(liveSession.questionDurationSec);
   const [localResultsByQ, setLocalResultsByQ] = useState<Record<string, RecordedQuestionResult>>({});
   const questionStartMsRef = useRef<number>(Date.now());
+  const timerArrivalKeyRef = useRef<string>('');
 
   const currentQuestion =
     lesson?.questions[liveSession.currentQuestionIndex] ?? null;
@@ -91,28 +92,53 @@ export function LiveStudentView({
     setTfMultiSelections(
       stmtCount > 0 ? new Array<boolean | null>(stmtCount).fill(null) : [],
     );
-    const parsedStart = Date.parse(liveSession.questionStartedAt);
-    questionStartMsRef.current = Number.isFinite(parsedStart) ? parsedStart : Date.now();
+    const arrivalKey = `${liveSession.sessionId}:${liveSession.currentQuestionIndex}:${liveSession.questionStartedAt || ''}`;
+    if (timerArrivalKeyRef.current !== arrivalKey) {
+      timerArrivalKeyRef.current = arrivalKey;
+      const parsedStart = Date.parse(liveSession.questionStartedAt || '');
+      const now = Date.now();
+      // Protect against skewed tablet system clocks (>5s drift from teacher laptop)
+      questionStartMsRef.current =
+        Number.isFinite(parsedStart) && Math.abs(now - parsedStart) <= 5000
+          ? parsedStart
+          : now;
+    }
   }, [
     currentQuestion?.id,
     currentQuestion?.options?.length,
     currentQuestion?.type,
+    liveSession.sessionId,
     liveSession.currentQuestionIndex,
     liveSession.questionStartedAt,
   ]);
 
-  // Synchronized countdown clock matching Teacher Projector
+  // Synchronized countdown clock matching Teacher Projector (with clock-skew guard)
   useEffect(() => {
     if (liveSession.phase !== 'question') return;
+    const arrivalKey = `${liveSession.sessionId}:${liveSession.currentQuestionIndex}:${liveSession.questionStartedAt || ''}`;
+    if (timerArrivalKeyRef.current !== arrivalKey) {
+      timerArrivalKeyRef.current = arrivalKey;
+      const parsedStart = Date.parse(liveSession.questionStartedAt || '');
+      const now = Date.now();
+      questionStartMsRef.current =
+        Number.isFinite(parsedStart) && Math.abs(now - parsedStart) <= 5000
+          ? parsedStart
+          : now;
+    }
     const tick = () => {
-      const startMs = Date.parse(liveSession.questionStartedAt) || Date.now();
-      const elapsedSec = (Date.now() - startMs) / 1000;
+      const elapsedSec = Math.max(0, (Date.now() - questionStartMsRef.current) / 1000);
       setRemainingSec(Math.max(0, Math.ceil(liveSession.questionDurationSec - elapsedSec)));
     };
     tick();
     const timer = window.setInterval(tick, 250);
     return () => window.clearInterval(timer);
-  }, [liveSession.phase, liveSession.questionDurationSec, liveSession.questionStartedAt]);
+  }, [
+    liveSession.sessionId,
+    liveSession.currentQuestionIndex,
+    liveSession.phase,
+    liveSession.questionDurationSec,
+    liveSession.questionStartedAt,
+  ]);
 
   // Merge cloud/server submissions with any locally recorded submission for this group
   const myCurrentCloudSub = useMemo(() => {

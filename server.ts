@@ -18,14 +18,14 @@ import {
   sanitizeStoreRemoveDemoArtifacts,
 } from './src/utils/firestoreHelpers';
 import {
-  fetchLiveQuizSessionViaRest,
+  fetchLiveQuizSessionWithLessonViaRest,
   fetchPublicSubmissionsViaRest,
   fetchPublicWorkspaceSnapshot,
   writePublicSubmissionViaRest,
 } from './src/utils/publicFirestoreRest';
 import {
   fetchTenGroupArenaSubmissionsViaRest,
-  fetchTenGroupArenaViaRest,
+  fetchTenGroupArenaWithLessonViaRest,
   writeTenGroupArenaSubmissionViaRest,
 } from './src/utils/tenGroupArenaRest';
 import {
@@ -858,24 +858,38 @@ async function startServer() {
 
     // Also probe Cloud Firestore publicWorkspaces/LIVE-{classId} and pick whichever is fresher
     let cloudSession: LiveQuizSession | null = null;
+    let cloudEmbeddedLesson: Lesson | null = null;
     try {
       const cfg = readFirebaseConfig();
       if (cfg.projectId && cfg.firestoreDatabaseId && cfg.apiKey) {
-        cloudSession = await fetchLiveQuizSessionViaRest(cfg, normClassId);
+        const fetched = await fetchLiveQuizSessionWithLessonViaRest(cfg, normClassId);
+        cloudSession = fetched.session;
+        cloudEmbeddedLesson = fetched.embeddedLesson;
       }
     } catch {
       // Non-fatal
     }
 
     let resolved: LiveQuizSession | null = localSession;
+    let storeDirty = false;
     if (cloudSession) {
       const cloudTs = Date.parse(cloudSession.updatedAt || '') || 0;
       const localTs = Date.parse(localSession?.updatedAt || '') || 0;
       if (!localSession || cloudTs >= localTs) {
         resolved = cloudSession;
         store.liveSessions = { ...(store.liveSessions ?? {}), [normClassId]: cloudSession };
-        saveStore(store);
+        storeDirty = true;
       }
+    }
+    if (cloudEmbeddedLesson && !store.lessons.some((l) => l.id === cloudEmbeddedLesson!.id)) {
+      const assigned = Array.from(
+        new Set([...(cloudEmbeddedLesson.assignedClassIds ?? []), normClassId]),
+      );
+      store.lessons.push({ ...cloudEmbeddedLesson, assignedClassIds: assigned });
+      storeDirty = true;
+    }
+    if (storeDirty) {
+      saveStore(store);
     }
 
     const activeSession = resolved && resolved.active ? resolved : null;
@@ -886,8 +900,17 @@ async function startServer() {
             s.lessonId === activeSession.lessonId,
         )
       : [];
+    const matchedLesson = activeSession
+      ? store.lessons.find((l) => l.id === activeSession.lessonId) ?? cloudEmbeddedLesson
+      : null;
+    const strippedLesson = matchedLesson
+      ? {
+          ...matchedLesson,
+          questions: matchedLesson.questions.map((q) => ({ ...q, correctAnswer: undefined })),
+        }
+      : null;
 
-    res.json({ session: activeSession, submissions });
+    res.json({ session: activeSession, submissions, lesson: strippedLesson });
   });
 
   // Teacher-authenticated control endpoint to start, advance, reveal, rank, or end a Live Session
@@ -948,29 +971,37 @@ async function startServer() {
     const rawClassId = typeof req.query.classId === 'string' ? req.query.classId : '';
     const normClassId = normalizeClassCode(rawClassId);
     if (!normClassId) {
-      res.json({ arena: null, submissions: [], revealedAnswer: null });
+      res.json({ arena: null, submissions: [], revealedAnswer: null, lesson: null });
       return;
     }
 
     const store = loadStore();
     let remoteArena = null;
+    let remoteEmbeddedLesson: Lesson | null = null;
     let remoteSubs: TenGroupArenaRoundSubmission[] = [];
     try {
       const cfg = readFirebaseConfig();
       if (cfg.projectId && cfg.firestoreDatabaseId && cfg.apiKey) {
         const [a, s] = await Promise.all([
-          fetchTenGroupArenaViaRest(cfg, normClassId),
+          fetchTenGroupArenaWithLessonViaRest(cfg, normClassId),
           fetchTenGroupArenaSubmissionsViaRest(cfg, normClassId),
         ]);
-        remoteArena = a;
+        remoteArena = a.arena;
+        remoteEmbeddedLesson = a.embeddedLesson;
         if (s.ok) remoteSubs = s.submissions;
       }
     } catch {
       // Non-fatal: local store remains authoritative when offline
     }
 
-    const result = buildTenGroupArenaPublicResponse(store, normClassId, remoteArena, remoteSubs);
-    if (remoteArena || remoteSubs.length > 0) {
+    const result = buildTenGroupArenaPublicResponse(
+      store,
+      normClassId,
+      remoteArena,
+      remoteSubs,
+      remoteEmbeddedLesson,
+    );
+    if (remoteArena || remoteSubs.length > 0 || remoteEmbeddedLesson) {
       saveStore(store);
     }
     res.json(result);
@@ -2111,7 +2142,7 @@ async function startServer() {
     }
 
     const store = loadStore();
-    const { profile, attempt } = recordAssessmentAttemptInStore(store, {
+    const { profile, attempt, dailyBonusXp, dailyCapApplied } = recordAssessmentAttemptInStore(store, {
       learnerUid: verified.uid,
       learnerName: body.learnerName,
       className: body.className,
@@ -2135,6 +2166,8 @@ async function startServer() {
     res.json({
       profile,
       attempt,
+      dailyBonusXp,
+      dailyCapApplied,
       awards: teacherAwards.filter((a) => a.learnerUid === profile.uid),
     });
   });

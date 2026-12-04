@@ -380,10 +380,31 @@ export default function App() {
     }
     let cancelled = false;
     const targetClassId = session.classId;
+    let cloudHasConfirmedActive = false;
 
-    const applyIncoming = (incoming: LiveQuizSession | null) => {
+    const mergeEmbeddedLesson = (embedded?: Lesson | null) => {
+      if (cancelled || !embedded || !embedded.id || !Array.isArray(embedded.questions) || embedded.questions.length === 0) {
+        return;
+      }
+      const stripped: Lesson = {
+        ...embedded,
+        questions: embedded.questions.map((q) => ({ ...q, correctAnswer: undefined })),
+      };
+      setLessons((prev) => {
+        if (prev.some((l) => l.id === stripped.id)) return prev;
+        return [stripped, ...prev];
+      });
+    };
+
+    // Authoritative push from Cloud Firestore `onSnapshot`
+    const applyCloudSnapshot = (
+      incoming: LiveQuizSession | null,
+      embeddedLesson?: Lesson | null,
+    ) => {
       if (cancelled) return;
+      mergeEmbeddedLesson(embeddedLesson);
       if (incoming && incoming.active) {
+        cloudHasConfirmedActive = true;
         setLiveSession((prev) => {
           if (!prev) return incoming;
           const prevTs = Date.parse(prev.updatedAt || '') || 0;
@@ -391,6 +412,7 @@ export default function App() {
           return nextTs >= prevTs ? incoming : prev;
         });
       } else {
+        cloudHasConfirmedActive = false;
         setLiveSession((prev) => {
           if (!prev) return null;
           if (!incoming) return null;
@@ -401,22 +423,54 @@ export default function App() {
       }
     };
 
-    // 1) Instant push from Cloud Firestore (zero login!)
-    const unsubCloud = subscribeLiveQuizSession(targetClassId, applyIncoming);
+    // Fallback poll from `/api/live-session`: NEVER wipe an active Cloud session with a transient `null`!
+    const applyPollSnapshot = (
+      incoming: LiveQuizSession | null,
+      pollLesson?: Lesson | null,
+    ) => {
+      if (cancelled) return;
+      mergeEmbeddedLesson(pollLesson);
+      if (!incoming) {
+        if (!cloudHasConfirmedActive) {
+          // Only clear if we weren't already receiving an active live session from Cloud onSnapshot
+          setLiveSession((prev) => prev);
+        }
+        return;
+      }
+      if (incoming.active) {
+        setLiveSession((prev) => {
+          if (!prev) return incoming;
+          const prevTs = Date.parse(prev.updatedAt || '') || 0;
+          const nextTs = Date.parse(incoming.updatedAt || '') || 0;
+          return nextTs >= prevTs ? incoming : prev;
+        });
+      } else {
+        setLiveSession((prev) => {
+          if (!prev) return null;
+          const prevTs = Date.parse(prev.updatedAt || '') || 0;
+          const nextTs = Date.parse(incoming.updatedAt || '') || 0;
+          return nextTs >= prevTs ? null : prev;
+        });
+      }
+    };
 
-    // 2) Express/Static API fallback poll every 3s (also refreshes live submissions)
+    // 1) Instant push from Cloud Firestore (zero login!)
+    const unsubCloud = subscribeLiveQuizSession(targetClassId, applyCloudSnapshot);
+
+    // 2) Express/Static API fallback poll every 3s (also refreshes live submissions & embedded lesson)
     const pollLive = async () => {
       try {
         const res = await apiRequestJson<{
           session?: LiveQuizSession | null;
           submissions?: AnswerSubmission[];
+          lesson?: Lesson | null;
         }>(
           `/api/live-session?classId=${encodeURIComponent(targetClassId)}`,
           {},
           lang,
         );
         if (cancelled || !res.ok || !res.data) return;
-        applyIncoming(res.data.session ?? null);
+        applyPollSnapshot(res.data.session ?? null, res.data.lesson ?? null);
         if (Array.isArray(res.data.submissions) && res.data.submissions.length > 0) {
           setLiveSubmissions((prev) => mergeLatestSubmissions(prev, res.data.submissions ?? []));
         }

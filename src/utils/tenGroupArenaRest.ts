@@ -1,4 +1,4 @@
-import { AnswerSubmission } from '../shared/types';
+import { AnswerSubmission, Lesson } from '../shared/types';
 import {
   decodeTenGroupArenaFromPublicDoc,
   getTenGroupArenaDocId,
@@ -19,15 +19,26 @@ function isValidConfig(cfg: PublicFirestoreConfig): cfg is Required<PublicFirest
   return Boolean(cfg.projectId && cfg.firestoreDatabaseId && cfg.apiKey);
 }
 
+function extractEmbeddedLesson(decoded: Record<string, unknown>): Lesson | null {
+  const arr = Array.isArray(decoded.lessons) ? decoded.lessons : [];
+  const raw = arr[0] as Lesson | undefined;
+  if (!raw || !raw.id || !raw.title || !Array.isArray(raw.questions) || raw.questions.length === 0) {
+    return null;
+  }
+  return raw;
+}
+
 /**
- * Fetches the isolated Ten-Group Arena state for `classId`
+ * Fetches both the isolated Ten-Group Arena state AND any teacher-embedded active lesson
  * from `publicWorkspaces/ARENA10-{CLASS}` via zero-login Firestore REST GET.
  */
-export async function fetchTenGroupArenaViaRest(
+export async function fetchTenGroupArenaWithLessonViaRest(
   cfg: PublicFirestoreConfig,
   classId: string,
-): Promise<TenGroupArenaState | null> {
-  if (!isValidConfig(cfg) || !classId?.trim()) return null;
+): Promise<{ arena: TenGroupArenaState | null; embeddedLesson: Lesson | null }> {
+  if (!isValidConfig(cfg) || !classId?.trim()) {
+    return { arena: null, embeddedLesson: null };
+  }
   const docId = getTenGroupArenaDocId(classId);
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
@@ -39,18 +50,33 @@ export async function fetchTenGroupArenaViaRest(
     )}?key=${encodeURIComponent(cfg.apiKey)}`;
 
     const res = await fetch(url);
-    if (!res.ok) return null;
+    if (!res.ok) return { arena: null, embeddedLesson: null };
     const raw = (await res.json()) as {
       fields?: Record<string, FirestoreRestValue>;
     };
-    if (!raw.fields) return null;
+    if (!raw.fields) return { arena: null, embeddedLesson: null };
     const decoded = fromFirestoreRestValue({
       mapValue: { fields: raw.fields },
     }) as Record<string, unknown>;
-    return decodeTenGroupArenaFromPublicDoc(decoded);
+    return {
+      arena: decodeTenGroupArenaFromPublicDoc(decoded),
+      embeddedLesson: extractEmbeddedLesson(decoded),
+    };
   } catch {
-    return null;
+    return { arena: null, embeddedLesson: null };
   }
+}
+
+/**
+ * Fetches the isolated Ten-Group Arena state for `classId`
+ * from `publicWorkspaces/ARENA10-{CLASS}` via zero-login Firestore REST GET.
+ */
+export async function fetchTenGroupArenaViaRest(
+  cfg: PublicFirestoreConfig,
+  classId: string,
+): Promise<TenGroupArenaState | null> {
+  const { arena } = await fetchTenGroupArenaWithLessonViaRest(cfg, classId);
+  return arena;
 }
 
 /**

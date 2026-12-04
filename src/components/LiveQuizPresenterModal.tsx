@@ -227,7 +227,7 @@ export function LiveQuizPresenterModal({
 
       // 2) Real-time Cloud Firestore push so all 10 tablets on GitHub Pages sync instantaneously
       if (cloudUid) {
-        const res = await publishLiveQuizSessionToCloud(payload, cloudUid);
+        const res = await publishLiveQuizSessionToCloud(payload, cloudUid, lesson);
         if (res.ok) {
           setCloudSynced(true);
           setSyncError(null);
@@ -237,7 +237,7 @@ export function LiveQuizPresenterModal({
         }
       }
     },
-    [cloudUid, hostName, lang, lesson.id, lesson.questions.length, lesson.title, sessionId, workspaceId],
+    [cloudUid, hostName, lang, lesson, sessionId, workspaceId],
   );
 
   // Publish lobby state immediately when opening or changing class/duration in lobby

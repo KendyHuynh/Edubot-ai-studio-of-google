@@ -113,10 +113,12 @@ export function TenGroupArenaHostModal({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [cloudStatus, setCloudStatus] = useState<'idle' | 'syncing' | 'ok' | 'local'>('idle');
+  const [cloudError, setCloudError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const modalRef = useRef<HTMLDivElement | null>(null);
   const lastBeepSecRef = useRef<number>(-1);
+  const lastPublishedKeyRef = useRef<string>('');
 
   const classLessons = useMemo(() => {
     if (!selectedClassId) return lessons;
@@ -154,48 +156,138 @@ export function TenGroupArenaHostModal({
     window.setTimeout(() => setNotice((prev) => (prev === msg ? null : prev)), 3500);
   }, []);
 
+  const publishArenaIfAuthorized = useCallback(
+    async (targetArena: TenGroupArenaState, targetLesson: Lesson) => {
+      if (!ownerUid) {
+        setCloudStatus('local');
+        setCloudError(
+          lang === 'vi'
+            ? 'Chưa có phiên đăng nhập Google Giáo viên nên 10 máy tính bảng chưa thể nhận tín hiệu trực tiếp qua Cloud.'
+            : 'Teacher Google sign-in is required to broadcast Arena live to all 10 student tablets.',
+        );
+        return;
+      }
+      const publishKey = `${targetArena.arenaId}:${targetArena.updatedAt}:${ownerUid}`;
+      setCloudStatus('syncing');
+      const cloud = await publishTenGroupArenaToCloud(targetArena, ownerUid, targetLesson);
+      if (cloud.ok) {
+        lastPublishedKeyRef.current = publishKey;
+        setCloudStatus('ok');
+        setCloudError(null);
+      } else {
+        setCloudStatus('local');
+        setCloudError(
+          cloud.error ||
+            (lang === 'vi'
+              ? 'Chưa đồng bộ được Đấu trường lên Cloud Firestore.'
+              : 'Could not sync Ten-Group Arena to Cloud Firestore.'),
+        );
+      }
+    },
+    [lang, ownerUid],
+  );
+
   const syncControl = useCallback(
     async (payload: Record<string, unknown>) => {
       setBusyAction(true);
       try {
-        const res = await apiRequestJson<{
-          arena?: TenGroupArenaState;
-          submissions?: TenGroupArenaRoundSubmission[];
-          error?: string;
-        }>(
-          '/api/ten-group-arena/control',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          },
-          lang,
-        );
-        if (!res.ok) {
-          showToast(res.data?.error || 'Không thể cập nhật trạng thái Đấu trường.');
-          return null;
-        }
-        const data = res.data ?? {};
-        if (data.arena) {
-          setArena(data.arena);
-          if (Array.isArray(data.submissions)) {
-            setSubmissions(data.submissions);
+        let resolvedArena: TenGroupArenaState | null = null;
+        try {
+          const res = await apiRequestJson<{
+            arena?: TenGroupArenaState;
+            submissions?: TenGroupArenaRoundSubmission[];
+            error?: string;
+          }>(
+            '/api/ten-group-arena/control',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            },
+            lang,
+          );
+          if (res.ok && res.data?.arena) {
+            resolvedArena = res.data.arena;
+            if (Array.isArray(res.data.submissions)) {
+              setSubmissions(res.data.submissions);
+            }
           }
-          if (ownerUid) {
-            setCloudStatus('syncing');
-            const cloud = await publishTenGroupArenaToCloud(data.arena, ownerUid);
-            setCloudStatus(cloud.ok ? 'ok' : 'local');
-          } else {
-            setCloudStatus('local');
-          }
-          return data.arena;
+        } catch {
+          // Non-fatal: still publish to Cloud Firestore below using fallback state
         }
-        return null;
+
+        if (!resolvedArena) {
+          const nowIso = new Date().toISOString();
+          const action = String(payload.action || 'open');
+          const clsId = String(payload.classId || selectedClassId);
+          const base = arena && arena.classId === clsId ? arena : null;
+          const nextResets = { ...(base?.resetVersionByTablet ?? {}) };
+          if (action === 'reset_tablet') {
+            const tn = Number(payload.tabletNumber);
+            if (Number.isFinite(tn) && tn >= 1 && tn <= 10) {
+              nextResets[String(tn)] = (nextResets[String(tn)] ?? 0) + 1;
+            }
+          }
+          resolvedArena = {
+            arenaId:
+              action === 'open' || action === 'reset_arena' || !base
+                ? `a10-${clsId}-${Date.now()}`
+                : String(payload.arenaId || base.arenaId),
+            classId: clsId,
+            lessonId: String(payload.lessonId || base?.lessonId || activeLesson.id),
+            lessonTitle: String(payload.lessonTitle || base?.lessonTitle || activeLesson.title),
+            totalQuestions: Number(
+              payload.totalQuestions ?? base?.totalQuestions ?? activeLesson.questions.length,
+            ),
+            hostName: String(payload.hostName || base?.hostName || hostName),
+            workspaceId: String(
+              payload.workspaceId || base?.workspaceId || getTenGroupArenaDocId(clsId),
+            ),
+            phase:
+              action === 'close'
+                ? 'podium'
+                : ((payload.phase as TenGroupArenaPhase) || base?.phase || 'lobby'),
+            currentQuestionIndex:
+              typeof payload.currentQuestionIndex === 'number'
+                ? payload.currentQuestionIndex
+                : action === 'open' || action === 'reset_arena'
+                ? 0
+                : base?.currentQuestionIndex ?? 0,
+            stageSize:
+              ((payload.stageSize as 1 | 3 | 5) || base?.stageSize || stageSize),
+            questionDurationSec: Number(
+              payload.questionDurationSec ?? base?.questionDurationSec ?? durationSec,
+            ),
+            questionStartedAt: String(
+              payload.questionStartedAt || base?.questionStartedAt || nowIso,
+            ),
+            active: action !== 'close',
+            resetVersionByTablet: action === 'reset_arena' ? {} : nextResets,
+            updatedAt: nowIso,
+          };
+        }
+
+        const finalArena: TenGroupArenaState = resolvedArena;
+        setArena(finalArena);
+        const lessonForPublish =
+          lessons.find((l) => l.id === finalArena.lessonId) ?? activeLesson;
+        await publishArenaIfAuthorized(finalArena, lessonForPublish);
+        return finalArena;
       } finally {
         setBusyAction(false);
       }
     },
-    [lang, ownerUid, showToast],
+    [
+      activeLesson,
+      arena,
+      durationSec,
+      hostName,
+      lang,
+      lessons,
+      publishArenaIfAuthorized,
+      selectedClassId,
+      stageSize,
+    ],
   );
 
   // Open arena immediately on mount for the selected class & lesson
@@ -218,6 +310,14 @@ export function TenGroupArenaHostModal({
     // Only run on initial mount or explicit class/lesson change before playing
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedClassId, selectedLessonId]);
+
+  // If Teacher Google Auth (ownerUid) resolves right after opening, immediately publish to Cloud
+  useEffect(() => {
+    if (!ownerUid || !arena || !activeLesson) return;
+    const key = `${arena.arenaId}:${arena.updatedAt}:${ownerUid}`;
+    if (lastPublishedKeyRef.current === key) return;
+    void publishArenaIfAuthorized(arena, activeLesson);
+  }, [ownerUid, arena, activeLesson, publishArenaIfAuthorized]);
 
   // Real-time zero-login Firestore subscription + 2.5s server polling for 10 tablets' answers
   useEffect(() => {
@@ -530,6 +630,24 @@ export function TenGroupArenaHostModal({
           </button>
         </div>
       </header>
+
+      {/* Cloud Live warning banner */}
+      {cloudError && (
+        <div className="mx-auto mt-3 max-w-4xl px-4">
+          <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs sm:text-sm font-bold text-amber-900 flex flex-wrap items-center justify-between gap-2">
+            <span>⚠️ {cloudError}</span>
+            {ownerUid && arena && (
+              <button
+                type="button"
+                onClick={() => void publishArenaIfAuthorized(arena, activeLesson)}
+                className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-extrabold text-white hover:bg-amber-700"
+              >
+                {lang === 'vi' ? 'Đồng bộ lại ngay' : 'Retry Cloud Sync'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Notice toast */}
       {notice && (

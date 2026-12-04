@@ -97,6 +97,7 @@ export function TenGroupArenaStudentView({
     return cached?.submissions ?? [];
   });
   const [revealedAnswer, setRevealedAnswer] = useState<TenGroupArenaRevealedAnswer | null>(null);
+  const [embeddedLesson, setEmbeddedLesson] = useState<Lesson | null>(null);
   const [offlineQueue, setOfflineQueue] = useState<TenGroupArenaOfflineItem[]>(() =>
     loadArenaOfflineQueue(),
   );
@@ -111,7 +112,9 @@ export function TenGroupArenaStudentView({
   const [submitting, setSubmitting] = useState(false);
   const [remainingSec, setRemainingSec] = useState(25);
   const [localLocks, setLocalLocks] = useState<Record<string, LocalAttemptLock>>({});
-  const questionStartMsRef = useRef<number>(Date.now());
+  const cloudHasConfirmedActiveRef = useRef<boolean>(false);
+  const timerArrivalKeyRef = useRef<string>('');
+  const effectiveQuestionStartMsRef = useRef<number>(Date.now());
 
   const classRoom = useMemo(
     () => classes.find((c) => c.id === session.classId) ?? null,
@@ -119,14 +122,41 @@ export function TenGroupArenaStudentView({
   );
 
   const activeArena = arena && arena.active ? arena : null;
-  const activeLesson = useMemo(
-    () => (activeArena ? lessons.find((l) => l.id === activeArena.lessonId) ?? null : null),
-    [activeArena, lessons],
-  );
+  const activeLesson = useMemo(() => {
+    if (!activeArena) return null;
+    const fromWorkspace = lessons.find((l) => l.id === activeArena.lessonId) ?? null;
+    if (fromWorkspace) return fromWorkspace;
+    if (embeddedLesson && embeddedLesson.id === activeArena.lessonId) {
+      return embeddedLesson;
+    }
+    return null;
+  }, [activeArena, lessons, embeddedLesson]);
   const currentQuestion =
     activeArena && activeLesson
       ? activeLesson.questions[activeArena.currentQuestionIndex] ?? null
       : null;
+
+  // Strictly hide correct answers during 'lobby' and 'playing'; unlock on reveal phases
+  const effectiveRevealedAnswer = useMemo<TenGroupArenaRevealedAnswer | null>(() => {
+    if (
+      !activeArena ||
+      activeArena.phase === 'lobby' ||
+      activeArena.phase === 'playing'
+    ) {
+      return null;
+    }
+    if (revealedAnswer && (!currentQuestion || revealedAnswer.questionId === currentQuestion.id)) {
+      return revealedAnswer;
+    }
+    if (currentQuestion && currentQuestion.correctAnswer) {
+      return {
+        questionId: currentQuestion.id,
+        correctAnswer: currentQuestion.correctAnswer,
+        explanation: currentQuestion.explanation,
+      };
+    }
+    return revealedAnswer;
+  }, [activeArena, currentQuestion, revealedAnswer]);
 
   const tabletResetVersion = getTabletResetVersion(activeArena, session.tabletNumber);
   const attemptLockKey =
@@ -144,12 +174,13 @@ export function TenGroupArenaStudentView({
     [offlineQueue, session.classId, session.tabletNumber],
   );
 
-  // Fetch / poll isolated Ten-Group Arena endpoint
+  // Fetch / poll isolated Ten-Group Arena endpoint (fallback that NEVER wipes an active Cloud arena on transient null)
   const fetchArenaSnapshot = useCallback(async () => {
     if (!session.classId) return;
     try {
       const res = await apiRequestJson<{
         arena?: TenGroupArenaState | null;
+        lesson?: Lesson | null;
         submissions?: TenGroupArenaRoundSubmission[];
         revealedAnswer?: TenGroupArenaRevealedAnswer | null;
       }>(
@@ -159,34 +190,73 @@ export function TenGroupArenaStudentView({
       );
       if (!res.ok) return;
       const data = res.data ?? {};
+      if (data.lesson) {
+        const polledLesson = data.lesson;
+        setEmbeddedLesson((prev) => {
+          // Keep richer embedded copy (from real-time Cloud) if same lesson id
+          if (prev && prev.id === polledLesson.id && prev.questions.some((q) => Boolean(q.correctAnswer))) {
+            return prev;
+          }
+          return polledLesson;
+        });
+      }
       if (data.arena !== undefined) {
         setArena((prev) => {
-          if (!data.arena) return null;
+          if (!data.arena) {
+            // Never allow a transient null REST poll to wipe out a live Cloud Firestore arena!
+            if (cloudHasConfirmedActiveRef.current) return prev;
+            return null;
+          }
           if (!prev) return data.arena;
           const prevTs = Date.parse(prev.updatedAt || '') || 0;
           const nextTs = Date.parse(data.arena.updatedAt || '') || 0;
-          return nextTs >= prevTs ? data.arena : prev;
+          if (nextTs >= prevTs) {
+            if (!data.arena.active) {
+              cloudHasConfirmedActiveRef.current = false;
+            }
+            return data.arena;
+          }
+          return prev;
         });
       }
       if (Array.isArray(data.submissions)) {
         setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, data.submissions ?? []));
       }
-      setRevealedAnswer(data.revealedAnswer ?? null);
+      if (data.revealedAnswer !== undefined) {
+        setRevealedAnswer(data.revealedAnswer ?? null);
+      }
     } catch {
       // Offline resilient: keep cached state on screen
     }
-  }, [session.classId]);
+  }, [lang, session.classId]);
 
-  // Real-time zero-login Firestore subscriptions + 3s resilient polling fallback
+  // Real-time zero-login Firestore subscriptions (authoritative) + 3s resilient polling fallback
   useEffect(() => {
+    cloudHasConfirmedActiveRef.current = false;
     void fetchArenaSnapshot();
-    const unsubArena = subscribeTenGroupArena(session.classId, (cloudArena) => {
-      if (!cloudArena) return;
+    const unsubArena = subscribeTenGroupArena(session.classId, (cloudArena, cloudLesson) => {
+      if (cloudLesson) {
+        setEmbeddedLesson(cloudLesson);
+      }
+      if (!cloudArena) {
+        if (cloudHasConfirmedActiveRef.current) {
+          cloudHasConfirmedActiveRef.current = false;
+          setArena(null);
+        }
+        return;
+      }
       setArena((prev) => {
-        if (!prev) return cloudArena;
+        if (!prev) {
+          cloudHasConfirmedActiveRef.current = Boolean(cloudArena.active);
+          return cloudArena;
+        }
         const prevTs = Date.parse(prev.updatedAt || '') || 0;
         const nextTs = Date.parse(cloudArena.updatedAt || '') || 0;
-        return nextTs >= prevTs ? cloudArena : prev;
+        if (nextTs >= prevTs) {
+          cloudHasConfirmedActiveRef.current = Boolean(cloudArena.active);
+          return cloudArena;
+        }
+        return prev;
       });
     });
     const unsubSubs = subscribeTenGroupArenaSubmissions(session.classId, (cloudSubs) => {
@@ -258,25 +328,40 @@ export function TenGroupArenaStudentView({
         ? currentQuestion.options?.length ?? 0
         : 0;
     setTfMultiSelections(stmtCount > 0 ? Array(stmtCount).fill(null) : []);
-    questionStartMsRef.current = Date.now();
   }, [activeArena?.arenaId, activeArena?.currentQuestionIndex, tabletResetVersion, currentQuestion?.id, currentQuestion?.type, currentQuestion?.options?.length]);
 
-  // Synchronized countdown timer during 'playing'
+  // Synchronized countdown timer during 'playing' with clock-skew protection
   useEffect(() => {
     if (!activeArena || activeArena.phase !== 'playing') {
       setRemainingSec(activeArena?.questionDurationSec ?? 25);
       return;
     }
+    const arrivalKey = `${activeArena.arenaId}:${activeArena.currentQuestionIndex}:${activeArena.questionStartedAt || ''}:${tabletResetVersion}`;
+    if (timerArrivalKeyRef.current !== arrivalKey) {
+      timerArrivalKeyRef.current = arrivalKey;
+      const parsedStart = Date.parse(activeArena.questionStartedAt || '');
+      const now = Date.now();
+      // Protect against skewed tablet system clocks (>5s drift from teacher laptop)
+      effectiveQuestionStartMsRef.current =
+        Number.isFinite(parsedStart) && Math.abs(now - parsedStart) <= 5000
+          ? parsedStart
+          : now;
+    }
     const tick = () => {
-      const startedMs = Date.parse(activeArena.questionStartedAt || '');
-      const baseMs = Number.isFinite(startedMs) ? startedMs : questionStartMsRef.current;
-      const elapsedSec = Math.max(0, (Date.now() - baseMs) / 1000);
+      const elapsedSec = Math.max(0, (Date.now() - effectiveQuestionStartMsRef.current) / 1000);
       setRemainingSec(Math.max(0, Math.ceil(activeArena.questionDurationSec - elapsedSec)));
     };
     tick();
     const id = window.setInterval(tick, 250);
     return () => window.clearInterval(id);
-  }, [activeArena?.arenaId, activeArena?.phase, activeArena?.questionStartedAt, activeArena?.questionDurationSec, activeArena?.currentQuestionIndex]);
+  }, [
+    activeArena?.arenaId,
+    activeArena?.phase,
+    activeArena?.questionStartedAt,
+    activeArena?.questionDurationSec,
+    activeArena?.currentQuestionIndex,
+    tabletResetVersion,
+  ]);
 
   // Active submission for this tablet & current reset version on the current question
   const myCurrentSubmission = useMemo(() => {
@@ -321,10 +406,7 @@ export function TenGroupArenaStudentView({
     const cleaned = rawAnswer.trim();
     if (!cleaned) return;
 
-    const startedMs = Date.parse(activeArena.questionStartedAt || '');
-    const elapsedMs = Number.isFinite(startedMs)
-      ? Math.max(500, Date.now() - startedMs)
-      : Math.max(500, Date.now() - questionStartMsRef.current);
+    const elapsedMs = Math.max(500, Date.now() - effectiveQuestionStartMsRef.current);
 
     setSubmitting(true);
     const lockKey = attemptLockKey;
@@ -1017,17 +1099,17 @@ export function TenGroupArenaStudentView({
           )}
 
           {/* Teacher-unlocked Correct Answer & Explanation */}
-          {revealedAnswer && (
+          {effectiveRevealedAnswer && (
             <div className="rounded-2xl border border-teal-200 bg-teal-50/80 p-4 space-y-1.5">
               <div className="text-xs font-extrabold uppercase tracking-wider text-teal-700">
                 {lang === 'vi' ? 'Đáp án chuẩn Công dân Số' : 'Official Answer'}
               </div>
               <div className="text-base sm:text-lg font-black text-teal-950">
-                {revealedAnswer.correctAnswer}
+                {effectiveRevealedAnswer.correctAnswer}
               </div>
-              {revealedAnswer.explanation && (
+              {effectiveRevealedAnswer.explanation && (
                 <p className="text-sm text-slate-700 leading-relaxed">
-                  {revealedAnswer.explanation}
+                  {effectiveRevealedAnswer.explanation}
                 </p>
               )}
             </div>

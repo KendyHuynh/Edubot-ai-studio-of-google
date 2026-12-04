@@ -62,14 +62,14 @@ import {
   sanitizeStoreRemoveDemoArtifacts,
 } from './firestoreHelpers';
 import {
-  fetchLiveQuizSessionViaRest,
+  fetchLiveQuizSessionWithLessonViaRest,
   fetchPublicSubmissionsViaRestDetailed,
   fetchPublicWorkspaceSnapshot,
   writePublicSubmissionViaRest,
 } from './publicFirestoreRest';
 import {
   fetchTenGroupArenaSubmissionsViaRest,
-  fetchTenGroupArenaViaRest,
+  fetchTenGroupArenaWithLessonViaRest,
   writeTenGroupArenaSubmissionViaRest,
 } from './tenGroupArenaRest';
 import {
@@ -1049,21 +1049,35 @@ export async function handleLocalApi(
     const localSession = store.liveSessions?.[normClassId] ?? null;
 
     let cloudSession: LiveQuizSession | null = null;
+    let cloudEmbeddedLesson: Lesson | null = null;
     try {
-      cloudSession = await fetchLiveQuizSessionViaRest(firebaseConfig, normClassId);
+      const fetched = await fetchLiveQuizSessionWithLessonViaRest(firebaseConfig, normClassId);
+      cloudSession = fetched.session;
+      cloudEmbeddedLesson = fetched.embeddedLesson;
     } catch {
       // Non-fatal
     }
 
     let resolved: LiveQuizSession | null = localSession;
+    let storeDirty = false;
     if (cloudSession) {
       const cloudTs = Date.parse(cloudSession.updatedAt || '') || 0;
       const localTs = Date.parse(localSession?.updatedAt || '') || 0;
       if (!localSession || cloudTs >= localTs) {
         resolved = cloudSession;
         store.liveSessions = { ...(store.liveSessions ?? {}), [normClassId]: cloudSession };
-        saveLocalStore(store, storage);
+        storeDirty = true;
       }
+    }
+    if (cloudEmbeddedLesson && !store.lessons.some((l) => l.id === cloudEmbeddedLesson!.id)) {
+      const assigned = Array.from(
+        new Set([...(cloudEmbeddedLesson.assignedClassIds ?? []), normClassId]),
+      );
+      store.lessons.push({ ...cloudEmbeddedLesson, assignedClassIds: assigned });
+      storeDirty = true;
+    }
+    if (storeDirty) {
+      saveLocalStore(store, storage);
     }
 
     const activeSession = resolved && resolved.active ? resolved : null;
@@ -1105,7 +1119,17 @@ export async function handleLocalApi(
       }
     }
 
-    return { ok: true, status: 200, data: { session: activeSession, submissions } };
+    const matchedLesson = activeSession
+      ? store.lessons.find((l) => l.id === activeSession.lessonId) ?? cloudEmbeddedLesson
+      : null;
+    const strippedLesson = matchedLesson
+      ? {
+          ...matchedLesson,
+          questions: matchedLesson.questions.map((q) => ({ ...q, correctAnswer: undefined })),
+        }
+      : null;
+
+    return { ok: true, status: 200, data: { session: activeSession, submissions, lesson: strippedLesson } };
   }
 
   // =========================================================================
@@ -1119,18 +1143,20 @@ export async function handleLocalApi(
     const rawClassId = parsedUrl.searchParams.get('classId') || '';
     const normClassId = normalizeClassCode(rawClassId);
     if (!normClassId) {
-      return { ok: true, status: 200, data: { arena: null, submissions: [], revealedAnswer: null } };
+      return { ok: true, status: 200, data: { arena: null, submissions: [], revealedAnswer: null, lesson: null } };
     }
 
     const store = loadLocalStore(storage);
     let remoteArena = null;
+    let remoteEmbeddedLesson: Lesson | null = null;
     let remoteSubs: TenGroupArenaRoundSubmission[] = [];
     try {
       const [a, s] = await Promise.all([
-        fetchTenGroupArenaViaRest(firebaseConfig, normClassId),
+        fetchTenGroupArenaWithLessonViaRest(firebaseConfig, normClassId),
         fetchTenGroupArenaSubmissionsViaRest(firebaseConfig, normClassId),
       ]);
-      remoteArena = a;
+      remoteArena = a.arena;
+      remoteEmbeddedLesson = a.embeddedLesson;
       if (s.ok) remoteSubs = s.submissions;
     } catch {
       // Non-fatal: local store & cache remain active offline
@@ -1148,11 +1174,12 @@ export async function handleLocalApi(
       normClassId,
       remoteArena,
       remoteSubs,
+      remoteEmbeddedLesson,
     );
     if (readOnlyStore !== store && readOnlyStore.tenGroupArenas) {
       store.tenGroupArenas = readOnlyStore.tenGroupArenas;
     }
-    if (remoteArena || remoteSubs.length > 0) {
+    if (remoteArena || remoteSubs.length > 0 || remoteEmbeddedLesson) {
       saveLocalStore(store, storage);
     }
     return { ok: true, status: 200, data: result };
@@ -1168,7 +1195,25 @@ export async function handleLocalApi(
         ? store
         : { ...store, lessons: [...store.lessons, ...mem.lessons] };
 
-    const outcome = gradeAndStoreTenGroupArenaAnswer(readOnlyStore, payload, false);
+    let outcome = gradeAndStoreTenGroupArenaAnswer(readOnlyStore, payload, false);
+    if (!outcome.ok && outcome.status === 404 && payload?.classId) {
+      try {
+        const normClassId = normalizeClassCode(payload.classId);
+        const fetched = await fetchTenGroupArenaWithLessonViaRest(firebaseConfig, normClassId);
+        if (fetched.arena || fetched.embeddedLesson) {
+          buildTenGroupArenaPublicResponse(
+            readOnlyStore,
+            normClassId,
+            fetched.arena,
+            [],
+            fetched.embeddedLesson,
+          );
+          outcome = gradeAndStoreTenGroupArenaAnswer(readOnlyStore, payload, false);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
     if (!outcome.ok) {
       return { ok: false, status: outcome.status, data: { error: outcome.error } };
     }
@@ -1894,7 +1939,24 @@ export async function handleLocalApi(
     };
     const store = loadLocalStore(storage);
     const lang: Language = item.lang === 'en' ? 'en' : 'vi';
-    const graded = gradeOneLocally(store, item, lang, false);
+    let graded = gradeOneLocally(store, item, lang, false);
+    if (graded.status === 'not_found' && item.classId) {
+      try {
+        const normClassId = normalizeClassCode(item.classId);
+        const fetched = await fetchLiveQuizSessionWithLessonViaRest(firebaseConfig, normClassId);
+        if (fetched.embeddedLesson && fetched.embeddedLesson.id === item.lessonId) {
+          const assigned = Array.from(
+            new Set([...(fetched.embeddedLesson.assignedClassIds ?? []), normClassId]),
+          );
+          if (!store.lessons.some((l) => l.id === fetched.embeddedLesson!.id)) {
+            store.lessons.push({ ...fetched.embeddedLesson, assignedClassIds: assigned });
+          }
+          graded = gradeOneLocally(store, item, lang, false);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
     if (graded.status === 'forbidden') {
       return {
         ok: false,
@@ -2193,7 +2255,7 @@ export async function handleLocalApi(
     }
 
     const store = loadLocalStore(storage);
-    const { profile, attempt } = recordAssessmentAttemptInStore(store, {
+    const { profile, attempt, dailyBonusXp, dailyCapApplied } = recordAssessmentAttemptInStore(store, {
       learnerUid: verified.uid,
       learnerName: aBody.learnerName,
       className: aBody.className,
@@ -2219,6 +2281,8 @@ export async function handleLocalApi(
       data: {
         profile,
         attempt,
+        dailyBonusXp,
+        dailyCapApplied,
         awards: teacherAwards.filter((a) => a.learnerUid === profile.uid),
       },
     };

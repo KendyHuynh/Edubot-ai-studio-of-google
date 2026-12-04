@@ -155,10 +155,10 @@ test('deck builders produce balanced, multi-format decks and update learner mast
 
 test('ASSESSMENT_EXPANSION_48 adds 48 unique higher-level exercises (12 L2+, 18 L3+, 18 L4+) across all 6 domains and 5 formats', () => {
   assert.equal(ASSESSMENT_EXPANSION_48.length, 48);
-  assert.equal(ASSESSMENT_BANK_ALL.length, 144);
+  assert.equal(ASSESSMENT_BANK_ALL.length, 240);
 
   const allIds = new Set(ASSESSMENT_BANK_ALL.map((e) => e.id));
-  assert.equal(allIds.size, 144);
+  assert.equal(allIds.size, 240);
 
   const l2 = ASSESSMENT_EXPANSION_48.filter((e) => e.level === 2);
   const l3 = ASSESSMENT_EXPANSION_48.filter((e) => e.level === 3);
@@ -336,11 +336,13 @@ test('applyAssessmentOutcomesDetailed authoritatively caps spoofed repeat XP and
   assert.equal(s3.profile.totalXp, 87);
 });
 
-test('progressive level unlocking expands bank 96 -> 108 -> 126 -> 144 and prioritizes fresh expansion items', () => {
+test('progressive level unlocking expands bank 96 -> 108 -> 126 -> 192 -> 240 and prioritizes fresh expansion items', () => {
   assert.equal(getUnlockedAssessmentBank(1).length, 96);
   assert.equal(getUnlockedAssessmentBank(2).length, 108);
   assert.equal(getUnlockedAssessmentBank(3).length, 126);
-  assert.equal(getUnlockedAssessmentBank(4).length, 144);
+  assert.equal(getUnlockedAssessmentBank(4).length, 192); // 144 + 48 L5 Thủ lĩnh Số
+  assert.equal(getUnlockedAssessmentBank(5).length, 240); // 192 + 48 L6 Đại sứ Công dân Số
+  assert.equal(getUnlockedAssessmentBank(6).length, 240);
 
   const summaryL1 = getExpansionUnlockSummary(1, {});
   assert.equal(summaryL1.unlockedExpansionCount, 0);
@@ -351,7 +353,7 @@ test('progressive level unlocking expands bank 96 -> 108 -> 126 -> 144 and prior
   assert.equal(summaryL3.totalUnlockedBankSize, 126);
   assert.deepEqual(
     summaryL3.packs.map((p) => p.unlocked),
-    [true, true, false],
+    [true, true, false, false, false],
   );
 
   // Level 1 has 0 unlocked expansion exercises

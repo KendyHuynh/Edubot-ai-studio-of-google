@@ -42,6 +42,7 @@ import {
   LearnerActivityStatus,
   mergeLearnerProfiles,
 } from '../shared/assessmentEngine';
+import { computePrestigeAndBadges } from '../shared/assessmentProgression';
 import { COMPETENCIES_24, COMPETENCY_DOMAINS } from '../shared/competencies';
 import {
   AssessmentSessionAttempt,
@@ -83,6 +84,8 @@ function formatSessionModeLabel(mode: AssessmentSessionAttempt['mode'], lang: La
       return lang === 'vi' ? 'Luyện 1 Năng lực' : 'Skill Focus';
     case 'advanced_pack':
       return lang === 'vi' ? 'Kho Mở rộng' : 'Expansion Pack';
+    case 'daily_challenge':
+      return lang === 'vi' ? 'Thử thách Hôm nay' : 'Daily Challenge';
     case 'variety_sprint':
     default:
       return lang === 'vi' ? 'Thử thách Đa dạng' : 'Variety Sprint';
@@ -675,7 +678,7 @@ export function TeacherLearnersPanel({
             {lang === 'vi' ? 'Cấp độ trung bình' : 'Average Level'}
           </p>
           <p className="text-2xl font-extrabold font-mono-num text-sky-700 mt-1">
-            {avgLevel === '—' ? '—' : `Cấp ${avgLevel}/4`}
+            {avgLevel === '—' ? '—' : `Cấp ${avgLevel}/6`}
           </p>
           <p className="text-[11px] text-slate-500 mt-0.5">
             {lang === 'vi' ? 'Khám phá → Chuyên gia' : 'Explorer → Expert'}
@@ -1168,11 +1171,32 @@ export function TeacherLearnersPanel({
                             )}
                           </td>
                           <td className="py-3.5 px-3">
-                            <span
-                              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border ${lvlMeta.badgeClass}`}
-                            >
-                              {lvlMeta.code} · {lang === 'vi' ? `Cấp ${l.currentLevel}` : `Lv.${l.currentLevel}`}
-                            </span>
+                            {(() => {
+                              const prestige = computePrestigeAndBadges(l);
+                              return (
+                                <div className="space-y-1">
+                                  <span
+                                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border ${lvlMeta.badgeClass}`}
+                                  >
+                                    {lvlMeta.code} · {lang === 'vi' ? `Cấp ${l.currentLevel}` : `Lv.${l.currentLevel}`}
+                                  </span>
+                                  {(prestige.stars > 0 || (l.streakDays ?? 0) > 0) && (
+                                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                                      {prestige.stars > 0 && (
+                                        <span className="text-amber-600" title={prestige.titleVi}>
+                                          {'★'.repeat(prestige.stars)}
+                                        </span>
+                                      )}
+                                      {(l.streakDays ?? 0) > 0 && (
+                                        <span className="text-orange-600">
+                                          🔥 {l.streakDays} {lang === 'vi' ? 'ngày' : 'd'}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
                           <td className="py-3.5 px-3">
                             <div className="space-y-1">
@@ -1380,7 +1404,7 @@ export function TeacherLearnersPanel({
                         </h3>
                       </div>
                       <span className="font-mono-num text-xs font-bold text-slate-700">
-                        {lang === 'vi' ? 'Độ phủ TB' : 'Avg Mastery'}: {domStat.avgMasteryRatePercent}% · Cấp TB {domStat.avgLevel}/4
+                        {lang === 'vi' ? 'Độ phủ TB' : 'Avg Mastery'}: {domStat.avgMasteryRatePercent}% · Cấp TB {domStat.avgLevel}/6
                       </span>
                     </div>
 
@@ -1885,7 +1909,7 @@ export function TeacherLearnersPanel({
                         {st.totalXp} XP
                       </p>
                       <p className="text-xs font-bold text-emerald-700">
-                        {mastered}/24 {lang === 'vi' ? 'năng lực thành phần' : 'competencies'} · Cấp {st.currentLevel}/4
+                        {mastered}/24 {lang === 'vi' ? 'năng lực thành phần' : 'competencies'} · Cấp {st.currentLevel}/6
                       </p>
                       {latestAward && (
                         <p className="text-xs font-bold text-amber-800 bg-white/90 border border-amber-200 rounded-lg px-2.5 py-1 inline-block">

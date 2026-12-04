@@ -352,14 +352,16 @@ export async function writePublicSubmissionViaRest(
 }
 
 /**
- * Fetches the active teacher-paced Live Classroom Session for a class (`publicWorkspaces/LIVE-{classId}`)
- * via zero-login Firestore REST GET.
+ * Fetches both the active teacher-paced Live Classroom Session AND any teacher-embedded
+ * active lesson (`publicWorkspaces/LIVE-{classId}`) via zero-login Firestore REST GET.
  */
-export async function fetchLiveQuizSessionViaRest(
+export async function fetchLiveQuizSessionWithLessonViaRest(
   cfg: PublicFirestoreConfig,
   classId: string,
-): Promise<LiveQuizSession | null> {
-  if (!isValidConfig(cfg) || !classId?.trim()) return null;
+): Promise<{ session: LiveQuizSession | null; embeddedLesson: Lesson | null }> {
+  if (!isValidConfig(cfg) || !classId?.trim()) {
+    return { session: null, embeddedLesson: null };
+  }
   const docId = getLiveSessionDocId(classId);
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
@@ -370,17 +372,40 @@ export async function fetchLiveQuizSessionViaRest(
       docId,
     )}?key=${encodeURIComponent(cfg.apiKey)}`;
     const res = await fetch(url);
-    if (!res.ok) return null;
+    if (!res.ok) return { session: null, embeddedLesson: null };
     const raw = (await res.json()) as {
       fields?: Record<string, FirestoreRestValue>;
     };
-    if (!raw.fields) return null;
+    if (!raw.fields) return { session: null, embeddedLesson: null };
     const decoded = fromFirestoreRestValue({
       mapValue: { fields: raw.fields },
     }) as Record<string, unknown>;
-    return decodeLiveSessionFromPublicDoc(decoded);
+    const lessonsArr = Array.isArray(decoded.lessons) ? (decoded.lessons as Lesson[]) : [];
+    const embeddedLesson =
+      lessonsArr[0] &&
+      lessonsArr[0].id &&
+      Array.isArray(lessonsArr[0].questions) &&
+      lessonsArr[0].questions.length > 0
+        ? lessonsArr[0]
+        : null;
+    return {
+      session: decodeLiveSessionFromPublicDoc(decoded),
+      embeddedLesson,
+    };
   } catch {
-    return null;
+    return { session: null, embeddedLesson: null };
   }
+}
+
+/**
+ * Fetches the active teacher-paced Live Classroom Session for a class (`publicWorkspaces/LIVE-{classId}`)
+ * via zero-login Firestore REST GET.
+ */
+export async function fetchLiveQuizSessionViaRest(
+  cfg: PublicFirestoreConfig,
+  classId: string,
+): Promise<LiveQuizSession | null> {
+  const { session } = await fetchLiveQuizSessionWithLessonViaRest(cfg, classId);
+  return session;
 }
 
