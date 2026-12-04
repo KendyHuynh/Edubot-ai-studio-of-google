@@ -228,7 +228,17 @@ export function LiveStudentView({
     }
 
     try {
-      const res = await apiRequestJson<{
+      const submitBody = JSON.stringify({
+        classId: session.classId,
+        tabletNumber: session.tabletNumber,
+        groupName: session.groupName,
+        lessonId: lesson.id,
+        questionId: currentQuestion.id,
+        userAnswer: clean,
+        elapsedMs,
+        lang,
+      });
+      let res = await apiRequestJson<{
         submission?: AnswerSubmission;
         error?: string;
       }>(
@@ -236,19 +246,23 @@ export function LiveStudentView({
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            classId: session.classId,
-            tabletNumber: session.tabletNumber,
-            groupName: session.groupName,
-            lessonId: lesson.id,
-            questionId: currentQuestion.id,
-            userAnswer: clean,
-            elapsedMs,
-            lang,
-          }),
+          body: submitBody,
         },
         lang,
       );
+      if (!res.fromStaticFallback && res.status === 404) {
+        const { handleLocalApi } = await import('../utils/localStoreApi');
+        const local = await handleLocalApi('/api/quiz/submit', {
+          method: 'POST',
+          body: submitBody,
+        });
+        res = {
+          ok: local.ok,
+          status: local.status,
+          data: local.data as { submission?: AnswerSubmission; error?: string },
+          fromStaticFallback: true,
+        };
+      }
       if (res.ok && res.data?.submission) {
         const sub = res.data.submission;
         setLocalResultsByQ((prev) => ({

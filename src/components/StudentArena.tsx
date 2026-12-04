@@ -467,7 +467,17 @@ export function StudentArena({
 
     try {
       const { apiRequestJson } = await import('../utils/apiClient');
-      const res = await apiRequestJson<{
+      const submitBody = JSON.stringify({
+        classId: session.classId,
+        tabletNumber: session.tabletNumber,
+        groupName: session.groupName,
+        lessonId: activeLesson.id,
+        questionId: currentQuestion.id,
+        userAnswer: answerValue.trim(),
+        elapsedMs: finalElapsed,
+        lang,
+      });
+      let res = await apiRequestJson<{
         submission?: AnswerSubmission;
         alreadySubmitted?: boolean;
         error?: string;
@@ -476,19 +486,29 @@ export function StudentArena({
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            classId: session.classId,
-            tabletNumber: session.tabletNumber,
-            groupName: session.groupName,
-            lessonId: activeLesson.id,
-            questionId: currentQuestion.id,
-            userAnswer: answerValue.trim(),
-            elapsedMs: finalElapsed,
-            lang,
-          }),
+          body: submitBody,
         },
         lang,
       );
+
+      // If Express backend lacks a newly SDK-hydrated lesson (404), grade cleanly via local store & push to Firestore SDK
+      if (!res.fromStaticFallback && res.status === 404) {
+        const { handleLocalApi } = await import('../utils/localStoreApi');
+        const local = await handleLocalApi('/api/quiz/submit', {
+          method: 'POST',
+          body: submitBody,
+        });
+        res = {
+          ok: local.ok,
+          status: local.status,
+          data: local.data as {
+            submission?: AnswerSubmission;
+            alreadySubmitted?: boolean;
+            error?: string;
+          },
+          fromStaticFallback: true,
+        };
+      }
 
       if (res.status === 403) {
         setFeedback({

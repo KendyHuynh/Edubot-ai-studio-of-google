@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Focus,
@@ -47,13 +47,17 @@ import { apiRequestJson } from './utils/apiClient';
 import { clearAdminSession, getAdminToken } from './utils/authSession';
 import {
   DEFAULT_PUBLIC_WORKSPACE_ID,
+  isLessonAssignedToClass,
   LEGACY_FALLBACK_WORKSPACE_ID,
   mergeLatestSubmissions,
 } from './utils/firestoreHelpers';
 import {
   subscribeLivePublicSubmissions,
   subscribeLiveQuizSession,
+  subscribePublicWorkspace,
 } from './utils/firestoreSync';
+import { applyPublicWorkspaceSnapshotToLocalStore } from './utils/localStoreApi';
+import type { PublicWorkspaceSnapshot } from './utils/publicFirestoreRest';
 import { AppPortal, parseEntryParams } from './utils/routing';
 import type { StudentMemoryMeta } from './utils/studentPublicMemory';
 
@@ -156,6 +160,7 @@ export default function App() {
   const [groupProgress, setGroupProgress] = useState<Record<string, GroupLessonProgress>>({});
   const [selectedLessonId, setSelectedLessonId] = useState<string | null>(null);
   const [liveSession, setLiveSession] = useState<LiveQuizSession | null>(null);
+  const [embeddedLiveLesson, setEmbeddedLiveLesson] = useState<Lesson | null>(null);
   const [liveSubmissions, setLiveSubmissions] = useState<AnswerSubmission[]>([]);
 
   const [browserOnline, setBrowserOnline] = useState<boolean>(
@@ -176,7 +181,9 @@ export default function App() {
       ? Notification.permission
       : 'unsupported',
   );
-  const [seenNotifIds, setSeenNotifIds] = useState<Set<string>>(new Set());
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const bootstrapSeqRef = useRef<number>(0);
+  const cloudPublicSnapRef = useRef<PublicWorkspaceSnapshot | null>(null);
 
   const isOfflineEffective = !browserOnline || simulateOffline;
   const copy = getCopy(lang, uiMode);
@@ -192,9 +199,17 @@ export default function App() {
         ? honorClassId || classes[0]?.id || ''
         : honorClassId || classes[0]?.id || '';
 
+  const stripAnswersForStudent = useCallback((rows: Lesson[]): Lesson[] => {
+    return rows.map((l) => ({
+      ...l,
+      questions: l.questions.map((q) => ({ ...q, correctAnswer: undefined })),
+    }));
+  }, []);
+
   const fetchBootstrap = useCallback(
     async (forceRefresh = false) => {
       if (isOfflineEffective) return;
+      const reqId = ++bootstrapSeqRef.current;
       try {
         const roleParam =
           portal === 'teacher' && teacherUnlocked ? 'teacher' : 'student';
@@ -214,24 +229,55 @@ export default function App() {
           activeClassId,
         )}&lang=${lang}&role=${roleParam}${wsQuery}${lessonQuery}${groupQuery}${refreshQuery}`;
         const res = await apiRequestJson<BootstrapResponse>(url, {}, lang);
+        // Ignore stale/out-of-order responses so an older classId fetch NEVER wipes out the selected class's lessons!
+        if (reqId !== bootstrapSeqRef.current) return;
         if (!res.ok) return;
         const data = res.data;
+        const sdkSnap = portal === 'student' ? cloudPublicSnapRef.current : null;
 
-        setClasses(data.classes);
-        if (data.classes.length > 0) {
+        const effectiveClasses =
+          data.classes.length > 0
+            ? data.classes
+            : sdkSnap && sdkSnap.classes.length > 0
+              ? sdkSnap.classes
+              : data.classes;
+
+        setClasses(effectiveClasses);
+        if (effectiveClasses.length > 0) {
           setHonorClassId((prev) => {
             if (studentLockedClassId) return studentLockedClassId;
-            return prev && data.classes.some((c) => c.id === prev)
+            return prev && effectiveClasses.some((c) => c.id === prev)
               ? prev
-              : data.classes[0].id;
+              : effectiveClasses[0].id;
           });
         }
-        setLessons(data.lessons);
-        cacheLessonsOffline(data.lessons);
+
+        let effectiveLessons = data.lessons;
+        if (
+          portal === 'student' &&
+          effectiveLessons.length === 0 &&
+          sdkSnap &&
+          sdkSnap.lessons.length > 0
+        ) {
+          const targetCid = studentLockedClassId || activeClassId;
+          const filtered = targetCid
+            ? sdkSnap.lessons.filter((l) => isLessonAssignedToClass(l, targetCid))
+            : sdkSnap.lessons;
+          if (filtered.length > 0) {
+            effectiveLessons = stripAnswersForStudent(filtered);
+          }
+        }
+
+        setLessons(effectiveLessons);
+        cacheLessonsOffline(effectiveLessons);
         setLeaderboard(data.leaderboard);
         setDomainChampions(data.domainChampions ?? []);
         setCompetencyMatrix(data.competencyMatrix);
-        setNotifications(data.notifications);
+        setNotifications(
+          data.notifications.length > 0
+            ? data.notifications
+            : sdkSnap?.notifications ?? data.notifications,
+        );
         setActivityLogs(data.activityLogs);
         setGroupProgress(data.groupProgress ?? {});
         if (data.sharedAppUrl) {
@@ -257,10 +303,10 @@ export default function App() {
             if (
               n.classId === session.classId &&
               !n.readByGroupIds.includes(session.groupId) &&
-              !seenNotifIds.has(n.id)
+              !seenNotifIdsRef.current.has(n.id)
             ) {
               new Notification(n.title, { body: n.message });
-              setSeenNotifIds((prev) => new Set(prev).add(n.id));
+              seenNotifIdsRef.current.add(n.id);
             }
           }
         }
@@ -276,13 +322,57 @@ export default function App() {
       isOfflineEffective,
       lang,
       portal,
-      seenNotifIds,
       session,
+      stripAnswersForStudent,
       studentLockedClassId,
       teacherUnlocked,
       workspaceCode,
     ],
   );
+
+  // Real-time zero-login Firebase Web SDK subscription for Student Portal (`publicWorkspaces/default` + `WS-...`)
+  // Guarantees incognito students ALWAYS see all teacher classes & self-paced lessons even if REST API fails!
+  useEffect(() => {
+    if (portal !== 'student' || isOfflineEffective) return;
+    let cancelled = false;
+    const unsub = subscribePublicWorkspace(workspaceCode, (snap) => {
+      if (cancelled) return;
+      cloudPublicSnapRef.current = snap;
+      // Mirror full snapshot (with answer keys) into browser local store so local grading works seamlessly
+      applyPublicWorkspaceSnapshotToLocalStore(snap);
+      if (snap.classes.length > 0) {
+        setClasses((prev) => (snap.classes.length >= prev.length || prev.length === 0 ? snap.classes : prev));
+        setHonorClassId((prev) => {
+          if (studentLockedClassId) return studentLockedClassId;
+          return prev && snap.classes.some((c) => c.id === prev) ? prev : snap.classes[0].id;
+        });
+      }
+      if (snap.lessons.length > 0) {
+        const targetCid = studentLockedClassId || '';
+        const matching = targetCid
+          ? snap.lessons.filter((l) => isLessonAssignedToClass(l, targetCid))
+          : snap.lessons;
+        const stripped = stripAnswersForStudent(matching);
+        setLessons((prev) => {
+          if (stripped.length === 0) return prev;
+          return stripped;
+        });
+        cacheLessonsOffline(stripped);
+      }
+      if (snap.notifications && snap.notifications.length > 0) {
+        const targetCid = studentLockedClassId || '';
+        setNotifications(
+          targetCid
+            ? snap.notifications.filter((n) => !n.classId || n.classId === targetCid)
+            : snap.notifications,
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [isOfflineEffective, portal, stripAnswersForStudent, studentLockedClassId, workspaceCode]);
 
   useEffect(() => {
     fetchBootstrap(false);
@@ -376,11 +466,22 @@ export default function App() {
   useEffect(() => {
     if (portal !== 'student' || !session?.classId || isOfflineEffective) {
       setLiveSession(null);
+      setEmbeddedLiveLesson(null);
       return;
     }
     let cancelled = false;
     const targetClassId = session.classId;
     let cloudHasConfirmedActive = false;
+    const LIVE_SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
+    const isFreshActiveSession = (s?: LiveQuizSession | null): boolean => {
+      if (!s || !s.active) return false;
+      const ts = Date.parse(s.updatedAt || '');
+      if (Number.isFinite(ts) && Date.now() - ts > LIVE_SESSION_MAX_AGE_MS) {
+        return false;
+      }
+      return true;
+    };
 
     const mergeEmbeddedLesson = (embedded?: Lesson | null) => {
       if (cancelled || !embedded || !embedded.id || !Array.isArray(embedded.questions) || embedded.questions.length === 0) {
@@ -390,6 +491,7 @@ export default function App() {
         ...embedded,
         questions: embedded.questions.map((q) => ({ ...q, correctAnswer: undefined })),
       };
+      setEmbeddedLiveLesson(stripped);
       setLessons((prev) => {
         if (prev.some((l) => l.id === stripped.id)) return prev;
         return [stripped, ...prev];
@@ -403,7 +505,7 @@ export default function App() {
     ) => {
       if (cancelled) return;
       mergeEmbeddedLesson(embeddedLesson);
-      if (incoming && incoming.active) {
+      if (incoming && isFreshActiveSession(incoming)) {
         cloudHasConfirmedActive = true;
         setLiveSession((prev) => {
           if (!prev) return incoming;
@@ -432,12 +534,11 @@ export default function App() {
       mergeEmbeddedLesson(pollLesson);
       if (!incoming) {
         if (!cloudHasConfirmedActive) {
-          // Only clear if we weren't already receiving an active live session from Cloud onSnapshot
           setLiveSession((prev) => prev);
         }
         return;
       }
-      if (incoming.active) {
+      if (isFreshActiveSession(incoming)) {
         setLiveSession((prev) => {
           if (!prev) return incoming;
           const prevTs = Date.parse(prev.updatedAt || '') || 0;
@@ -873,7 +974,12 @@ export default function App() {
             {activeTab === 'play' && (
               <StudentArena
                 session={session}
-                lessons={lessons}
+                lessons={
+                  embeddedLiveLesson &&
+                  !lessons.some((l) => l.id === embeddedLiveLesson.id)
+                    ? [embeddedLiveLesson, ...lessons]
+                    : lessons
+                }
                 liveSession={liveSession}
                 liveSubmissions={liveSubmissions}
                 selectedLessonId={selectedLessonId}

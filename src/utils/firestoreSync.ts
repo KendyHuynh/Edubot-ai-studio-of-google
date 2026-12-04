@@ -56,9 +56,11 @@ import {
   mergeLatestSubmissions,
   mergeSubmissionActivityLogs,
   normalizeClassCode,
+  resolveCandidateWorkspaceIds,
   sanitizeLessonFieldsForFirestore,
   toFirestoreDocId,
 } from './firestoreHelpers';
+import type { PublicWorkspaceSnapshot } from './publicFirestoreRest';
 import { app, auth } from './googleDrive';
 
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -1715,4 +1717,236 @@ export function subscribeLivePublicSubmissions(
     for (const u of unsubs) u();
   };
 }
+
+function parsePublicWorkspaceDocData(
+  wsId: string,
+  raw: Record<string, unknown> | undefined,
+): PublicWorkspaceSnapshot | null {
+  if (!raw) return null;
+  const rawClasses = Array.isArray(raw.classes) ? (raw.classes as ClassRoom[]) : [];
+  const rawLessons = Array.isArray(raw.lessons) ? (raw.lessons as Lesson[]) : [];
+  const rawNotifs = Array.isArray(raw.notifications) ? (raw.notifications as PushNotification[]) : undefined;
+
+  const classes = dedupeById(
+    rawClasses
+      .filter((c) => Boolean(c?.id && c?.name) && !isDemoSeedClass(c))
+      .map((c) => ({
+        ...c,
+        id: normalizeClassCode(String(c.id)),
+      })),
+  );
+  const lessons = dedupeById(
+    rawLessons
+      .filter((l) => Boolean(l?.id && l?.title && Array.isArray(l.questions) && l.questions.length > 0))
+      .map((l) => ({
+        ...l,
+        assignedClassIds: Array.isArray(l.assignedClassIds)
+          ? Array.from(
+              new Set(
+                l.assignedClassIds
+                  .map((cid) => String(cid ?? '').trim())
+                  .filter(Boolean)
+                  .map((cid) => normalizeClassCode(cid))
+                  .filter(Boolean),
+              ),
+            )
+          : [],
+      })),
+  );
+  const notifications = rawNotifs
+    ? rawNotifs
+        .filter((n) => Boolean(n?.id && n?.classId) && !isDemoSeedArtifactId(String(n.id)))
+        .map((n) => ({
+          ...n,
+          classId: normalizeClassCode(String(n.classId)),
+        }))
+    : undefined;
+
+  if (classes.length === 0 && lessons.length === 0) return null;
+  const updatedAt = normalizeTimestampToIso(raw.updatedAt);
+  return {
+    workspaceId: wsId,
+    classes,
+    lessons,
+    notifications,
+    updatedAt,
+  };
+}
+
+function pickBestPublicWorkspaceSnapshot(
+  snapshots: PublicWorkspaceSnapshot[],
+  explicitWs?: string,
+): PublicWorkspaceSnapshot | null {
+  if (snapshots.length === 0) return null;
+  if (snapshots.length === 1) return snapshots[0];
+
+  const parseMs = (iso?: string) => {
+    const ms = iso ? Date.parse(iso) : 0;
+    return Number.isFinite(ms) ? ms : 0;
+  };
+
+  if (explicitWs) {
+    const explicitSnap = snapshots.find((s) => s.workspaceId === explicitWs);
+    if (explicitSnap && explicitSnap.lessons.length > 0) return explicitSnap;
+  }
+
+  const withLessons = snapshots.filter((s) => s.lessons.length > 0);
+  if (withLessons.length === 0) return snapshots[0];
+
+  let best = withLessons[0];
+  let bestTs = parseMs(best.updatedAt);
+  for (let i = 1; i < withLessons.length; i++) {
+    const curr = withLessons[i];
+    const currTs = parseMs(curr.updatedAt);
+    if (currTs > bestTs) {
+      best = curr;
+      bestTs = currTs;
+    }
+  }
+
+  // Merge classes from any sibling snapshot so classes created in `default` or personal WS never disappear
+  const mergedClasses = dedupeById([
+    ...snapshots.flatMap((s) => s.classes),
+  ]);
+  return {
+    ...best,
+    classes: mergedClasses.length > 0 ? mergedClasses : best.classes,
+  };
+}
+
+/**
+ * Zero-login Firebase Web SDK reader for `publicWorkspaces/{wsId}` (default + legacy fallback).
+ * Works reliably in incognito browsers even when raw Firestore REST calls fail or are blocked.
+ */
+export async function fetchPublicWorkspaceViaSdk(
+  requestedWs?: string | null,
+): Promise<PublicWorkspaceSnapshot | null> {
+  const candidates = resolveCandidateWorkspaceIds(requestedWs);
+  const explicitWs = (requestedWs ?? '').trim();
+  const snapshots: PublicWorkspaceSnapshot[] = [];
+
+  await Promise.all(
+    candidates.map(async (wsId) => {
+      try {
+        const snap = await getDoc(doc(db, 'publicWorkspaces', wsId));
+        if (!snap.exists()) return;
+        const parsed = parsePublicWorkspaceDocData(wsId, snap.data() as Record<string, unknown>);
+        if (parsed) snapshots.push(parsed);
+      } catch {
+        // Non-fatal: continue with other candidate workspaces
+      }
+    }),
+  );
+
+  return pickBestPublicWorkspaceSnapshot(snapshots, explicitWs || undefined);
+}
+
+/**
+ * Real-time zero-login Firebase Web SDK listener across candidate public workspaces
+ * (`?ws=`, `default`, `WS-...`) so incognito student tablets receive all classes & lessons
+ * instantaneously without login and stay up to date when the teacher assigns a new lesson.
+ */
+export function subscribePublicWorkspace(
+  requestedWs: string | null | undefined,
+  onUpdate: (snapshot: PublicWorkspaceSnapshot) => void,
+): () => void {
+  const candidates = resolveCandidateWorkspaceIds(requestedWs);
+  const explicitWs = (requestedWs ?? '').trim();
+  const byWorkspace = new Map<string, PublicWorkspaceSnapshot>();
+  const unsubs: Array<() => void> = [];
+
+  const emitBest = () => {
+    const best = pickBestPublicWorkspaceSnapshot(
+      Array.from(byWorkspace.values()),
+      explicitWs || undefined,
+    );
+    if (best) onUpdate(best);
+  };
+
+  for (const wsId of candidates) {
+    try {
+      const unsub = onSnapshot(
+        doc(db, 'publicWorkspaces', wsId),
+        (snap) => {
+          if (!snap.exists()) {
+            byWorkspace.delete(wsId);
+            emitBest();
+            return;
+          }
+          const parsed = parsePublicWorkspaceDocData(wsId, snap.data() as Record<string, unknown>);
+          if (parsed) {
+            byWorkspace.set(wsId, parsed);
+          } else {
+            byWorkspace.delete(wsId);
+          }
+          emitBest();
+        },
+        () => {
+          // Non-fatal: REST fallback remains active
+        },
+      );
+      unsubs.push(unsub);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return () => {
+    for (const u of unsubs) u();
+  };
+}
+
+/**
+ * Zero-login Firebase Web SDK writer for a single student submission under
+ * `/publicWorkspaces/{workspaceId}/submissions/{docId}` (fallback when REST commit fails).
+ */
+export async function writePublicSubmissionViaSdk(
+  workspaceId: string,
+  submission: AnswerSubmission,
+): Promise<boolean> {
+  const cleanWs = toFirestoreDocId(workspaceId || DEFAULT_PUBLIC_WORKSPACE_ID, 64);
+  const docId = toFirestoreDocId(
+    submission.id || `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    128,
+  );
+  const compId = String(submission.competencyId || '1.1').slice(0, 16);
+  const compIds = (
+    Array.isArray(submission.competencyIds) && submission.competencyIds.length > 0
+      ? submission.competencyIds
+      : [compId]
+  )
+    .slice(0, 10)
+    .map((c) => String(c).slice(0, 16));
+
+  try {
+    await setDoc(doc(db, 'publicWorkspaces', cleanWs, 'submissions', docId), {
+      id: docId,
+      workspaceId: cleanWs,
+      classId: String(submission.classId || 'LOP-8A').slice(0, 64),
+      groupId: String(submission.groupId || 'Máy-01 · Nhóm 1').slice(0, 120),
+      tabletNumber: Math.max(1, Math.min(10, Math.round(Number(submission.tabletNumber) || 1))),
+      groupName: String(submission.groupName || 'Nhóm 1').slice(0, 80),
+      lessonId: String(submission.lessonId || 'lesson').slice(0, 80),
+      lessonTitle: String(submission.lessonTitle || '').slice(0, 240),
+      questionId: String(submission.questionId || 'q').slice(0, 80),
+      competencyId: compId,
+      competencyIds: compIds,
+      userAnswer: String(submission.userAnswer ?? '').slice(0, 1000),
+      isCorrect: Boolean(submission.isCorrect),
+      basePoints: Math.max(0, Math.min(1000, Math.round(Number(submission.basePoints) || 0))),
+      speedBonus: Math.max(0, Math.min(1000, Math.round(Number(submission.speedBonus) || 0))),
+      totalPoints: Math.max(0, Math.min(2000, Math.round(Number(submission.totalPoints) || 0))),
+      elapsedMs: Math.max(0, Math.min(3_600_000, Math.round(Number(submission.elapsedMs) || 0))),
+      submittedAt: String(submission.submittedAt || new Date().toISOString()).slice(0, 64),
+      feedbackText: String(submission.feedbackText ?? '').slice(0, 500),
+      explanation: String(submission.explanation ?? '').slice(0, 1200),
+      syncedFromOffline: Boolean(submission.syncedFromOffline),
+      createdAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 

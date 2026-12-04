@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  applyPublicWorkspaceSnapshotToLocalStore,
   handleLocalApi,
   loadLocalStore,
   resetLocalHydrationCache,
@@ -2638,6 +2639,108 @@ test('zero-login student on unsynced class TEST-AI hydrates embedded lessons fro
       assert.equal(
         (liveSubmit.data as { submission: { isCorrect: boolean } }).submission.isCorrect,
         true,
+      );
+    },
+  );
+});
+
+test('applyPublicWorkspaceSnapshotToLocalStore hydrates LOP-7A_AI classes & self-paced lessons for zero-login students even when REST fails', async () => {
+  await withMockFetch(
+    () => new Response(JSON.stringify({}), { status: 404 }),
+    async () => {
+      const storage = createMemoryStorage();
+      resetLocalHydrationCache();
+
+      // Simulate Firebase Web SDK `subscribePublicWorkspace` pushing a snapshot while REST returns 404
+      applyPublicWorkspaceSnapshotToLocalStore(
+        {
+          workspaceId: 'default',
+          classes: [
+            {
+              id: 'LOP-7A_AI',
+              name: 'Lớp 7A AI',
+              grade: 'Khối 7',
+              teacherName: 'Cô Huỳnh Như Ý',
+              createdAt: '2026-12-03T00:00:00.000Z',
+            },
+          ],
+          lessons: [
+            {
+              id: 'lesson-7a-ai-1',
+              title: 'Bài 1: Khai thác thông tin và AI an toàn',
+              topic: 'Công dân số 7',
+              sourceFileName: 'bai1_7a.txt',
+              summary: 'Bài tập tự chủ cho lớp 7A AI',
+              assignedClassIds: ['LOP-7A_AI'],
+              createdAt: '2026-12-03T00:00:00.000Z',
+              questions: [
+                {
+                  id: 'q-7a-1',
+                  type: 'multiple_choice',
+                  questionText: 'Khi dùng AI hỗ trợ học tập, em cần làm gì?',
+                  aiSearchKeywordHint: 'kiểm chứng thông tin AI',
+                  options: [
+                    'Kiểm chứng lại thông tin bằng nguồn tin cậy',
+                    'Chép nguyên văn không cần đọc lại',
+                    'Chia sẻ mật khẩu cá nhân cho AI',
+                    'Tin tưởng tuyệt đối 100%',
+                  ],
+                  correctAnswer: 'Kiểm chứng lại thông tin bằng nguồn tin cậy',
+                  competencyId: '1.2',
+                  competencyIds: ['1.2'],
+                  explanation: 'Luôn kiểm chứng thông tin do AI tạo ra từ nguồn tin cậy.',
+                },
+              ],
+            },
+          ],
+          notifications: [],
+          updatedAt: '2026-12-03T00:00:00.000Z',
+        },
+        storage,
+      );
+
+      // Zero-login student enters LOP-7A_AI (or LOP-7A-AI) -> sees lessons with answers stripped
+      const boot = await handleLocalApi(
+        '/api/bootstrap?classId=LOP-7A_AI&lang=vi&role=student',
+        { method: 'GET' },
+        storage,
+      );
+      assert.equal(boot.ok, true);
+      const bootData = boot.data as {
+        classes: Array<{ id: string }>;
+        lessons: Array<{ id: string; questions: Array<{ correctAnswer?: string }> }>;
+      };
+      assert.equal(bootData.classes.some((c) => c.id === 'LOP-7A_AI'), true);
+      assert.equal(bootData.lessons.length, 1);
+      assert.equal(bootData.lessons[0].id, 'lesson-7a-ai-1');
+      assert.equal(bootData.lessons[0].questions[0].correctAnswer, undefined);
+
+      // Self-paced submission grades cleanly with full points!
+      const sub = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'LOP-7A_AI',
+            tabletNumber: 3,
+            groupName: 'Hải Âu',
+            lessonId: 'lesson-7a-ai-1',
+            questionId: 'q-7a-1',
+            userAnswer: 'Kiểm chứng lại thông tin bằng nguồn tin cậy',
+            elapsedMs: 4500,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(sub.ok, true);
+      assert.equal(
+        (sub.data as { submission: { isCorrect: boolean; totalPoints: number } }).submission.isCorrect,
+        true,
+      );
+      assert.equal(
+        (sub.data as { submission: { totalPoints: number } }).submission.totalPoints,
+        150,
       );
     },
   );

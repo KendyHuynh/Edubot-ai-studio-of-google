@@ -349,3 +349,55 @@ export function subscribeTenGroupArenaSubmissions(
     return () => undefined;
   }
 }
+
+/**
+ * Zero-login Firebase Web SDK writer for isolated Ten-Group Arena round submissions
+ * under `/publicWorkspaces/ARENA10-{CLASS}/submissions/{docId}` (fallback when REST fails).
+ */
+export async function writeTenGroupArenaSubmissionViaSdk(
+  classId: string,
+  submission: TenGroupArenaRoundSubmission,
+): Promise<boolean> {
+  if (!classId?.trim()) return false;
+  const wsDocId = toFirestoreDocId(getTenGroupArenaDocId(classId), 64);
+  const subDocId = toFirestoreDocId(submission.id, 128);
+  const compId = String(submission.competencyId || '1.1').slice(0, 16);
+  const compIds = (
+    Array.isArray(submission.competencyIds) && submission.competencyIds.length > 0
+      ? submission.competencyIds
+      : [compId]
+  )
+    .slice(0, 10)
+    .map((c) => String(c).slice(0, 16));
+
+  try {
+    await setDoc(doc(db, 'publicWorkspaces', wsDocId, 'submissions', subDocId), {
+      id: subDocId,
+      workspaceId: wsDocId,
+      classId: String(submission.classId || classId).slice(0, 64),
+      groupId: String(submission.groupId || 'Máy-01 · Nhóm 1').slice(0, 120),
+      tabletNumber: Math.max(1, Math.min(10, Math.round(Number(submission.tabletNumber) || 1))),
+      groupName: String(submission.groupName || 'Nhóm 1').slice(0, 80),
+      lessonId: String(submission.lessonId || 'lesson').slice(0, 80),
+      lessonTitle: String(submission.lessonTitle || '').slice(0, 240),
+      questionId: String(submission.questionId || 'q').slice(0, 80),
+      competencyId: compId,
+      competencyIds: compIds,
+      userAnswer: String(submission.userAnswer ?? '').slice(0, 1000),
+      isCorrect: Boolean(submission.isCorrect),
+      basePoints: Math.max(0, Math.min(1000, Math.round(Number(submission.basePoints) || 0))),
+      speedBonus: Math.max(0, Math.min(1000, Math.round(Number(submission.speedBonus) || 0))),
+      totalPoints: Math.max(0, Math.min(2000, Math.round(Number(submission.totalPoints) || 0))),
+      elapsedMs: Math.max(0, Math.min(3_600_000, Math.round(Number(submission.elapsedMs) || 0))),
+      submittedAt: String(submission.submittedAt || new Date().toISOString()).slice(0, 64),
+      feedbackText: String(submission.feedbackText ?? '').slice(0, 500),
+      explanation: String(submission.explanation ?? '').slice(0, 1200),
+      syncedFromOffline: Boolean(submission.syncedFromOffline),
+      createdAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+

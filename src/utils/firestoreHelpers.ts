@@ -77,10 +77,16 @@ export function isLessonAssignedToClass(
   }
   const target = normalizeClassCode(classId);
   if (!target) return false;
+  const targetLoose = target.replace(/[-_\s]+/g, '-');
   return lesson.assignedClassIds.some((cid) => {
     const raw = String(cid ?? '').trim();
     if (!raw) return false;
-    return raw === classId.trim() || normalizeClassCode(raw) === target;
+    const norm = normalizeClassCode(raw);
+    return (
+      raw === classId.trim() ||
+      norm === target ||
+      norm.replace(/[-_\s]+/g, '-') === targetLoose
+    );
   });
 }
 

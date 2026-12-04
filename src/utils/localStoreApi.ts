@@ -65,6 +65,7 @@ import {
   fetchLiveQuizSessionWithLessonViaRest,
   fetchPublicSubmissionsViaRestDetailed,
   fetchPublicWorkspaceSnapshot,
+  PublicWorkspaceSnapshot,
   writePublicSubmissionViaRest,
 } from './publicFirestoreRest';
 import {
@@ -288,6 +289,79 @@ export function saveLocalStore(
   }
 }
 
+/**
+ * Mirrors an authoritative zero-login Cloud Public Workspace snapshot (e.g. from Firebase Web SDK
+ * `onSnapshot` / `getDoc`) into the browser local store & dedicated Student Public Memory so
+ * self-paced classroom lessons & local grading work seamlessly with zero login.
+ */
+export function applyPublicWorkspaceSnapshotToLocalStore(
+  snapshot: PublicWorkspaceSnapshot,
+  storage: StorageLike = defaultStorage,
+): void {
+  if (!snapshot) return;
+  activePublicWorkspaceId = snapshot.workspaceId || activePublicWorkspaceId;
+  const store = loadLocalStore(storage);
+  const studentMem = loadStudentPublicMemory(storage);
+  let changed = false;
+
+  const cleanClasses = dedupeById(
+    snapshot.classes.filter((c) => Boolean(c?.id && c?.name) && !isDemoSeedClass(c)),
+  );
+  if (cleanClasses.length > 0) {
+    store.classes = cleanClasses;
+    changed = true;
+  }
+  if (snapshot.lessons.length > 0) {
+    store.lessons = dedupeById(
+      recoverMissingCorrectAnswers(snapshot.lessons, [
+        ...store.lessons,
+        ...(studentMem?.lessons ?? []),
+      ]),
+    );
+    changed = true;
+  }
+  if (snapshot.notifications && snapshot.notifications.length > 0) {
+    const activeClassIds = new Set(store.classes.map((c) => c.id));
+    const readMap = new Map(
+      store.notifications.map((n) => [n.id, new Set(n.readByGroupIds ?? [])]),
+    );
+    store.notifications = dedupeById(
+      snapshot.notifications
+        .filter(
+          (n) =>
+            Boolean(n?.id) &&
+            !isDemoSeedArtifactId(n.id) &&
+            (!n.classId || activeClassIds.size === 0 || activeClassIds.has(n.classId)),
+        )
+        .map((n) => {
+          const existingRead = readMap.get(n.id);
+          const mergedRead = Array.from(
+            new Set([
+              ...(n.readByGroupIds ?? []),
+              ...(existingRead ? Array.from(existingRead) : []),
+            ]),
+          );
+          return { ...n, readByGroupIds: mergedRead };
+        }),
+    );
+    changed = true;
+  }
+  if (changed) {
+    saveLocalStore(store, storage);
+    if (store.classes.length > 0 || store.lessons.length > 0) {
+      saveStudentPublicMemory(
+        {
+          classes: store.classes,
+          lessons: store.lessons,
+          notifications: store.notifications,
+          workspaceId: snapshot.workspaceId || activePublicWorkspaceId,
+        },
+        storage,
+      );
+    }
+  }
+}
+
 async function hydrateLocalFromPublicWorkspace(
   workspaceCode: string,
   storage: StorageLike,
@@ -300,7 +374,19 @@ async function hydrateLocalFromPublicWorkspace(
   }
 
   try {
-    const snapshot = await fetchPublicWorkspaceSnapshot(firebaseConfig, workspaceCode || null);
+    let snapshot = await fetchPublicWorkspaceSnapshot(firebaseConfig, workspaceCode || null);
+    // Browser fallback: if raw Firestore REST failed or returned 0 lessons, read via Firebase Web SDK (zero login!)
+    if ((!snapshot || snapshot.lessons.length === 0) && typeof window !== 'undefined') {
+      try {
+        const { fetchPublicWorkspaceViaSdk } = await import('./firestoreSync');
+        const sdkSnap = await fetchPublicWorkspaceViaSdk(workspaceCode || null);
+        if (sdkSnap && (sdkSnap.lessons.length > 0 || sdkSnap.classes.length > 0)) {
+          snapshot = sdkSnap;
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
     const resolvedWsId = snapshot?.workspaceId || workspaceCode.trim() || activePublicWorkspaceId;
     if (snapshot) {
       activePublicWorkspaceId = snapshot.workspaceId;
@@ -1227,7 +1313,15 @@ export async function handleLocalApi(
         firebaseConfig,
         outcome.submission.classId,
         outcome.submission,
-      );
+      ).then((ok) => {
+        if (!ok && typeof window !== 'undefined') {
+          void import('./tenGroupArenaSync')
+            .then(({ writeTenGroupArenaSubmissionViaSdk }) =>
+              writeTenGroupArenaSubmissionViaSdk(outcome.submission.classId, outcome.submission),
+            )
+            .catch(() => undefined);
+        }
+      });
     } catch {
       // Non-fatal
     }
@@ -1970,17 +2064,28 @@ export async function handleLocalApi(
     const { submission, alreadySubmitted } = graded;
     if (!alreadySubmitted) {
       saveLocalStore(store, storage);
-      const written = await writePublicSubmissionViaRest(
+      let written = await writePublicSubmissionViaRest(
         firebaseConfig,
         activePublicWorkspaceId,
         submission,
       );
       if (!written && activePublicWorkspaceId === DEFAULT_PUBLIC_WORKSPACE_ID) {
-        await writePublicSubmissionViaRest(
+        written = await writePublicSubmissionViaRest(
           firebaseConfig,
           LEGACY_FALLBACK_WORKSPACE_ID,
           submission,
         );
+      }
+      if (!written && typeof window !== 'undefined') {
+        try {
+          const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
+          const sdkOk = await writePublicSubmissionViaSdk(activePublicWorkspaceId, submission);
+          if (!sdkOk && activePublicWorkspaceId === DEFAULT_PUBLIC_WORKSPACE_ID) {
+            await writePublicSubmissionViaSdk(LEGACY_FALLBACK_WORKSPACE_ID, submission);
+          }
+        } catch {
+          // Non-fatal
+        }
       }
     }
     const leaderboard = buildLeaderboard(item.classId, store.submissions, lang);
