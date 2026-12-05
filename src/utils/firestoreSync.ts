@@ -345,7 +345,12 @@ export async function syncOverriddenSubmissionToCloud(
   await saveSubmissionToFirestore(sub, ownerUid);
   const docId = toFirestoreDocId(sub.id, 128);
   const targetWorkspaces = Array.from(
-    new Set([DEFAULT_PUBLIC_WORKSPACE_ID, defaultShareCodeForUid(ownerUid)]),
+    new Set([
+      DEFAULT_PUBLIC_WORKSPACE_ID,
+      LEGACY_FALLBACK_WORKSPACE_ID,
+      defaultShareCodeForUid(ownerUid),
+      ...(sub.classId ? [getLiveSessionDocId(sub.classId)] : []),
+    ]),
   );
   const mutable = {
     userAnswer: (sub.userAnswer ?? '').slice(0, 1000),
@@ -612,7 +617,18 @@ export async function fetchTeacherCloudData(ownerUid: string): Promise<{
     });
 
     const shareCode = defaultShareCodeForUid(ownerUid);
-    const publicSubSources = Array.from(new Set([DEFAULT_PUBLIC_WORKSPACE_ID, shareCode]));
+    const liveClassDocs = classes
+      .filter((c) => Boolean(c?.id) && !isDemoSeedClass(c))
+      .slice(0, 20)
+      .map((c) => getLiveSessionDocId(c.id));
+    const publicSubSources = Array.from(
+      new Set([
+        DEFAULT_PUBLIC_WORKSPACE_ID,
+        LEGACY_FALLBACK_WORKSPACE_ID,
+        shareCode,
+        ...liveClassDocs,
+      ]),
+    );
     const publicSubmissions: AnswerSubmission[] = [];
     for (const wsId of publicSubSources) {
       try {
@@ -1544,38 +1560,56 @@ export async function publishLiveQuizSessionToCloud(
     ...session,
     updatedAt: session.updatedAt || new Date().toISOString(),
   });
-  const embeddedLessons = lesson
-    ? [
-        (() => {
-          const lessonDocId = toFirestoreDocId(lesson.id, 80);
-          return {
-            id: lessonDocId,
-            ...sanitizeLessonFieldsForFirestore(lesson, lessonDocId),
-          };
-        })(),
-      ]
-    : [];
-  try {
+  const embeddedLessons =
+    session.active && lesson
+      ? [
+          (() => {
+            const lessonDocId = toFirestoreDocId(lesson.id, 80);
+            return {
+              id: lessonDocId,
+              ...sanitizeLessonFieldsForFirestore(lesson, lessonDocId),
+            };
+          })(),
+        ]
+      : [];
+  const writeWithLessons = async (lessonsPayload: Array<Record<string, unknown>>) => {
     const ref = doc(db, 'publicWorkspaces', docId);
     const snap = await getDoc(ref);
     if (!isActiveOwner(ownerUid)) {
-      return { ok: false, docId };
+      throw new Error('Phiên đăng nhập Giáo viên đã thay đổi.');
     }
     if (!snap.exists()) {
       await setDoc(ref, {
         id: docId,
         ownerUid,
         classes: [encoded],
-        lessons: embeddedLessons,
+        lessons: lessonsPayload,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
         classes: [encoded],
-        lessons: embeddedLessons,
+        lessons: lessonsPayload,
         updatedAt: serverTimestamp(),
       });
+    }
+  };
+  try {
+    try {
+      await writeWithLessons(embeddedLessons);
+    } catch (firstErr) {
+      if (embeddedLessons.length > 0) {
+        // Fallback 1: compact lesson text fields if payload was near Firestore limits
+        try {
+          await writeWithLessons(compactLessonsForPublicDoc(embeddedLessons));
+        } catch {
+          // Fallback 2: always deliver the live phase/question state even with empty embedded lessons
+          await writeWithLessons([]);
+        }
+      } else {
+        throw firstErr;
+      }
     }
     return { ok: true, docId };
   } catch (err) {
@@ -1584,6 +1618,38 @@ export async function publishLiveQuizSessionToCloud(
       docId,
       error: err instanceof Error ? err.message : String(err),
     };
+  }
+}
+
+/**
+ * Cleanly marks `publicWorkspaces/LIVE-{classId}` inactive when switching modes (e.g. entering 10-Group Arena)
+ * so student tablets are never stuck inside an old live presentation.
+ */
+export async function closeLiveQuizSessionOnCloud(
+  classId: string,
+  ownerUid: string,
+): Promise<void> {
+  if (!classId?.trim() || !isActiveOwner(ownerUid)) return;
+  const docId = getLiveSessionDocId(classId);
+  try {
+    const ref = doc(db, 'publicWorkspaces', docId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const existing = decodeLiveSessionFromPublicDoc(snap.data() as Record<string, unknown>);
+    if (!existing || !existing.active) return;
+    const closed = encodeLiveSessionForPublicDoc({
+      ...existing,
+      phase: 'finished',
+      active: false,
+      updatedAt: new Date().toISOString(),
+    });
+    await updateDoc(ref, {
+      classes: [closed],
+      lessons: [],
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal
   }
 }
 
@@ -1947,6 +2013,72 @@ export async function writePublicSubmissionViaSdk(
   } catch {
     return false;
   }
+}
+
+/**
+ * Zero-login Firebase Web SDK reader for student submissions across one or more
+ * `/publicWorkspaces/{wsId}/submissions` collections (fallback when raw REST fails).
+ */
+export async function fetchPublicSubmissionsViaSdk(
+  workspaceIds: string[],
+): Promise<{ ok: boolean; submissions: AnswerSubmission[] }> {
+  const uniqueIds = Array.from(
+    new Set(workspaceIds.map((w) => toFirestoreDocId(w, 64)).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) return { ok: false, submissions: [] };
+  const allRows: AnswerSubmission[] = [];
+  let anySuccess = false;
+
+  await Promise.all(
+    uniqueIds.map(async (wsId) => {
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'publicWorkspaces', wsId, 'submissions'),
+            where('workspaceId', '==', wsId),
+            limit(300),
+          ),
+        );
+        anySuccess = true;
+        for (const d of snap.docs) {
+          const data = d.data();
+          if (!data?.id || !data?.classId || !data?.lessonId || !data?.questionId) continue;
+          if (isDemoSeedArtifactId(String(data.id))) continue;
+          allRows.push({
+            id: String(data.id),
+            classId: String(data.classId),
+            groupId: String(data.groupId ?? ''),
+            tabletNumber: Number(data.tabletNumber ?? 1),
+            groupName: String(data.groupName ?? ''),
+            lessonId: String(data.lessonId),
+            lessonTitle: String(data.lessonTitle ?? ''),
+            questionId: String(data.questionId),
+            competencyId: String(data.competencyId ?? '1.1'),
+            competencyIds: Array.isArray(data.competencyIds)
+              ? data.competencyIds.map((c) => String(c))
+              : undefined,
+            userAnswer: String(data.userAnswer ?? ''),
+            isCorrect: Boolean(data.isCorrect),
+            basePoints: Number(data.basePoints ?? 0),
+            speedBonus: Number(data.speedBonus ?? 0),
+            totalPoints: Number(data.totalPoints ?? 0),
+            elapsedMs: Number(data.elapsedMs ?? 0),
+            submittedAt: String(data.submittedAt ?? normalizeTimestampToIso(data.createdAt)),
+            feedbackText: String(data.feedbackText ?? ''),
+            explanation: String(data.explanation ?? ''),
+            syncedFromOffline: Boolean(data.syncedFromOffline),
+          });
+        }
+      } catch {
+        // Non-fatal: continue querying remaining workspaces
+      }
+    }),
+  );
+
+  return {
+    ok: anySuccess,
+    submissions: mergeLatestSubmissions([], allRows),
+  };
 }
 
 

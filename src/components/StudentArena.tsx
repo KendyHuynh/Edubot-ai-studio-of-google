@@ -45,6 +45,9 @@ interface StudentArenaProps {
   session: SessionIdentity | null;
   lessons: Lesson[];
   liveSession?: LiveQuizSession | null;
+  liveSessionDismissed?: boolean;
+  onDismissLiveSession?: () => void;
+  onRejoinLiveSession?: () => void;
   liveSubmissions?: AnswerSubmission[];
   selectedLessonId: string | null;
   onSelectLesson: (lessonId: string | null) => void;
@@ -80,6 +83,9 @@ export function StudentArena({
   session,
   lessons,
   liveSession = null,
+  liveSessionDismissed = false,
+  onDismissLiveSession,
+  onRejoinLiveSession,
   liveSubmissions = [],
   selectedLessonId,
   onSelectLesson,
@@ -170,8 +176,8 @@ export function StudentArena({
     );
   }
 
-  // Teacher-Paced Live Classroom Mode (Kahoot / Quizizz) — takes over tablet automatically while active!
-  if (liveSession && liveSession.active) {
+  // Teacher-Paced Live Classroom Mode (Kahoot / Quizizz) — takes over tablet while active unless student chose to return to Self-Paced mode
+  if (liveSession && liveSession.active && !liveSessionDismissed) {
     const liveLesson =
       lessons.find((l) => l.id === liveSession.lessonId) ?? null;
     return (
@@ -184,6 +190,7 @@ export function StudentArena({
         onOnlineSubmission={onOnlineSubmission}
         onQueueOffline={onQueueOffline}
         onGoToHonorBoard={onGoToHonorBoard}
+        onExitToSelfPaced={onDismissLiveSession}
         lang={lang}
       />
     );
@@ -200,6 +207,22 @@ export function StudentArena({
 
     return (
       <section className="max-w-5xl mx-auto space-y-6">
+        {liveSession && liveSession.active && liveSessionDismissed && onRejoinLiveSession && (
+          <div className="bg-slate-900 text-white rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs sm:text-sm font-bold">
+              {lang === 'vi'
+                ? `Thầy/Cô đang mở Trình chiếu trực tiếp: "${liveSession.lessonTitle}"`
+                : `Live Classroom Session active: "${liveSession.lessonTitle}"`}
+            </div>
+            <button
+              type="button"
+              onClick={onRejoinLiveSession}
+              className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold cursor-pointer"
+            >
+              {lang === 'vi' ? 'Tham gia lại Trình chiếu' : 'Rejoin Live Session'}
+            </button>
+          </div>
+        )}
         <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
           <div>
             <p className="text-xs font-medium text-slate-500">

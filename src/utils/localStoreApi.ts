@@ -10,6 +10,8 @@ import {
   clampElapsedMs,
   evaluateAnswerMatch,
   formatGroupId,
+  getTabletSlotKey,
+  isSameClassId,
 } from '../shared/scoring';
 import {
   AdminSecurityConfig,
@@ -18,6 +20,7 @@ import {
   PRIMARY_ADMIN_EMAIL,
   StoreData,
 } from '../shared/seedData';
+import { getLiveSessionDocId } from '../shared/liveSession';
 import {
   ActivityLog,
   AnswerSubmission,
@@ -362,6 +365,27 @@ export function applyPublicWorkspaceSnapshotToLocalStore(
   }
 }
 
+/**
+ * Merges real-time zero-login public student submissions (received via Firebase Web SDK over Wi-Fi)
+ * directly into the browser local store so both Teacher gradebook/CSV export and Student Honor Board
+ * stay synchronized instantaneously.
+ */
+export function applyPublicSubmissionsToLocalStore(
+  incoming: AnswerSubmission[],
+  storage: StorageLike = defaultStorage,
+): AnswerSubmission[] {
+  const clean = incoming.filter((s) => Boolean(s?.id && s?.classId && s?.lessonId && s?.questionId) && !isDemoSeedArtifactId(s.id));
+  const store = loadLocalStore(storage);
+  if (clean.length === 0) return store.submissions;
+  const merged = mergeLatestSubmissions(store.submissions, clean);
+  if (merged.length !== store.submissions.length || clean.some((c) => !store.submissions.some((e) => e.id === c.id && e.totalPoints === c.totalPoints))) {
+    store.submissions = merged;
+    store.activityLogs = mergeSubmissionActivityLogs(store.activityLogs, store.submissions);
+    saveLocalStore(store, storage);
+  }
+  return store.submissions;
+}
+
 async function hydrateLocalFromPublicWorkspace(
   workspaceCode: string,
   storage: StorageLike,
@@ -472,36 +496,69 @@ async function hydrateLocalFromPublicWorkspace(
       }
     }
 
-    // Fetch live student submissions from the resolved workspace (and legacy fallback if active is default)
-    const subSources = Array.from(
+    // Fetch live student submissions from primary workspaces + browser SDK fallback + LIVE-{CLASS} channels
+    const primarySubSources = Array.from(
       new Set(
         resolvedWsId === DEFAULT_PUBLIC_WORKSPACE_ID
           ? [DEFAULT_PUBLIC_WORKSPACE_ID, LEGACY_FALLBACK_WORKSPACE_ID]
-          : [resolvedWsId],
+          : [resolvedWsId, DEFAULT_PUBLIC_WORKSPACE_ID],
       ),
     );
     const cloudSubs: AnswerSubmission[] = [];
-    let allSubQueriesOk = subSources.length > 0;
-    for (const wsId of subSources) {
+    let allPrimaryQueriesOk = primarySubSources.length > 0;
+    for (const wsId of primarySubSources) {
       const subRes = await fetchPublicSubmissionsViaRestDetailed(firebaseConfig, wsId);
       if (!subRes.ok) {
-        allSubQueriesOk = false;
+        if (wsId === resolvedWsId || wsId === DEFAULT_PUBLIC_WORKSPACE_ID) {
+          allPrimaryQueriesOk = false;
+        }
       } else if (subRes.submissions.length > 0) {
         cloudSubs.push(...subRes.submissions.filter((s) => !isDemoSeedArtifactId(s.id)));
       }
     }
 
-    if (snapshot && allSubQueriesOk) {
+    // Also pull bonus submissions from active LIVE-{CLASS} channels (non-fatal if doc doesn't exist)
+    const liveSubChannels = store.classes
+      .filter((c) => Boolean(c?.id) && !isDemoSeedClass(c))
+      .slice(0, 12)
+      .map((c) => getLiveSessionDocId(c.id));
+    if (typeof window !== 'undefined') {
+      // Browser Firebase Web SDK fallback whenever REST fails or returns 0 rows (works with zero login over Wi-Fi!)
+      if (!allPrimaryQueriesOk || cloudSubs.length === 0) {
+        try {
+          const { fetchPublicSubmissionsViaSdk } = await import('./firestoreSync');
+          const sdkSubRes = await fetchPublicSubmissionsViaSdk([
+            ...primarySubSources,
+            LEGACY_FALLBACK_WORKSPACE_ID,
+            ...liveSubChannels,
+          ]);
+          if (sdkSubRes.ok) {
+            if (sdkSubRes.submissions.length > 0) {
+              cloudSubs.push(...sdkSubRes.submissions.filter((s) => !isDemoSeedArtifactId(s.id)));
+            }
+            if (!allPrimaryQueriesOk && sdkSubRes.submissions.length > 0) {
+              allPrimaryQueriesOk = true;
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    const dedupedCloudSubs = mergeLatestSubmissions([], cloudSubs);
+
+    if (snapshot && allPrimaryQueriesOk) {
       // Authoritative reconciliation: remove local submissions older than 15s that no longer exist in Cloud
       // (so when a teacher deletes a tablet's previous test answers, that tablet unlocks cleanly on reload!).
       const nowMs = Date.now();
-      const cloudIdSet = new Set(cloudSubs.map((s) => s.id));
+      const cloudIdSet = new Set(dedupedCloudSubs.map((s) => s.id));
       const freshInFlightLocal = store.submissions.filter((s) => {
         if (cloudIdSet.has(s.id)) return false;
         const ts = Date.parse(s.submittedAt);
         return Number.isFinite(ts) && nowMs - ts >= 0 && nowMs - ts < 15_000;
       });
-      const reconciled = mergeLatestSubmissions(freshInFlightLocal, cloudSubs);
+      const reconciled = mergeLatestSubmissions(freshInFlightLocal, dedupedCloudSubs);
       const activeSubIds = new Set(reconciled.map((s) => s.id));
       const prunedLogs = store.activityLogs.filter((l) => {
         if (!l.id.startsWith('log-sub-')) return true;
@@ -509,14 +566,14 @@ async function hydrateLocalFromPublicWorkspace(
       });
       if (
         reconciled.length !== store.submissions.length ||
-        cloudSubs.length > 0
+        dedupedCloudSubs.length > 0
       ) {
         store.submissions = reconciled;
         store.activityLogs = mergeSubmissionActivityLogs(prunedLogs, store.submissions);
         changed = true;
       }
-    } else if (cloudSubs.length > 0) {
-      store.submissions = mergeLatestSubmissions(store.submissions, cloudSubs);
+    } else if (dedupedCloudSubs.length > 0) {
+      store.submissions = mergeLatestSubmissions(store.submissions, dedupedCloudSubs);
       store.activityLogs = mergeSubmissionActivityLogs(store.activityLogs, store.submissions);
       changed = true;
     }
@@ -585,16 +642,18 @@ function gradeOneLocally(
   }
 
   const groupId = formatGroupId(item.tabletNumber, item.groupName);
+  const targetSlot = getTabletSlotKey(item.tabletNumber, groupId);
 
-  // Official 1st-attempt lock: preserve the first recorded submission for this group + question
+  // Official 1st-attempt lock: strictly locked by (ClassCode + TabletNumber), NEVER bypassed by renaming team!
   const existing = store.submissions.find(
     (s) =>
-      s.classId === item.classId &&
-      s.groupId === groupId &&
+      isSameClassId(s.classId, item.classId) &&
+      getTabletSlotKey(s.tabletNumber, s.groupId) === targetSlot &&
       s.lessonId === lesson.id &&
       s.questionId === question.id,
   );
   if (existing) {
+    const padTab = String(item.tabletNumber).padStart(2, '0');
     return {
       status: 'ok',
       alreadySubmitted: true,
@@ -602,8 +661,8 @@ function gradeOneLocally(
         ...existing,
         feedbackText:
           lang === 'en'
-            ? `Your team (${item.groupName}) already submitted this question earlier (${existing.totalPoints} pts). First official attempt is locked so scores stay fair.`
-            : `Nhóm ${item.groupName} đã hoàn thành câu này trước đó (${existing.totalPoints} điểm). Hệ thống giữ nguyên kết quả lần nộp đầu tiên để không bị cộng trùng hoặc ghi đè điểm.`,
+            ? `Tablet ${padTab} (${item.classId}) already submitted this question earlier (${existing.totalPoints} pts). Scores are locked by Class + Tablet so renaming your team cannot reset or overwrite it.`
+            : `Máy ${padTab} (Lớp ${item.classId}) đã hoàn thành câu này trước đó (${existing.totalPoints} điểm). Điểm được khóa cố định theo Mã lớp + Số máy — đổi tên nhóm sẽ không làm mới hay ghi đè kết quả đã khóa.`,
       },
     };
   }
@@ -1022,13 +1081,23 @@ export async function handleLocalApi(
       classId || undefined,
     );
 
+    const tabletNumberFilter = Number(parsedUrl.searchParams.get('tabletNumber') || 0);
+    const targetProgressSlot =
+      tabletNumberFilter >= 1 && tabletNumberFilter <= 10
+        ? getTabletSlotKey(tabletNumberFilter)
+        : groupIdFilter
+          ? getTabletSlotKey(undefined, groupIdFilter)
+          : '';
     const groupProgress: Record<
       string,
       { answeredQuestionIds: string[]; correctCount: number; totalPoints: number }
     > = {};
-    if (classId && groupIdFilter) {
+    if (classId && targetProgressSlot) {
       for (const sub of store.submissions) {
-        if (sub.classId === classId && sub.groupId === groupIdFilter) {
+        if (
+          isSameClassId(sub.classId, classId) &&
+          getTabletSlotKey(sub.tabletNumber, sub.groupId) === targetProgressSlot
+        ) {
           const entry = groupProgress[sub.lessonId] ?? {
             answeredQuestionIds: [],
             correctCount: 0,
@@ -1180,6 +1249,7 @@ export async function handleLocalApi(
     if (activeSession) {
       const wsSources = Array.from(
         new Set([
+          getLiveSessionDocId(normClassId),
           activeSession.workspaceId || DEFAULT_PUBLIC_WORKSPACE_ID,
           DEFAULT_PUBLIC_WORKSPACE_ID,
           LEGACY_FALLBACK_WORKSPACE_ID,
@@ -1939,11 +2009,18 @@ export async function handleLocalApi(
     }
 
     const store = loadLocalStore(storage);
+    const targetDeleteSlot = groupId ? getTabletSlotKey(undefined, groupId) : '';
     const toDelete = store.submissions.filter((s) => {
       if (idSet.size > 0) return idSet.has(s.id);
-      if (classId && s.classId !== classId) return false;
+      if (classId && !isSameClassId(s.classId, classId)) return false;
       if (lessonId && s.lessonId !== lessonId) return false;
-      if (groupId && s.groupId !== groupId) return false;
+      if (
+        groupId &&
+        s.groupId !== groupId &&
+        getTabletSlotKey(s.tabletNumber, s.groupId) !== targetDeleteSlot
+      ) {
+        return false;
+      }
       return true;
     });
 
@@ -2030,6 +2107,8 @@ export async function handleLocalApi(
       userAnswer: string;
       elapsedMs: number;
       lang?: Language;
+      liveSessionDocId?: string;
+      liveWorkspaceId?: string;
     };
     const store = loadLocalStore(storage);
     const lang: Language = item.lang === 'en' ? 'en' : 'vi';
@@ -2064,12 +2143,20 @@ export async function handleLocalApi(
     const { submission, alreadySubmitted } = graded;
     if (!alreadySubmitted) {
       saveLocalStore(store, storage);
+      const primaryWs = item.liveWorkspaceId?.trim() || activePublicWorkspaceId;
       let written = await writePublicSubmissionViaRest(
         firebaseConfig,
-        activePublicWorkspaceId,
+        primaryWs,
         submission,
       );
-      if (!written && activePublicWorkspaceId === DEFAULT_PUBLIC_WORKSPACE_ID) {
+      if (!written && primaryWs !== DEFAULT_PUBLIC_WORKSPACE_ID) {
+        written = await writePublicSubmissionViaRest(
+          firebaseConfig,
+          DEFAULT_PUBLIC_WORKSPACE_ID,
+          submission,
+        );
+      }
+      if (!written) {
         written = await writePublicSubmissionViaRest(
           firebaseConfig,
           LEGACY_FALLBACK_WORKSPACE_ID,
@@ -2079,12 +2166,37 @@ export async function handleLocalApi(
       if (!written && typeof window !== 'undefined') {
         try {
           const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
-          const sdkOk = await writePublicSubmissionViaSdk(activePublicWorkspaceId, submission);
-          if (!sdkOk && activePublicWorkspaceId === DEFAULT_PUBLIC_WORKSPACE_ID) {
+          const sdkOk = await writePublicSubmissionViaSdk(primaryWs, submission);
+          if (!sdkOk && primaryWs !== DEFAULT_PUBLIC_WORKSPACE_ID) {
+            await writePublicSubmissionViaSdk(DEFAULT_PUBLIC_WORKSPACE_ID, submission);
+          }
+          if (!sdkOk) {
             await writePublicSubmissionViaSdk(LEGACY_FALLBACK_WORKSPACE_ID, submission);
           }
         } catch {
           // Non-fatal
+        }
+      }
+      // Also mirror directly into LIVE-{CLASS}/submissions when submitting during a Live Quiz
+      // so teacher & all 10 student tablets always see instant per-question rankings!
+      const liveDocTarget =
+        item.liveSessionDocId?.trim() ||
+        (store.liveSessions?.[normalizeClassCode(item.classId)]?.active
+          ? getLiveSessionDocId(item.classId)
+          : '');
+      if (liveDocTarget) {
+        const liveRestOk = await writePublicSubmissionViaRest(
+          firebaseConfig,
+          liveDocTarget,
+          submission,
+        );
+        if (!liveRestOk && typeof window !== 'undefined') {
+          try {
+            const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
+            await writePublicSubmissionViaSdk(liveDocTarget, submission);
+          } catch {
+            // Non-fatal
+          }
         }
       }
     }
@@ -2107,17 +2219,38 @@ export async function handleLocalApi(
       if (graded.status === 'ok') {
         synced.push(graded.submission);
         if (!graded.alreadySubmitted) {
-          const written = await writePublicSubmissionViaRest(
+          let written = await writePublicSubmissionViaRest(
             firebaseConfig,
             activePublicWorkspaceId,
             graded.submission,
           );
-          if (!written && activePublicWorkspaceId === DEFAULT_PUBLIC_WORKSPACE_ID) {
-            await writePublicSubmissionViaRest(
+          if (!written && activePublicWorkspaceId !== DEFAULT_PUBLIC_WORKSPACE_ID) {
+            written = await writePublicSubmissionViaRest(
+              firebaseConfig,
+              DEFAULT_PUBLIC_WORKSPACE_ID,
+              graded.submission,
+            );
+          }
+          if (!written) {
+            written = await writePublicSubmissionViaRest(
               firebaseConfig,
               LEGACY_FALLBACK_WORKSPACE_ID,
               graded.submission,
             );
+          }
+          if (!written && typeof window !== 'undefined') {
+            try {
+              const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
+              const sdkOk = await writePublicSubmissionViaSdk(activePublicWorkspaceId, graded.submission);
+              if (!sdkOk && activePublicWorkspaceId !== DEFAULT_PUBLIC_WORKSPACE_ID) {
+                await writePublicSubmissionViaSdk(DEFAULT_PUBLIC_WORKSPACE_ID, graded.submission);
+              }
+              if (!sdkOk) {
+                await writePublicSubmissionViaSdk(LEGACY_FALLBACK_WORKSPACE_ID, graded.submission);
+              }
+            } catch {
+              // Non-fatal
+            }
           }
         }
       }

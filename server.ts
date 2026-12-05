@@ -47,6 +47,8 @@ import {
   clampElapsedMs,
   evaluateAnswerMatch,
   formatGroupId,
+  getTabletSlotKey,
+  isSameClassId,
 } from './src/shared/scoring';
 import { recoverMissingCorrectAnswers } from './src/utils/answerRecovery';
 import { mergeLessonsPreservingCustom } from './src/utils/aiLessonVault';
@@ -703,14 +705,24 @@ async function startServer() {
       classId || undefined,
     );
 
-    // Safe per-lesson completion summary for the currently checked-in student group (zero answer leaks)
+    const tabletNumberFilter = Number(req.query.tabletNumber || 0);
+    const targetProgressSlot =
+      tabletNumberFilter >= 1 && tabletNumberFilter <= 10
+        ? getTabletSlotKey(tabletNumberFilter)
+        : groupIdFilter
+          ? getTabletSlotKey(undefined, groupIdFilter)
+          : '';
+    // Safe per-lesson completion summary for the currently checked-in tablet slot (zero answer leaks)
     const groupProgress: Record<
       string,
       { answeredQuestionIds: string[]; correctCount: number; totalPoints: number }
     > = {};
-    if (classId && groupIdFilter) {
+    if (classId && targetProgressSlot) {
       for (const sub of store.submissions) {
-        if (sub.classId === classId && sub.groupId === groupIdFilter) {
+        if (
+          isSameClassId(sub.classId, classId) &&
+          getTabletSlotKey(sub.tabletNumber, sub.groupId) === targetProgressSlot
+        ) {
           const entry = groupProgress[sub.lessonId] ?? {
             answeredQuestionIds: [],
             correctCount: 0,
@@ -1573,17 +1585,29 @@ async function startServer() {
     }
 
     const groupId = formatGroupId(item.tabletNumber, item.groupName);
+    const targetSlot = getTabletSlotKey(item.tabletNumber, groupId);
 
-    // Official 1st-attempt lock: keep the group's first recorded answer so repeated plays cannot overwrite/game scores
+    // Official 1st-attempt lock: strictly locked by (ClassCode + TabletNumber), NEVER bypassed by renaming team!
     const existing = store.submissions.find(
       (s) =>
-        s.classId === item.classId &&
-        s.groupId === groupId &&
+        isSameClassId(s.classId, item.classId) &&
+        getTabletSlotKey(s.tabletNumber, s.groupId) === targetSlot &&
         s.lessonId === lesson.id &&
         s.questionId === question.id,
     );
     if (existing) {
-      return { status: 'ok', submission: existing, alreadySubmitted: true };
+      const padTab = String(item.tabletNumber).padStart(2, '0');
+      return {
+        status: 'ok',
+        submission: {
+          ...existing,
+          feedbackText:
+            lang === 'en'
+              ? `Tablet ${padTab} (${item.classId}) already submitted this question earlier (${existing.totalPoints} pts). Scores are locked by Class + Tablet so renaming your team cannot reset or overwrite it.`
+              : `Máy ${padTab} (Lớp ${item.classId}) đã hoàn thành câu này trước đó (${existing.totalPoints} điểm). Điểm được khóa cố định theo Mã lớp + Số máy — đổi tên nhóm sẽ không làm mới hay ghi đè kết quả đã khóa.`,
+        },
+        alreadySubmitted: true,
+      };
     }
 
     let resolvedCorrectAnswer = question.correctAnswer ?? '';
@@ -1774,11 +1798,18 @@ async function startServer() {
     }
 
     const store = loadStore();
+    const targetDeleteSlot = groupId ? getTabletSlotKey(undefined, groupId) : '';
     const toDelete = store.submissions.filter((s) => {
       if (idSet.size > 0) return idSet.has(s.id);
-      if (classId && s.classId !== classId) return false;
+      if (classId && !isSameClassId(s.classId, classId)) return false;
       if (lessonId && s.lessonId !== lessonId) return false;
-      if (groupId && s.groupId !== groupId) return false;
+      if (
+        groupId &&
+        s.groupId !== groupId &&
+        getTabletSlotKey(s.tabletNumber, s.groupId) !== targetDeleteSlot
+      ) {
+        return false;
+      }
       return true;
     });
 

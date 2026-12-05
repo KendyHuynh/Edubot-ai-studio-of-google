@@ -2882,7 +2882,10 @@ export function TeacherStudio({
       {/* TAB: Student Submissions Archive & Manual Review / Override */}
       {subTab === 'reviews' && (() => {
         const classSubs = submissions.filter(
-          (s) => !reviewClassId || s.classId === reviewClassId,
+          (s) =>
+            !reviewClassId ||
+            normalizeClassCode(s.classId).replace(/[-_\s]+/g, '-') ===
+              normalizeClassCode(reviewClassId).replace(/[-_\s]+/g, '-'),
         );
         const classLessonsForReview = lessons.filter(
           (l) => !reviewClassId || isLessonAssignedToClass(l, reviewClassId),
@@ -2891,14 +2894,18 @@ export function TeacherStudio({
           new Set(classSubs.map((s) => s.groupId)),
         ).sort();
 
-        // Build per-group completion summary so teacher clearly sees who completed which lesson
+        // Build per-tablet completion summary so teacher clearly sees who completed which lesson
         const groupSummaryMap = new Map<
           string,
           { groupId: string; lessonsDone: Set<string>; totalQ: number; rightQ: number; score: number }
         >();
         for (const s of classSubs) {
           if (reviewLessonId && s.lessonId !== reviewLessonId) continue;
-          const entry = groupSummaryMap.get(s.groupId) ?? {
+          const slotKey =
+            s.tabletNumber >= 1 && s.tabletNumber <= 10
+              ? `T${String(s.tabletNumber).padStart(2, '0')}`
+              : s.groupId;
+          const entry = groupSummaryMap.get(slotKey) ?? {
             groupId: s.groupId,
             lessonsDone: new Set<string>(),
             totalQ: 0,
@@ -2909,7 +2916,7 @@ export function TeacherStudio({
           entry.totalQ += 1;
           if (s.isCorrect) entry.rightQ += 1;
           entry.score += s.totalPoints;
-          groupSummaryMap.set(s.groupId, entry);
+          groupSummaryMap.set(slotKey, entry);
         }
         const groupSummaries = Array.from(groupSummaryMap.values()).sort(
           (a, b) => b.score - a.score,

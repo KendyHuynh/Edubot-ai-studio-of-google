@@ -5,7 +5,7 @@ import {
   LiveQuizSession,
   Question,
 } from './types';
-import { evaluateAnswerMatch, normalizeAnswer } from './scoring';
+import { evaluateAnswerMatch, getTabletSlotKey, normalizeAnswer } from './scoring';
 
 const LIVE_PHASES = new Set<LiveQuizPhase>([
   'lobby',
@@ -153,9 +153,12 @@ function dedupeClassLessonSubmissions(
     if (!sub?.groupId || !sub?.questionId) continue;
     if (normClass(sub.classId) !== targetClass) continue;
     if (sub.lessonId !== lessonId) continue;
-    const key = `${sub.groupId}::${sub.questionId}`;
+    const slotKey = getTabletSlotKey(sub.tabletNumber, sub.groupId);
+    const key = `${slotKey}::${sub.questionId}`;
     const existing = byKey.get(key);
-    if (!existing || Date.parse(sub.submittedAt || '') >= Date.parse(existing.submittedAt || '')) {
+    if (!existing || existing.id === sub.id) {
+      byKey.set(key, sub);
+    } else if (Date.parse(sub.submittedAt || '') < Date.parse(existing.submittedAt || '')) {
       byKey.set(key, sub);
     }
   }
@@ -290,6 +293,7 @@ export function buildLiveCumulativeStandings(
   if (deduped.length === 0) return [];
 
   interface Agg {
+    slotKey: string;
     groupId: string;
     tabletNumber: number;
     groupName: string;
@@ -307,7 +311,9 @@ export function buildLiveCumulativeStandings(
 
   const byGroup = new Map<string, Agg>();
   for (const sub of deduped) {
-    const existing: Agg = byGroup.get(sub.groupId) ?? {
+    const slotKey = getTabletSlotKey(sub.tabletNumber, sub.groupId);
+    const existing: Agg = byGroup.get(slotKey) ?? {
+      slotKey,
       groupId: sub.groupId,
       tabletNumber: sub.tabletNumber,
       groupName: sub.groupName,
@@ -340,7 +346,7 @@ export function buildLiveCumulativeStandings(
       existing.lastQuestionCorrect = sub.isCorrect;
     }
 
-    byGroup.set(sub.groupId, existing);
+    byGroup.set(slotKey, existing);
   }
 
   const list = Array.from(byGroup.values());
@@ -357,7 +363,7 @@ export function buildLiveCumulativeStandings(
         const avgB = b.prevElapsedSum / Math.max(1, b.prevCount);
         return avgA - avgB;
       });
-    prevSorted.forEach((g, idx) => prevRankMap.set(g.groupId, idx + 1));
+    prevSorted.forEach((g, idx) => prevRankMap.set(g.slotKey, idx + 1));
   }
 
   // Sort current cumulative standings
@@ -371,7 +377,7 @@ export function buildLiveCumulativeStandings(
 
   return sorted.map((g, idx) => {
     const rank = idx + 1;
-    const prevRank = prevRankMap.get(g.groupId) ?? null;
+    const prevRank = prevRankMap.get(g.slotKey) ?? null;
     const rankDelta = prevRank !== null ? prevRank - rank : 0;
     return {
       rank,

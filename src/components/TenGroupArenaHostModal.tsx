@@ -41,6 +41,7 @@ import { ClassRoom, Language, Lesson } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
 import { isLessonAssignedToClass } from '../utils/firestoreHelpers';
 import { buildTenGroupArenaUrl } from '../utils/routing';
+import { closeLiveQuizSessionOnCloud } from '../utils/firestoreSync';
 import {
   publishTenGroupArenaToCloud,
   subscribeTenGroupArenaSubmissions,
@@ -318,6 +319,12 @@ export function TenGroupArenaHostModal({
     if (lastPublishedKeyRef.current === key) return;
     void publishArenaIfAuthorized(arena, activeLesson);
   }, [ownerUid, arena, activeLesson, publishArenaIfAuthorized]);
+
+  // Automatically close any stale Live Presentation for this class when launching 10-Group Arena
+  useEffect(() => {
+    if (!ownerUid || !selectedClassId) return;
+    void closeLiveQuizSessionOnCloud(selectedClassId, ownerUid);
+  }, [ownerUid, selectedClassId]);
 
   // Real-time zero-login Firestore subscription + 2.5s server polling for 10 tablets' answers
   useEffect(() => {

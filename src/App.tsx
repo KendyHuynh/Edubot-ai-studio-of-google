@@ -19,7 +19,16 @@ import { TeacherPinGate } from './components/TeacherPinGate';
 import { TeacherStudio } from './components/TeacherStudio';
 import { ActiveTab, TopNav } from './components/TopNav';
 import { getCopy } from './shared/i18n';
-import { CompetencyCoverageStat, DomainHonorAward } from './shared/scoring';
+import { getLiveSessionDocId } from './shared/liveSession';
+import {
+  buildCompetencyMatrix,
+  buildDomainChampions,
+  buildLeaderboard,
+  CompetencyCoverageStat,
+  DomainHonorAward,
+  getTabletSlotKey,
+  isSameClassId,
+} from './shared/scoring';
 import type { SyncLedgerMeta } from './shared/seedData';
 import {
   ActivityLog,
@@ -52,11 +61,16 @@ import {
   mergeLatestSubmissions,
 } from './utils/firestoreHelpers';
 import {
+  defaultShareCodeForUid,
   subscribeLivePublicSubmissions,
   subscribeLiveQuizSession,
   subscribePublicWorkspace,
 } from './utils/firestoreSync';
-import { applyPublicWorkspaceSnapshotToLocalStore } from './utils/localStoreApi';
+import { auth } from './utils/googleDrive';
+import {
+  applyPublicSubmissionsToLocalStore,
+  applyPublicWorkspaceSnapshotToLocalStore,
+} from './utils/localStoreApi';
 import type { PublicWorkspaceSnapshot } from './utils/publicFirestoreRest';
 import { AppPortal, parseEntryParams } from './utils/routing';
 import type { StudentMemoryMeta } from './utils/studentPublicMemory';
@@ -160,6 +174,7 @@ export default function App() {
   const [groupProgress, setGroupProgress] = useState<Record<string, GroupLessonProgress>>({});
   const [selectedLessonId, setSelectedLessonId] = useState<string | null>(null);
   const [liveSession, setLiveSession] = useState<LiveQuizSession | null>(null);
+  const [dismissedLiveSessionId, setDismissedLiveSessionId] = useState<string | null>(null);
   const [embeddedLiveLesson, setEmbeddedLiveLesson] = useState<Lesson | null>(null);
   const [liveSubmissions, setLiveSubmissions] = useState<AnswerSubmission[]>([]);
 
@@ -184,6 +199,9 @@ export default function App() {
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
   const bootstrapSeqRef = useRef<number>(0);
   const cloudPublicSnapRef = useRef<PublicWorkspaceSnapshot | null>(null);
+  const cloudSubsRef = useRef<AnswerSubmission[]>([]);
+  const lessonsRef = useRef<Lesson[]>([]);
+  lessonsRef.current = lessons;
 
   const isOfflineEffective = !browserOnline || simulateOffline;
   const copy = getCopy(lang, uiMode);
@@ -206,6 +224,41 @@ export default function App() {
     }));
   }, []);
 
+  const recomputeScoreViewsFromSubs = useCallback(
+    (allSubs: AnswerSubmission[], targetClass: string, currentLessons: Lesson[]) => {
+      const lessonFilter = activeTab === 'honor' && honorLessonId ? honorLessonId : undefined;
+      if (targetClass) {
+        setLeaderboard(buildLeaderboard(targetClass, allSubs, lang, lessonFilter));
+        setDomainChampions(buildDomainChampions(targetClass, allSubs, lang, lessonFilter));
+      }
+      setCompetencyMatrix(buildCompetencyMatrix(currentLessons, allSubs, targetClass || undefined));
+      if (portal === 'student' && session?.classId && session?.tabletNumber) {
+        const mySlot = getTabletSlotKey(session.tabletNumber, session.groupId);
+        const nextProg: Record<string, GroupLessonProgress> = {};
+        for (const sub of allSubs) {
+          if (
+            isSameClassId(sub.classId, session.classId) &&
+            getTabletSlotKey(sub.tabletNumber, sub.groupId) === mySlot
+          ) {
+            const entry = nextProg[sub.lessonId] ?? {
+              answeredQuestionIds: [],
+              correctCount: 0,
+              totalPoints: 0,
+            };
+            if (!entry.answeredQuestionIds.includes(sub.questionId)) {
+              entry.answeredQuestionIds.push(sub.questionId);
+              if (sub.isCorrect) entry.correctCount += 1;
+              entry.totalPoints += sub.totalPoints;
+            }
+            nextProg[sub.lessonId] = entry;
+          }
+        }
+        setGroupProgress(nextProg);
+      }
+    },
+    [activeTab, honorLessonId, lang, portal, session?.classId, session?.groupId, session?.tabletNumber],
+  );
+
   const fetchBootstrap = useCallback(
     async (forceRefresh = false) => {
       if (isOfflineEffective) return;
@@ -222,7 +275,7 @@ export default function App() {
             : '';
         const groupQuery =
           portal === 'student' && session?.groupId
-            ? `&groupId=${encodeURIComponent(session.groupId)}`
+            ? `&groupId=${encodeURIComponent(session.groupId)}&tabletNumber=${encodeURIComponent(String(session.tabletNumber))}`
             : '';
         const refreshQuery = forceRefresh ? '&refresh=1' : '';
         const url = `/api/bootstrap?classId=${encodeURIComponent(
@@ -243,6 +296,11 @@ export default function App() {
               : data.classes;
 
         setClasses(effectiveClasses);
+        const resolvedClassId =
+          studentLockedClassId ||
+          (activeClassId && effectiveClasses.some((c) => c.id === activeClassId)
+            ? activeClassId
+            : effectiveClasses[0]?.id || activeClassId);
         if (effectiveClasses.length > 0) {
           setHonorClassId((prev) => {
             if (studentLockedClassId) return studentLockedClassId;
@@ -270,16 +328,24 @@ export default function App() {
 
         setLessons(effectiveLessons);
         cacheLessonsOffline(effectiveLessons);
-        setLeaderboard(data.leaderboard);
-        setDomainChampions(data.domainChampions ?? []);
-        setCompetencyMatrix(data.competencyMatrix);
+        const mergedCloudSubs =
+          cloudSubsRef.current.length > 0
+            ? mergeLatestSubmissions(data.submissions ?? [], cloudSubsRef.current)
+            : (data.submissions ?? []);
+        if (cloudSubsRef.current.length > 0 && mergedCloudSubs.length > (data.submissions?.length ?? 0)) {
+          recomputeScoreViewsFromSubs(mergedCloudSubs, resolvedClassId, effectiveLessons);
+        } else {
+          setLeaderboard(data.leaderboard);
+          setDomainChampions(data.domainChampions ?? []);
+          setCompetencyMatrix(data.competencyMatrix);
+          setGroupProgress(data.groupProgress ?? {});
+        }
         setNotifications(
           data.notifications.length > 0
             ? data.notifications
             : sdkSnap?.notifications ?? data.notifications,
         );
         setActivityLogs(data.activityLogs);
-        setGroupProgress(data.groupProgress ?? {});
         if (data.sharedAppUrl) {
           setSharedAppUrl(data.sharedAppUrl);
         }
@@ -289,8 +355,8 @@ export default function App() {
         if (data.studentMemoryMeta !== undefined) {
           setStudentMemoryMeta(data.studentMemoryMeta ?? null);
         }
-        if (data.submissions) {
-          setSubmissions(data.submissions);
+        if (data.submissions || cloudSubsRef.current.length > 0) {
+          setSubmissions(mergedCloudSubs);
         }
 
         if (
@@ -322,6 +388,7 @@ export default function App() {
       isOfflineEffective,
       lang,
       portal,
+      recomputeScoreViewsFromSubs,
       session,
       stripAnswersForStudent,
       studentLockedClassId,
@@ -329,6 +396,36 @@ export default function App() {
       workspaceCode,
     ],
   );
+
+  // Real-time zero-login Wi-Fi submission sync across ALL 10 student tablets AND Teacher Studio!
+  // Students never need an admin account: scores sync over Wi-Fi via publicWorkspaces/*/submissions in real time.
+  useEffect(() => {
+    if (isOfflineEffective) return;
+    let cancelled = false;
+    const teacherShareCode = auth.currentUser?.uid
+      ? defaultShareCodeForUid(auth.currentUser.uid)
+      : null;
+    const wsSources = Array.from(
+      new Set([
+        ...(workspaceCode ? [workspaceCode] : []),
+        ...(teacherShareCode ? [teacherShareCode] : []),
+        DEFAULT_PUBLIC_WORKSPACE_ID,
+        LEGACY_FALLBACK_WORKSPACE_ID,
+        ...(activeClassId ? [getLiveSessionDocId(activeClassId)] : []),
+      ]),
+    );
+    const unsub = subscribeLivePublicSubmissions(wsSources, (rows) => {
+      if (cancelled || rows.length === 0) return;
+      cloudSubsRef.current = rows;
+      const mergedAll = applyPublicSubmissionsToLocalStore(rows);
+      setSubmissions(mergedAll);
+      recomputeScoreViewsFromSubs(mergedAll, activeClassId, lessonsRef.current);
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [activeClassId, isOfflineEffective, portal, recomputeScoreViewsFromSubs, teacherUnlocked, workspaceCode]);
 
   // Real-time zero-login Firebase Web SDK subscription for Student Portal (`publicWorkspaces/default` + `WS-...`)
   // Guarantees incognito students ALWAYS see all teacher classes & self-paced lessons even if REST API fails!
@@ -598,6 +695,7 @@ export default function App() {
     }
     const wsSources = Array.from(
       new Set([
+        getLiveSessionDocId(session.classId),
         ...(liveSession.workspaceId ? [liveSession.workspaceId] : []),
         ...(workspaceCode ? [workspaceCode] : []),
         DEFAULT_PUBLIC_WORKSPACE_ID,
@@ -618,6 +716,13 @@ export default function App() {
     session?.classId,
     workspaceCode,
   ]);
+
+  // If a brand-new Live Session starts (different sessionId), clear any earlier dismissal automatically
+  useEffect(() => {
+    if (liveSession?.active && dismissedLiveSessionId && liveSession.sessionId !== dismissedLiveSessionId) {
+      setDismissedLiveSessionId(null);
+    }
+  }, [dismissedLiveSessionId, liveSession?.active, liveSession?.sessionId]);
 
   // If teacher starts a live session for a lesson not yet cached on tablet, fetch it right away
   useEffect(() => {
@@ -981,6 +1086,15 @@ export default function App() {
                     : lessons
                 }
                 liveSession={liveSession}
+                liveSessionDismissed={Boolean(
+                  liveSession?.active && dismissedLiveSessionId === liveSession.sessionId,
+                )}
+                onDismissLiveSession={() => {
+                  if (liveSession?.sessionId) {
+                    setDismissedLiveSessionId(liveSession.sessionId);
+                  }
+                }}
+                onRejoinLiveSession={() => setDismissedLiveSessionId(null)}
                 liveSubmissions={liveSubmissions}
                 selectedLessonId={selectedLessonId}
                 onSelectLesson={setSelectedLessonId}
@@ -1015,7 +1129,12 @@ export default function App() {
                   lang={lang}
                   uiMode={uiMode}
                   isOfflineEffective={isOfflineEffective}
-                  onBackToSelfPaced={() => setActiveTab('play')}
+                  onBackToSelfPaced={() => {
+                    if (liveSession?.sessionId) {
+                      setDismissedLiveSessionId(liveSession.sessionId);
+                    }
+                    setActiveTab('play');
+                  }}
                 />
               ) : (
                 <IdentityGate

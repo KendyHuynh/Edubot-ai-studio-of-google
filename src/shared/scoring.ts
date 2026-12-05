@@ -1126,6 +1126,46 @@ export function computeSkillLevelTitle(
   };
 }
 
+export function isSameClassId(a?: string | null, b?: string | null): boolean {
+  const cleanA = String(a ?? '').trim();
+  const cleanB = String(b ?? '').trim();
+  if (!cleanA || !cleanB) return false;
+  if (cleanA === cleanB) return true;
+  const norm = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[đĐ]/g, 'D')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  return norm(cleanA) === norm(cleanB);
+}
+
+/**
+ * Canonical tablet slot key for a classroom submission: ignores mutable team names
+ * so renaming a group on the same Class + Tablet (01–10) can NEVER bypass the 1st-attempt lock,
+ * reset lesson progress, or create duplicate leaderboard rows.
+ */
+export function getTabletSlotKey(
+  tabletNumber?: number | null,
+  fallbackGroupId?: string | null,
+): string {
+  const n = Number(tabletNumber);
+  if (Number.isFinite(n) && n >= 1 && n <= 10) {
+    return `T${String(Math.round(n)).padStart(2, '0')}`;
+  }
+  const m = String(fallbackGroupId ?? '').match(/(?:M[aá]y|Tablet)[-\s#]*0?(\d{1,2})/i);
+  if (m) {
+    const parsed = Number(m[1]);
+    if (parsed >= 1 && parsed <= 10) {
+      return `T${String(parsed).padStart(2, '0')}`;
+    }
+  }
+  return String(fallbackGroupId ?? 'T00').trim() || 'T00';
+}
+
 export function buildLeaderboard(
   classId: string,
   submissions: AnswerSubmission[],
@@ -1133,24 +1173,39 @@ export function buildLeaderboard(
   lessonId?: string,
 ): LeaderboardEntry[] {
   const classSubs = submissions.filter(
-    (s) => s.classId === classId && (!lessonId || s.lessonId === lessonId),
+    (s) => isSameClassId(s.classId, classId) && (!lessonId || s.lessonId === lessonId),
   );
-  // Deduplicate by (groupId, lessonId, questionId) so repeated rows can never double-count points
+  // Deduplicate by (tabletSlot, lessonId, questionId) so renaming team on same tablet can never double-count points
   const deduped = new Map<string, AnswerSubmission>();
   for (const sub of classSubs) {
-    const key = `${sub.groupId}::${sub.lessonId}::${sub.questionId}`;
-    deduped.set(key, sub);
+    const slotKey = getTabletSlotKey(sub.tabletNumber, sub.groupId);
+    const key = `${slotKey}::${sub.lessonId}::${sub.questionId}`;
+    const prev = deduped.get(key);
+    if (!prev) {
+      deduped.set(key, sub);
+    } else if (prev.id === sub.id) {
+      // Same submission updated (e.g. teacher manual grade override) -> keep latest
+      deduped.set(key, sub);
+    } else {
+      // Different submissions on same tablet + question -> preserve the official 1st attempt (earliest submittedAt)
+      const prevMs = Date.parse(prev.submittedAt || '') || 0;
+      const nextMs = Date.parse(sub.submittedAt || '') || 0;
+      if (nextMs > 0 && (prevMs === 0 || nextMs < prevMs)) {
+        deduped.set(key, sub);
+      }
+    }
   }
-  const byGroup = new Map<string, AnswerSubmission[]>();
+  const bySlot = new Map<string, AnswerSubmission[]>();
 
   for (const sub of deduped.values()) {
-    const list = byGroup.get(sub.groupId) ?? [];
+    const slotKey = getTabletSlotKey(sub.tabletNumber, sub.groupId);
+    const list = bySlot.get(slotKey) ?? [];
     list.push(sub);
-    byGroup.set(sub.groupId, list);
+    bySlot.set(slotKey, list);
   }
 
   const entries: Omit<LeaderboardEntry, 'Rank'>[] = [];
-  for (const [groupId, subs] of byGroup.entries()) {
+  for (const subs of bySlot.values()) {
     const totalScore = subs.reduce((sum, s) => sum + s.totalPoints, 0);
     const correctCount = subs.filter((s) => s.isCorrect).length;
     const totalAnswered = subs.length;
@@ -1161,11 +1216,15 @@ export function buildLeaderboard(
         ? Math.round(subs.reduce((sum, s) => sum + s.elapsedMs, 0) / totalAnswered)
         : 0;
     const skill = computeSkillLevelTitle(subs, lang);
-    const latest = subs[subs.length - 1];
+    const latest = subs.reduce((best, cur) =>
+      (Date.parse(cur.submittedAt || '') || 0) >= (Date.parse(best.submittedAt || '') || 0)
+        ? cur
+        : best,
+    );
 
     entries.push({
       ClassID: classId,
-      GroupID: groupId,
+      GroupID: latest.groupId,
       tabletNumber: latest.tabletNumber,
       groupName: latest.groupName,
       Score: totalScore,
@@ -1204,7 +1263,7 @@ export function buildCompetencyMatrix(
   classId?: string,
 ): CompetencyCoverageStat[] {
   const filteredSubs = classId
-    ? submissions.filter((s) => s.classId === classId)
+    ? submissions.filter((s) => isSameClassId(s.classId, classId))
     : submissions;
 
   return COMPETENCIES_24.map((comp) => {
@@ -1259,12 +1318,12 @@ export function buildDomainChampions(
   lessonId?: string,
 ): DomainHonorAward[] {
   const classSubs = submissions.filter(
-    (s) => s.classId === classId && (!lessonId || s.lessonId === lessonId),
+    (s) => isSameClassId(s.classId, classId) && (!lessonId || s.lessonId === lessonId),
   );
   const awards: DomainHonorAward[] = [];
 
   for (const domain of COMPETENCY_DOMAINS) {
-    const byGroup = new Map<string, AnswerSubmission[]>();
+    const bySlot = new Map<string, AnswerSubmission[]>();
     for (const sub of classSubs) {
       const compList =
         sub.competencyIds && sub.competencyIds.length > 0
@@ -1274,14 +1333,15 @@ export function buildDomainChampions(
         (cid) => getDomainByCompetencyId(cid).id === domain.id,
       );
       if (touchesDomain) {
-        const arr = byGroup.get(sub.groupId) ?? [];
+        const slotKey = getTabletSlotKey(sub.tabletNumber, sub.groupId);
+        const arr = bySlot.get(slotKey) ?? [];
         arr.push(sub);
-        byGroup.set(sub.groupId, arr);
+        bySlot.set(slotKey, arr);
       }
     }
 
     let winner: DomainHonorAward | null = null;
-    for (const [groupId, subs] of byGroup.entries()) {
+    for (const subs of bySlot.values()) {
       const domainScore = subs.reduce((sum, s) => sum + s.totalPoints, 0);
       const correct = subs.filter((s) => s.isCorrect).length;
       const accuracyPercent = Math.round((correct / subs.length) * 100);
@@ -1290,6 +1350,11 @@ export function buildDomainChampions(
       );
       if (domainScore <= 0) continue;
 
+      const latest = subs.reduce((best, cur) =>
+        (Date.parse(cur.submittedAt || '') || 0) >= (Date.parse(best.submittedAt || '') || 0)
+          ? cur
+          : best,
+      );
       const skillTierLabel =
         accuracyPercent === 100 && avgElapsedMs <= 12000
           ? lang === 'vi'
@@ -1312,7 +1377,7 @@ export function buildDomainChampions(
           domainId: domain.id,
           domainName: lang === 'vi' ? domain.nameVi : domain.nameEn,
           honorTitle: lang === 'vi' ? domain.honorTitleVi : domain.honorTitleEn,
-          groupId,
+          groupId: latest.groupId,
           domainScore,
           accuracyPercent,
           avgElapsedMs,

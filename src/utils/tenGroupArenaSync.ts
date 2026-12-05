@@ -198,38 +198,50 @@ export async function publishTenGroupArenaToCloud(
     ...arena,
     updatedAt: arena.updatedAt || new Date().toISOString(),
   });
-  const embeddedLessons = lesson
-    ? [
-        (() => {
-          const lessonDocId = toFirestoreDocId(lesson.id, 80);
-          return {
-            id: lessonDocId,
-            ...sanitizeLessonFieldsForFirestore(lesson, lessonDocId),
-          };
-        })(),
-      ]
-    : [];
-  try {
+  const embeddedLessons =
+    arena.active && lesson
+      ? [
+          (() => {
+            const lessonDocId = toFirestoreDocId(lesson.id, 80);
+            return {
+              id: lessonDocId,
+              ...sanitizeLessonFieldsForFirestore(lesson, lessonDocId),
+            };
+          })(),
+        ]
+      : [];
+  const writeWithLessons = async (lessonsPayload: Array<Record<string, unknown>>) => {
     const ref = doc(db, 'publicWorkspaces', docId);
     const snap = await getDoc(ref);
     if (!isActiveOwner(ownerUid)) {
-      return { ok: false, docId };
+      throw new Error('Phiên đăng nhập Giáo viên đã thay đổi.');
     }
     if (!snap.exists()) {
       await setDoc(ref, {
         id: docId,
         ownerUid,
         classes: [encoded],
-        lessons: embeddedLessons,
+        lessons: lessonsPayload,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
         classes: [encoded],
-        lessons: embeddedLessons,
+        lessons: lessonsPayload,
         updatedAt: serverTimestamp(),
       });
+    }
+  };
+  try {
+    try {
+      await writeWithLessons(embeddedLessons);
+    } catch (firstErr) {
+      if (embeddedLessons.length > 0) {
+        await writeWithLessons([]);
+      } else {
+        throw firstErr;
+      }
     }
     return { ok: true, docId };
   } catch (err) {
@@ -238,6 +250,38 @@ export async function publishTenGroupArenaToCloud(
       docId,
       error: err instanceof Error ? err.message : String(err),
     };
+  }
+}
+
+/**
+ * Cleanly marks `publicWorkspaces/ARENA10-{classId}` inactive when switching modes (e.g. entering Live Quiz)
+ * so student tablets are never stuck between conflicting modes.
+ */
+export async function closeTenGroupArenaOnCloud(
+  classId: string,
+  ownerUid: string,
+): Promise<void> {
+  if (!classId?.trim() || !isActiveOwner(ownerUid)) return;
+  const docId = toFirestoreDocId(getTenGroupArenaDocId(classId), 64);
+  try {
+    const ref = doc(db, 'publicWorkspaces', docId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const existing = decodeTenGroupArenaFromPublicDoc(snap.data() as Record<string, unknown>);
+    if (!existing || !existing.active) return;
+    const closed = encodeTenGroupArenaForPublicDoc({
+      ...existing,
+      phase: 'podium',
+      active: false,
+      updatedAt: new Date().toISOString(),
+    });
+    await updateDoc(ref, {
+      classes: [closed],
+      lessons: [],
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal
   }
 }
 

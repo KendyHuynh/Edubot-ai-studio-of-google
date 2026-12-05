@@ -13,8 +13,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { getCompetencyById } from '../shared/competencies';
-import { buildLiveCumulativeStandings } from '../shared/liveSession';
-import { formatTrueFalseMultiAnswer } from '../shared/scoring';
+import { buildLiveCumulativeStandings, getLiveSessionDocId } from '../shared/liveSession';
+import { formatTrueFalseMultiAnswer, getTabletSlotKey } from '../shared/scoring';
 import {
   AnswerSubmission,
   Language,
@@ -34,6 +34,7 @@ interface LiveStudentViewProps {
   onOnlineSubmission: (submission: AnswerSubmission) => void;
   onQueueOffline: (item: OfflineQueueItem) => void;
   onGoToHonorBoard: () => void;
+  onExitToSelfPaced?: () => void;
   lang: Language;
 }
 
@@ -66,6 +67,7 @@ export function LiveStudentView({
   onOnlineSubmission,
   onQueueOffline,
   onGoToHonorBoard,
+  onExitToSelfPaced,
   lang,
 }: LiveStudentViewProps) {
   const [selectedOption, setSelectedOption] = useState('');
@@ -140,18 +142,20 @@ export function LiveStudentView({
     liveSession.questionStartedAt,
   ]);
 
-  // Merge cloud/server submissions with any locally recorded submission for this group
+  const myTabletSlot = getTabletSlotKey(session.tabletNumber, session.groupId);
+
+  // Merge cloud/server submissions with any locally recorded submission for this tablet slot
   const myCurrentCloudSub = useMemo(() => {
     if (!currentQuestion) return null;
     return (
       liveSubmissions.find(
         (s) =>
-          s.groupId === session.groupId &&
+          getTabletSlotKey(s.tabletNumber, s.groupId) === myTabletSlot &&
           s.lessonId === liveSession.lessonId &&
           s.questionId === currentQuestion.id,
       ) ?? null
     );
-  }, [currentQuestion, liveSession.lessonId, liveSubmissions, session.groupId]);
+  }, [currentQuestion, liveSession.lessonId, liveSubmissions, myTabletSlot]);
 
   const myCurrentResult: RecordedQuestionResult | null = useMemo(() => {
     if (!currentQuestion) return null;
@@ -183,8 +187,9 @@ export function LiveStudentView({
   );
 
   const myStanding = useMemo(
-    () => standings.find((r) => r.groupId === session.groupId) ?? null,
-    [session.groupId, standings],
+    () =>
+      standings.find((r) => getTabletSlotKey(r.tabletNumber, r.groupId) === myTabletSlot) ?? null,
+    [myTabletSlot, standings],
   );
 
   const submitAnswerValue = async (answerValue: string) => {
@@ -237,6 +242,8 @@ export function LiveStudentView({
         userAnswer: clean,
         elapsedMs,
         lang,
+        liveSessionDocId: getLiveSessionDocId(session.classId),
+        liveWorkspaceId: liveSession.workspaceId,
       });
       let res = await apiRequestJson<{
         submission?: AnswerSubmission;
@@ -278,7 +285,41 @@ export function LiveStudentView({
           },
         }));
         onOnlineSubmission(sub);
+      } else {
+        throw new Error(res.data?.error || 'Submit failed');
       }
+    } catch {
+      const queued: OfflineQueueItem = {
+        localId: `off-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        classId: session.classId,
+        groupId: session.groupId,
+        tabletNumber: session.tabletNumber,
+        groupName: session.groupName,
+        lessonId: lesson.id,
+        lessonTitle: lesson.title,
+        questionId: currentQuestion.id,
+        competencyId: currentQuestion.competencyId,
+        competencyIds: currentQuestion.competencyIds,
+        userAnswer: clean,
+        elapsedMs,
+        submittedAt: new Date().toISOString(),
+      };
+      onQueueOffline(queued);
+      setLocalResultsByQ((prev) => ({
+        ...prev,
+        [currentQuestion.id]: {
+          questionId: currentQuestion.id,
+          userAnswer: clean,
+          isCorrect: false,
+          totalPoints: 0,
+          speedBonus: 0,
+          feedbackText:
+            lang === 'vi'
+              ? 'Mạng chập chờn — đã lưu tạm đáp án của nhóm để tự đồng bộ!'
+              : 'Network hiccup — answer safely queued for auto-sync!',
+          isOfflineQueued: true,
+        },
+      }));
     } finally {
       setSubmitting(false);
     }
@@ -301,7 +342,7 @@ export function LiveStudentView({
           </span>
           <p className="text-sm font-bold truncate">{liveSession.lessonTitle}</p>
         </div>
-        <div className="flex items-center gap-2 text-xs font-bold shrink-0 tabular-nums">
+        <div className="flex flex-wrap items-center gap-2 text-xs font-bold shrink-0 tabular-nums">
           <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-sky-300">
             {session.groupId}
           </span>
@@ -310,6 +351,15 @@ export function LiveStudentView({
               ? `Câu ${liveSession.currentQuestionIndex + 1}/${liveSession.totalQuestions}`
               : `Q ${liveSession.currentQuestionIndex + 1}/${liveSession.totalQuestions}`}
           </span>
+          {onExitToSelfPaced && (
+            <button
+              type="button"
+              onClick={onExitToSelfPaced}
+              className="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-white border border-slate-600 cursor-pointer transition-colors"
+            >
+              {lang === 'vi' ? '← Về tự chủ 10 máy' : '← Self-Paced Mode'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -693,7 +743,7 @@ export function LiveStudentView({
               </h3>
               <div className="divide-y divide-slate-100">
                 {standings.slice(0, 5).map((row) => {
-                  const isMe = row.groupId === session.groupId;
+                  const isMe = getTabletSlotKey(row.tabletNumber, row.groupId) === myTabletSlot;
                   return (
                     <div
                       key={row.groupId}
@@ -780,7 +830,7 @@ export function LiveStudentView({
               </div>
             )}
 
-            <div className="pt-2">
+            <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
                 onClick={onGoToHonorBoard}
@@ -789,6 +839,15 @@ export function LiveStudentView({
                 <Award className="w-4 h-4" />
                 <span>{lang === 'vi' ? 'Xem Bảng Vinh Danh đầy đủ' : 'View Full Honor Board'}</span>
               </button>
+              {onExitToSelfPaced && (
+                <button
+                  type="button"
+                  onClick={onExitToSelfPaced}
+                  className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-sm font-extrabold cursor-pointer"
+                >
+                  <span>{lang === 'vi' ? '← Về làm bài tự chủ 10 máy' : '← Back to Self-Paced Mode'}</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -800,7 +859,7 @@ export function LiveStudentView({
               </h3>
               <div className="divide-y divide-slate-100">
                 {standings.map((row) => {
-                  const isMe = row.groupId === session.groupId;
+                  const isMe = getTabletSlotKey(row.tabletNumber, row.groupId) === myTabletSlot;
                   return (
                     <div
                       key={row.groupId}

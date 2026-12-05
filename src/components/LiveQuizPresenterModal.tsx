@@ -26,6 +26,7 @@ import { getCompetencyById } from '../shared/competencies';
 import {
   buildLiveCumulativeStandings,
   buildLiveQuestionStats,
+  getLiveSessionDocId,
 } from '../shared/liveSession';
 import {
   AnswerSubmission,
@@ -49,6 +50,7 @@ import {
   publishLiveQuizSessionToCloud,
   subscribeLivePublicSubmissions,
 } from '../utils/firestoreSync';
+import { closeTenGroupArenaOnCloud } from '../utils/tenGroupArenaSync';
 import { buildStudentJoinUrl } from '../utils/routing';
 
 interface LiveQuizPresenterModalProps {
@@ -253,26 +255,51 @@ export function LiveQuizPresenterModal({
     });
   }, [durationSec, phase, pushLiveState, selectedClassId]);
 
-  // Real-time Firestore listener + periodic server poll for live student answers
+  // Close any stale 10-Group Arena session for this class when opening Live Presentation so modes never conflict
   useEffect(() => {
+    if (!selectedClassId || !cloudUid) return;
+    void closeTenGroupArenaOnCloud(selectedClassId, cloudUid);
+  }, [cloudUid, selectedClassId]);
+
+  // Real-time Firestore listener + periodic server poll for live student answers (includes LIVE-{CLASS} channel!)
+  useEffect(() => {
+    const liveDocId = selectedClassId ? getLiveSessionDocId(selectedClassId) : null;
     const wsList = Array.from(
       new Set([
+        ...(liveDocId ? [liveDocId] : []),
         ...(shareCode ? [shareCode] : []),
         DEFAULT_PUBLIC_WORKSPACE_ID,
         LEGACY_FALLBACK_WORKSPACE_ID,
       ]),
     );
     const unsub = subscribeLivePublicSubmissions(wsList, (rows) => {
-      setLiveCloudSubs(rows);
+      setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, rows));
     });
-    const poll = window.setInterval(() => {
+    const pollLiveSubs = async () => {
+      if (selectedClassId) {
+        try {
+          const res = await apiRequestJson<{ submissions?: AnswerSubmission[] }>(
+            `/api/live-session?classId=${encodeURIComponent(selectedClassId)}`,
+            {},
+            lang,
+          );
+          if (res.ok && Array.isArray(res.data?.submissions) && res.data.submissions.length > 0) {
+            setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, res.data.submissions ?? []));
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
       void onRefreshData();
+    };
+    const poll = window.setInterval(() => {
+      void pollLiveSubs();
     }, 3000);
     return () => {
       unsub();
       window.clearInterval(poll);
     };
-  }, [onRefreshData, shareCode]);
+  }, [lang, onRefreshData, selectedClassId, shareCode]);
 
   // Synchronized countdown timer during `question` phase
   useEffect(() => {
@@ -547,8 +574,26 @@ export function LiveQuizPresenterModal({
       </header>
 
       {syncError && (
-        <div className="px-6 py-2 bg-amber-500/20 border-b border-amber-500/30 text-amber-200 text-xs font-medium text-center">
-          {syncError}
+        <div className="px-6 py-2 bg-amber-500/20 border-b border-amber-500/30 text-amber-200 text-xs font-medium flex flex-wrap items-center justify-center gap-3">
+          <span>⚠️ {syncError}</span>
+          {cloudUid && selectedClassId && (
+            <button
+              type="button"
+              onClick={() =>
+                void pushLiveState({
+                  classId: selectedClassId,
+                  phase,
+                  currentQuestionIndex: questionIndex,
+                  questionDurationSec: durationSec,
+                  questionStartedAt,
+                  active: true,
+                })
+              }
+              className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold cursor-pointer"
+            >
+              {lang === 'vi' ? 'Đồng bộ lại Cloud ngay' : 'Retry Cloud Sync'}
+            </button>
+          )}
         </div>
       )}
 

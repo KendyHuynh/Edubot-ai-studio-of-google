@@ -379,15 +379,15 @@ export function IdentityGate({
 
           {/* 10 Shared Tablets Grid */}
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-2 text-sm font-semibold text-slate-900">
                 <Tablet className="w-4 h-4 text-sky-600" />
                 <span>{copy.tabletSelectLabel}</span>
               </span>
-              <span className="text-xs text-slate-500">
+              <span className="text-xs font-medium text-sky-700 bg-sky-50 border border-sky-200 px-2.5 py-0.5 rounded-lg">
                 {lang === 'vi'
-                  ? 'Luân chuyển 10 máy qua từng tiết học'
-                  : '10 shared classroom tablets'}
+                  ? '🔒 Tiến độ & điểm khóa theo Mã lớp + Số máy (đổi tên nhóm không làm mới bài)'
+                  : '🔒 Progress & scores lock to Class + Tablet (renaming team never resets attempts)'}
               </span>
             </div>
 

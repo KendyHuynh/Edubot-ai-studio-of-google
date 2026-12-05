@@ -2742,6 +2742,54 @@ test('applyPublicWorkspaceSnapshotToLocalStore hydrates LOP-7A_AI classes & self
         (sub.data as { submission: { totalPoints: number } }).submission.totalPoints,
         150,
       );
+
+      // Anti-cheat regression: Student exits, checks Google, re-enters SAME Class (LOP-7A_AI) + SAME Tablet (03)
+      // with a DIFFERENT team name ("Siêu Nhân") -> progress stays preserved AND Q1 stays locked at 1st attempt!
+      const renamedBoot = await handleLocalApi(
+        '/api/bootstrap?classId=LOP-7A_AI&lang=vi&role=student&groupId=M%C3%A1y-03%20%C2%B7%20Si%C3%AAu%20Nh%C3%A2n&tabletNumber=3',
+        { method: 'GET' },
+        storage,
+      );
+      assert.equal(renamedBoot.ok, true);
+      const renamedBootData = renamedBoot.data as {
+        groupProgress: Record<string, { answeredQuestionIds: string[]; totalPoints: number }>;
+        leaderboard: Array<{ tabletNumber: number; Score: number }>;
+      };
+      assert.deepEqual(renamedBootData.groupProgress['lesson-7a-ai-1']?.answeredQuestionIds, [
+        'q-7a-1',
+      ]);
+      assert.equal(renamedBootData.groupProgress['lesson-7a-ai-1']?.totalPoints, 150);
+
+      // Re-submitting Q1 under renamed team ("Siêu Nhân") on Tablet 03 MUST stay locked!
+      const cheatRetry = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'LOP-7A_AI',
+            tabletNumber: 3,
+            groupName: 'Siêu Nhân',
+            lessonId: 'lesson-7a-ai-1',
+            questionId: 'q-7a-1',
+            userAnswer: 'Chép nguyên văn không cần đọc lại',
+            elapsedMs: 1200,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(cheatRetry.ok, true);
+      const cheatData = cheatRetry.data as {
+        alreadySubmitted: boolean;
+        submission: { isCorrect: boolean; totalPoints: number };
+        leaderboard: Array<{ tabletNumber: number; Score: number }>;
+      };
+      assert.equal(cheatData.alreadySubmitted, true);
+      assert.equal(cheatData.submission.isCorrect, true);
+      assert.equal(cheatData.submission.totalPoints, 150);
+      // Still ONLY 1 row on Leaderboard for Tablet 03 (no duplicate team account!)
+      assert.equal(cheatData.leaderboard.length, 1);
+      assert.equal(cheatData.leaderboard[0].tabletNumber, 3);
     },
   );
 });

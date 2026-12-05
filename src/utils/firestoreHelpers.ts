@@ -492,15 +492,24 @@ export function buildPublicSubmissionRestFields(
 }
 
 /**
- * Deduplicates submissions by (classId, groupId, lessonId, questionId), keeping the newest submittedAt.
+ * Deduplicates submissions by canonical (normalized classId, tabletNumber, lessonId, questionId)
+ * so renaming a team on the same tablet can never duplicate or overwrite the official 1st attempt.
+ * When the same submission ID is updated (e.g. teacher manual grade override), keeps the newer update.
  */
 export function mergeLatestSubmissions(
   existing: AnswerSubmission[],
   incoming: AnswerSubmission[],
 ): AnswerSubmission[] {
   const map = new Map<string, AnswerSubmission>();
+  const tabletSlotOf = (s: AnswerSubmission) => {
+    const n = Number(s.tabletNumber);
+    if (Number.isFinite(n) && n >= 1 && n <= 10) return `T${String(Math.round(n)).padStart(2, '0')}`;
+    const m = String(s.groupId ?? '').match(/(?:M[aá]y|Tablet)[-\s#]*0?(\d{1,2})/i);
+    if (m) return `T${String(Number(m[1])).padStart(2, '0')}`;
+    return String(s.groupId ?? 'T00');
+  };
   const keyOf = (s: AnswerSubmission) =>
-    `${s.classId}::${s.groupId}::${s.lessonId}::${s.questionId}`;
+    `${normalizeClassCode(s.classId).replace(/[-_\s]+/g, '-')}::${tabletSlotOf(s)}::${s.lessonId}::${s.questionId}`;
 
   const insert = (s: AnswerSubmission) => {
     if (!s || !s.classId || !s.lessonId || !s.questionId) return;
