@@ -219,6 +219,20 @@ export interface CompetencyMasteryRecord {
   exerciseHistory?: Record<string, ExerciseAttemptRecord>;
 }
 
+export interface EarnedLevelBadge {
+  level: AssessmentLevel;
+  earnedAt: string;
+}
+
+export interface LearnerAvatar3DConfig {
+  baseId: string;
+  outfitId: string;
+  headgearId: string;
+  auraId: string;
+  companionId: string;
+  useAsProfileAvatar: boolean;
+}
+
 export interface LearnerProfile {
   uid: string;
   authType: 'google' | 'guest';
@@ -243,6 +257,10 @@ export interface LearnerProfile {
   dailyChallengeCompletedDates?: string[]; // Recent YYYY-MM-DD dates completed
   dailyXpDate?: string; // YYYY-MM-DD
   dailyXpEarned?: number;
+  earnedLevelBadges?: EarnedLevelBadge[];
+  avatarConfig?: LearnerAvatar3DConfig;
+  unlockedAvatarIds?: string[];
+  avatarPointsSpent?: number;
   createdAt: string;
   updatedAt: string;
   lastActiveAt: string;
@@ -310,6 +328,8 @@ export interface PublicLearnerHonorEntry {
   prestigeStars?: number;
   streakDays?: number;
   domainBadgesCount?: number;
+  earnedLevelBadgesCount?: number;
+  avatarConfig?: LearnerAvatar3DConfig;
   lastActiveAt: string;
 }
 

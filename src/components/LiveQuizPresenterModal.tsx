@@ -11,6 +11,7 @@ import {
   Crown,
   Maximize2,
   Minimize2,
+  Music,
   Play,
   Plus,
   Radio,
@@ -26,6 +27,7 @@ import { getCompetencyById } from '../shared/competencies';
 import {
   buildLiveCumulativeStandings,
   buildLiveQuestionStats,
+  filterSubmissionsForLiveSession,
   getLiveSessionDocId,
 } from '../shared/liveSession';
 import {
@@ -37,6 +39,11 @@ import {
   LiveQuizSession,
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
+import {
+  CLASSROOM_MUSIC_THEMES,
+  classroomMusic,
+  ClassroomMusicTheme,
+} from '../utils/classroomMusicEngine';
 import {
   DEFAULT_PUBLIC_WORKSPACE_ID,
   isLessonAssignedToClass,
@@ -77,44 +84,6 @@ const OPTION_STYLES = [
 
 const DURATION_OPTIONS = [15, 20, 30, 45, 60];
 
-function playSynthCue(kind: 'start' | 'reveal' | 'podium' | 'tick', muted: boolean): void {
-  if (muted || typeof window === 'undefined') return;
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
-    const tones =
-      kind === 'start'
-        ? [523.25, 659.25, 783.99]
-        : kind === 'reveal'
-          ? [587.33, 880]
-          : kind === 'podium'
-            ? [523.25, 659.25, 783.99, 1046.5]
-            : [880];
-
-    tones.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = kind === 'tick' ? 'sine' : 'triangle';
-      osc.frequency.setValueAtTime(freq, now + i * 0.09);
-      gain.gain.setValueAtTime(kind === 'tick' ? 0.06 : 0.12, now + i * 0.09);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.09 + (kind === 'tick' ? 0.08 : 0.28));
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.09);
-      osc.stop(now + i * 0.09 + (kind === 'tick' ? 0.09 : 0.3));
-    });
-    window.setTimeout(() => {
-      ctx.close().catch(() => undefined);
-    }, 900);
-  } catch {
-    // Ignore browser audio autoplay restrictions
-  }
-}
-
 export function LiveQuizPresenterModal({
   lesson,
   classes,
@@ -151,6 +120,7 @@ export function LiveQuizPresenterModal({
   const [syncError, setSyncError] = useState<string | null>(null);
   const [cloudSynced, setCloudSynced] = useState<boolean>(false);
   const [muted, setMuted] = useState<boolean>(false);
+  const [musicTheme, setMusicTheme] = useState<ClassroomMusicTheme>('focus_pulse');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [resettingOld, setResettingOld] = useState<boolean>(false);
@@ -164,17 +134,19 @@ export function LiveQuizPresenterModal({
   const currentQuestion = lesson.questions[questionIndex] ?? lesson.questions[0] ?? null;
   const currentComp = currentQuestion ? getCompetencyById(currentQuestion.competencyId) : null;
 
+  // Strictly scope live projector stats & standings to THIS Live Presentation sessionId
+  // so earlier Self-Paced scores NEVER leak into the live leaderboard or block students!
   const mergedSubmissions = useMemo(
-    () => mergeLatestSubmissions(submissions, liveCloudSubs),
-    [liveCloudSubs, submissions],
+    () => filterSubmissionsForLiveSession(liveCloudSubs, sessionId),
+    [liveCloudSubs, sessionId],
   );
 
   const existingClassLessonSubs = useMemo(() => {
     const normCls = normalizeClassCode(selectedClassId);
-    return mergedSubmissions.filter(
+    return submissions.filter(
       (s) => normalizeClassCode(s.classId) === normCls && s.lessonId === lesson.id,
     );
-  }, [lesson.id, mergedSubmissions, selectedClassId]);
+  }, [lesson.id, selectedClassId, submissions]);
 
   const questionStats = useMemo(
     () => buildLiveQuestionStats(currentQuestion, mergedSubmissions, selectedClassId, lesson.id),
@@ -261,19 +233,15 @@ export function LiveQuizPresenterModal({
     void closeTenGroupArenaOnCloud(selectedClassId, cloudUid);
   }, [cloudUid, selectedClassId]);
 
-  // Real-time Firestore listener + periodic server poll for live student answers (includes LIVE-{CLASS} channel!)
+  // Real-time Firestore listener + periodic server poll strictly scoped to LIVE-{CLASS} & active sessionId
   useEffect(() => {
     const liveDocId = selectedClassId ? getLiveSessionDocId(selectedClassId) : null;
-    const wsList = Array.from(
-      new Set([
-        ...(liveDocId ? [liveDocId] : []),
-        ...(shareCode ? [shareCode] : []),
-        DEFAULT_PUBLIC_WORKSPACE_ID,
-        LEGACY_FALLBACK_WORKSPACE_ID,
-      ]),
-    );
+    const wsList = liveDocId ? [liveDocId] : [];
     const unsub = subscribeLivePublicSubmissions(wsList, (rows) => {
-      setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, rows));
+      const scoped = filterSubmissionsForLiveSession(rows, sessionId);
+      if (scoped.length > 0) {
+        setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
+      }
     });
     const pollLiveSubs = async () => {
       if (selectedClassId) {
@@ -283,8 +251,9 @@ export function LiveQuizPresenterModal({
             {},
             lang,
           );
-          if (res.ok && Array.isArray(res.data?.submissions) && res.data.submissions.length > 0) {
-            setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, res.data.submissions ?? []));
+          const scoped = filterSubmissionsForLiveSession(res.data?.submissions ?? [], sessionId);
+          if (res.ok && scoped.length > 0) {
+            setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
           }
         } catch {
           // Non-fatal
@@ -292,6 +261,7 @@ export function LiveQuizPresenterModal({
       }
       void onRefreshData();
     };
+    void pollLiveSubs();
     const poll = window.setInterval(() => {
       void pollLiveSubs();
     }, 3000);
@@ -299,20 +269,50 @@ export function LiveQuizPresenterModal({
       unsub();
       window.clearInterval(poll);
     };
-  }, [lang, onRefreshData, selectedClassId, shareCode]);
+  }, [lang, onRefreshData, phase, selectedClassId, sessionId]);
+
+  // Royalty-free focus background music during active question countdown
+  useEffect(() => {
+    classroomMusic.setTheme(musicTheme);
+  }, [musicTheme]);
+
+  useEffect(() => {
+    if (muted || phase !== 'question') {
+      classroomMusic.stop();
+      return;
+    }
+    classroomMusic.start(musicTheme, false);
+    return () => {
+      classroomMusic.stop();
+    };
+  }, [musicTheme, muted, phase, questionIndex, questionStartedAt]);
+
+  useEffect(() => {
+    return () => {
+      classroomMusic.stop();
+    };
+  }, []);
 
   // Synchronized countdown timer during `question` phase
   useEffect(() => {
-    if (phase !== 'question') return;
+    if (phase !== 'question') {
+      classroomMusic.setUrgent(false);
+      return;
+    }
     lastTickSecRef.current = -1;
     const updateClock = () => {
       const startedMs = Date.parse(questionStartedAt) || Date.now();
       const elapsedSec = (Date.now() - startedMs) / 1000;
       const left = Math.max(0, Math.ceil(durationSec - elapsedSec));
       setRemainingSec(left);
+      classroomMusic.setUrgent(left <= 5 && left > 0);
       if (left <= 5 && left > 0 && left !== lastTickSecRef.current) {
         lastTickSecRef.current = left;
-        playSynthCue('tick', muted);
+        classroomMusic.playCountdownTick(!muted, left <= 3);
+      } else if (left === 0 && lastTickSecRef.current !== 0) {
+        lastTickSecRef.current = 0;
+        classroomMusic.stop();
+        classroomMusic.playRevealChime(!muted);
       }
     };
     updateClock();
@@ -328,7 +328,7 @@ export function LiveQuizPresenterModal({
       setQuestionStartedAt(nowIso);
       setRemainingSec(customDuration);
       setPhase('question');
-      playSynthCue('start', muted);
+      classroomMusic.playQuestionAppearCue(!muted);
       await pushLiveState({
         classId: selectedClassId,
         phase: 'question',
@@ -343,7 +343,8 @@ export function LiveQuizPresenterModal({
 
   const handleRevealAnswer = useCallback(async () => {
     setPhase('reveal');
-    playSynthCue('reveal', muted);
+    classroomMusic.stop();
+    classroomMusic.playRevealChime(!muted);
     await pushLiveState({
       classId: selectedClassId,
       phase: 'reveal',
@@ -357,6 +358,8 @@ export function LiveQuizPresenterModal({
 
   const handleShowLeaderboard = useCallback(async () => {
     setPhase('leaderboard');
+    classroomMusic.stop();
+    classroomMusic.playLeaderboardFanfare(!muted);
     await pushLiveState({
       classId: selectedClassId,
       phase: 'leaderboard',
@@ -366,11 +369,12 @@ export function LiveQuizPresenterModal({
       active: true,
     });
     void onRefreshData();
-  }, [durationSec, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+  }, [durationSec, muted, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
   const handleFinishSession = useCallback(async () => {
     setPhase('finished');
-    playSynthCue('podium', muted);
+    classroomMusic.stop();
+    classroomMusic.playLeaderboardFanfare(!muted);
     await pushLiveState({
       classId: selectedClassId,
       phase: 'finished',
@@ -546,13 +550,28 @@ export function LiveQuizPresenterModal({
               {lang === 'vi' ? 'Chế độ cục bộ (bật Firestore để đồng bộ nhiều máy)' : 'Local mode'}
             </span>
           )}
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200">
+            <Music className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            <select
+              value={musicTheme}
+              onChange={(e) => setMusicTheme(e.target.value as ClassroomMusicTheme)}
+              aria-label={lang === 'vi' ? 'Chọn nhạc nền không bản quyền' : 'Select royalty-free focus music'}
+              className="bg-slate-800 text-xs font-bold text-slate-100 focus:outline-none cursor-pointer"
+            >
+              {CLASSROOM_MUSIC_THEMES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {lang === 'vi' ? t.labelVi : t.labelEn}
+                </option>
+              ))}
+            </select>
+          </div>
           <button
             type="button"
             onClick={() => setMuted((m) => !m)}
-            title={muted ? 'Bật âm thanh' : 'Tắt âm thanh'}
+            title={muted ? 'Bật nhạc nền & âm thanh' : 'Tắt nhạc nền & âm thanh'}
             className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
           >
-            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            {muted ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4 text-sky-400" />}
           </button>
           <button
             type="button"
@@ -710,29 +729,34 @@ export function LiveQuizPresenterModal({
                 </button>
               </div>
 
-              {/* Warning + 1-click reset if class already has older submissions for this lesson */}
-              {existingClassLessonSubs.length > 0 && (
-                <div className="bg-amber-500/15 border border-amber-400/30 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-xs sm:text-sm text-amber-200">
-                    {lang === 'vi'
-                      ? `Lớp ${selectedClassId} hiện đang có ${existingClassLessonSubs.length} câu trả lời cũ ở bài này. Nếu muốn thi lại mới hoàn toàn từ Câu 1, hãy bấm nút Đặt lại điểm cũ.`
-                      : `Class ${selectedClassId} already has ${existingClassLessonSubs.length} prior submissions for this lesson.`}
-                  </p>
+              {/* Independent Live Session & Smart Self-Paced Sync Banner */}
+              <div className="bg-emerald-500/15 border border-emerald-400/30 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs sm:text-sm text-emerald-100 leading-relaxed">
+                  {lang === 'vi'
+                    ? `Phiên trình chiếu độc lập: Học sinh dù đã làm trước ở chế độ Tự chủ vẫn trả lời & đua hạng bình thường trên bảng chiếu (không bị khóa). Các câu các em chưa làm ở Tự chủ sẽ tự động được ghi nhận điểm để sau khi kết thúc trình chiếu không phải làm lại!`
+                    : `Independent Live Session: Students who practiced in Self-Paced earlier can still play freely here without being locked out, and any unanswered questions will automatically sync to Self-Paced!`}
+                </p>
+                {existingClassLessonSubs.length > 0 && (
                   <button
                     type="button"
                     disabled={resettingOld}
                     onClick={handleResetOldSubmissions}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold disabled:opacity-50 cursor-pointer shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 text-xs font-bold disabled:opacity-50 cursor-pointer shrink-0"
+                    title={
+                      lang === 'vi'
+                        ? 'Chỉ bấm nếu Thầy/Cô muốn xóa cả điểm Tự chủ cũ trên Bảng Vinh danh lớp'
+                        : 'Optional: also clear prior Self-Paced scores on the Class Honor Board'
+                    }
                   >
                     <RotateCcw className={`w-3.5 h-3.5 ${resettingOld ? 'animate-spin' : ''}`} />
                     <span>
                       {resettingOld
-                        ? 'Đang xóa điểm cũ...'
-                        : 'Đặt lại điểm cũ bài này (Thi mới)'}
+                        ? 'Đang xóa...'
+                        : `Xóa điểm Tự chủ cũ (${existingClassLessonSubs.length} lượt)`}
                     </span>
                   </button>
-                </div>
-              )}
+                )}
+              </div>
 
               <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
                 <p className="text-xs text-slate-400">

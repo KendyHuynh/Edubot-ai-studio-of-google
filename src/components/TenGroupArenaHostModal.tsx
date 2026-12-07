@@ -11,6 +11,7 @@ import {
   Hand,
   Maximize2,
   Minimize2,
+  Music,
   Play,
   Radio,
   RotateCcw,
@@ -39,6 +40,11 @@ import {
 } from '../shared/tenGroupArena';
 import { ClassRoom, Language, Lesson } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
+import {
+  CLASSROOM_MUSIC_THEMES,
+  classroomMusic,
+  ClassroomMusicTheme,
+} from '../utils/classroomMusicEngine';
 import { isLessonAssignedToClass } from '../utils/firestoreHelpers';
 import { buildTenGroupArenaUrl } from '../utils/routing';
 import { closeLiveQuizSessionOnCloud } from '../utils/firestoreSync';
@@ -62,32 +68,6 @@ interface TenGroupArenaHostModalProps {
 
 const DURATION_OPTIONS = [15, 20, 30, 45, 60];
 const STAGE_OPTIONS: Array<1 | 3 | 5> = [1, 3, 5];
-
-function playBeep(freq = 660, durationMs = 110, enabled = true) {
-  if (!enabled) return;
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = freq;
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + durationMs / 1000);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + durationMs / 1000);
-    window.setTimeout(() => {
-      void ctx.close();
-    }, durationMs + 60);
-  } catch {
-    // Non-fatal if autoplay blocked
-  }
-}
 
 export function TenGroupArenaHostModal({
   initialLesson,
@@ -113,6 +93,7 @@ export function TenGroupArenaHostModal({
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const [musicTheme, setMusicTheme] = useState<ClassroomMusicTheme>('arcade_spark');
   const [cloudStatus, setCloudStatus] = useState<'idle' | 'syncing' | 'ok' | 'local'>('idle');
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -120,6 +101,7 @@ export function TenGroupArenaHostModal({
   const modalRef = useRef<HTMLDivElement | null>(null);
   const lastBeepSecRef = useRef<number>(-1);
   const lastPublishedKeyRef = useRef<string>('');
+  const lastMusicQuestionKeyRef = useRef<string>('');
 
   const classLessons = useMemo(() => {
     if (!selectedClassId) return lessons;
@@ -192,6 +174,7 @@ export function TenGroupArenaHostModal({
     async (payload: Record<string, unknown>) => {
       setBusyAction(true);
       try {
+        const actionName = String(payload.action || 'open');
         let resolvedArena: TenGroupArenaState | null = null;
         try {
           const res = await apiRequestJson<{
@@ -209,8 +192,13 @@ export function TenGroupArenaHostModal({
           );
           if (res.ok && res.data?.arena) {
             resolvedArena = res.data.arena;
-            if (Array.isArray(res.data.submissions)) {
-              setSubmissions(res.data.submissions);
+            const nextSubs = Array.isArray(res.data.submissions) ? res.data.submissions : [];
+            // CRITICAL: NEVER wipe Cloud-synced student submissions with an empty local-store array!
+            // Only clear when explicitly starting a brand-new arena round (`reset_arena` or new `arenaId`).
+            if (actionName === 'reset_arena' || (arena?.arenaId && resolvedArena.arenaId !== arena.arenaId)) {
+              setSubmissions(nextSubs);
+            } else if (nextSubs.length > 0) {
+              setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, nextSubs));
             }
           }
         } catch {
@@ -352,18 +340,47 @@ export function TenGroupArenaHostModal({
         // Non-fatal
       }
     };
+    void poll();
     const timer = window.setInterval(() => void poll(), 2500);
     return () => {
       unsub();
       window.clearInterval(timer);
     };
-  }, [lang, selectedClassId]);
+  }, [arena?.phase, lang, selectedClassId]);
 
-  // Synchronized countdown timer + soft sound cue at last 3 seconds & 0s stop-hands
+  // Royalty-free focus background music & question-appear crystal chime
+  useEffect(() => {
+    classroomMusic.setTheme(musicTheme);
+  }, [musicTheme]);
+
+  useEffect(() => {
+    if (!arena || !soundEnabled || arena.phase !== 'playing') {
+      classroomMusic.stop();
+      return;
+    }
+    const qKey = `${arena.arenaId}:${arena.currentQuestionIndex}:${arena.questionStartedAt}`;
+    if (lastMusicQuestionKeyRef.current !== qKey) {
+      lastMusicQuestionKeyRef.current = qKey;
+      classroomMusic.playQuestionAppearCue(true);
+    }
+    classroomMusic.start(musicTheme, false);
+    return () => {
+      classroomMusic.stop();
+    };
+  }, [arena?.arenaId, arena?.currentQuestionIndex, arena?.phase, arena?.questionStartedAt, musicTheme, soundEnabled]);
+
+  useEffect(() => {
+    return () => {
+      classroomMusic.stop();
+    };
+  }, []);
+
+  // Synchronized countdown timer + soft musical countdown cue at last 5 seconds
   useEffect(() => {
     if (!arena || arena.phase !== 'playing') {
       setRemainingSec(arena?.questionDurationSec ?? durationSec);
       lastBeepSecRef.current = -1;
+      classroomMusic.setUrgent(false);
       return;
     }
     const tick = () => {
@@ -373,12 +390,14 @@ export function TenGroupArenaHostModal({
         : 0;
       const rem = Math.max(0, Math.ceil(arena.questionDurationSec - elapsedSec));
       setRemainingSec(rem);
-      if (rem <= 3 && rem > 0 && lastBeepSecRef.current !== rem) {
+      classroomMusic.setUrgent(rem <= 5 && rem > 0);
+      if (rem <= 5 && rem > 0 && lastBeepSecRef.current !== rem) {
         lastBeepSecRef.current = rem;
-        playBeep(520, 90, soundEnabled);
+        classroomMusic.playCountdownTick(soundEnabled, rem <= 3);
       } else if (rem === 0 && lastBeepSecRef.current !== 0) {
         lastBeepSecRef.current = 0;
-        playBeep(880, 240, soundEnabled);
+        classroomMusic.stop();
+        classroomMusic.playRevealChime(soundEnabled);
       }
     };
     tick();
@@ -420,8 +439,10 @@ export function TenGroupArenaHostModal({
         questionDurationSec: extra?.questionDurationSec ?? durationSec,
         questionStartedAt: phase === 'playing' ? new Date().toISOString() : arena.questionStartedAt,
       });
-      if (phase === 'round_reveal') playBeep(740, 140, soundEnabled);
-      if (phase === 'podium') playBeep(987, 260, soundEnabled);
+      if (phase === 'round_reveal') classroomMusic.playRevealChime(soundEnabled);
+      if (phase === 'round_leaderboard' || phase === 'podium') {
+        classroomMusic.playLeaderboardFanfare(soundEnabled);
+      }
     },
     [arena, durationSec, hostName, soundEnabled, stageSize, syncControl],
   );
@@ -609,13 +630,29 @@ export function TenGroupArenaHostModal({
             {lang === 'vi' ? 'Đặt lại lượt chơi' : 'Reset Arena'}
           </button>
 
+          <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2 py-1">
+            <Music className="h-3.5 w-3.5 text-teal-600 shrink-0" />
+            <select
+              value={musicTheme}
+              onChange={(e) => setMusicTheme(e.target.value as ClassroomMusicTheme)}
+              aria-label={lang === 'vi' ? 'Chọn nhạc nền không bản quyền' : 'Select royalty-free focus music'}
+              className="bg-transparent text-xs font-bold text-slate-700 focus:outline-none cursor-pointer"
+            >
+              {CLASSROOM_MUSIC_THEMES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {lang === 'vi' ? t.labelVi : t.labelEn}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <button
             type="button"
             onClick={() => setSoundEnabled((v) => !v)}
-            className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-100"
-            title={soundEnabled ? 'Tắt âm' : 'Bật âm'}
+            className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-100 cursor-pointer"
+            title={soundEnabled ? 'Tắt nhạc & âm thanh' : 'Bật nhạc & âm thanh'}
           >
-            {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+            {soundEnabled ? <Volume2 className="h-4 w-4 text-teal-600" /> : <VolumeX className="h-4 w-4 text-slate-400" />}
           </button>
 
           <button

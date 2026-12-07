@@ -2,6 +2,7 @@ import {
   Award,
   CalendarCheck,
   CheckCircle2,
+  Coins,
   Crown,
   Flame,
   Lock,
@@ -19,8 +20,17 @@ import {
   getDailyXpStatus,
   getNextLevelRoadmap,
 } from '../shared/assessmentProgression';
+import {
+  AVATAR_3D_ITEMS,
+  computeEarnedLevelBadges,
+  getAvailableAvatarPoints,
+  getUnlockedAvatarIds,
+  LEVEL_MILESTONE_BADGES,
+  resolveProfileAvatar3D,
+} from '../shared/avatar3dCatalog';
 import { ExpansionUnlockSummary } from '../shared/assessmentEngine';
 import { Language, LearnerProfile } from '../shared/types';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
 
 interface AssessmentMasteryDashboardProps {
   profile: LearnerProfile;
@@ -28,6 +38,7 @@ interface AssessmentMasteryDashboardProps {
   lang: Language;
   onStartDailyChallenge: () => void;
   onStartMasteryPack: (level: 5 | 6) => void;
+  onOpenAvatarStudio?: () => void;
 }
 
 const TIER_STYLES: Record<
@@ -72,12 +83,18 @@ export function AssessmentMasteryDashboard({
   lang,
   onStartDailyChallenge,
   onStartMasteryPack,
+  onOpenAvatarStudio,
 }: AssessmentMasteryDashboardProps) {
   const daily = getDailyXpStatus(profile);
   const prestige = computePrestigeAndBadges(profile);
   const roadmap = getNextLevelRoadmap(profile);
   const packL5 = unlockSummary.packs.find((p) => p.level === 5);
   const packL6 = unlockSummary.packs.find((p) => p.level === 6);
+  const levelBadgesEval = computeEarnedLevelBadges(profile);
+  const earnedLevelMap = new Map(levelBadgesEval.badges.map((b) => [b.level, b.earnedAt]));
+  const availableAvatarXp = getAvailableAvatarPoints(profile);
+  const unlockedAvatarCount = getUnlockedAvatarIds(profile).length;
+  const avatarCfg = resolveProfileAvatar3D(profile);
 
   const dailyPct = Math.min(100, Math.round((daily.earnedToday / Math.max(1, DAILY_XP_CAP)) * 100));
 
@@ -216,6 +233,141 @@ export function AssessmentMasteryDashboard({
                 </div>
               ))}
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Row 1.5: 3D Character Avatar Studio Preview + 6 Automatic Level Milestone Badges (L1 -> L6) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* 3D Character Showcase Card */}
+        <div className="lg:col-span-5 rounded-2xl border-2 border-indigo-200 bg-gradient-to-br from-indigo-50 via-white to-sky-50/70 p-5 shadow-xs flex flex-col justify-between gap-4">
+          <div className="flex items-start gap-4">
+            <Avatar3DRenderer
+              config={avatarCfg}
+              size="lg"
+              interactive
+              className="shrink-0"
+              label={profile.fullName}
+            />
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <div className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-0.5 text-[10px] font-extrabold text-white">
+                <Sparkles className="w-3 h-3" />
+                {lang === 'vi' ? 'NHÂN VẬT 3D & TRANG PHỤC' : '3D CHARACTER & GEAR'}
+              </div>
+              <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                {lang === 'vi'
+                  ? 'Cày XP Đổi Trang Phục 3D'
+                  : 'Earn XP for 3D Costumes'}
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {lang === 'vi'
+                  ? 'Tùy biến nhân vật 3D với trang phục, phụ kiện, hào quang & chọn làm Ảnh đại diện Hồ sơ (đổi không trừ Tổng XP!).'
+                  : 'Customize your 3D avatar with outfits, headgear & auras and equip as your profile avatar (never lowers Total XP!).'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/90 border border-indigo-100 px-3.5 py-2.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-extrabold text-sky-800">
+              <Coins className="w-4 h-4 text-amber-500" />
+              <span className="font-mono-num">
+                {availableAvatarXp.toLocaleString('vi-VN')} XP
+              </span>
+              <span className="font-semibold text-slate-500">
+                {lang === 'vi' ? 'khả dụng' : 'available'}
+              </span>
+            </span>
+            <span className="font-bold text-indigo-700 tabular-nums">
+              {unlockedAvatarCount}/{AVATAR_3D_ITEMS.length}{' '}
+              {lang === 'vi' ? 'vật phẩm' : 'items'}
+            </span>
+          </div>
+
+          {onOpenAvatarStudio && (
+            <button
+              type="button"
+              onClick={onOpenAvatarStudio}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 px-4 py-2.5 text-xs sm:text-sm font-extrabold text-white shadow-xs cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>
+                {lang === 'vi'
+                  ? 'Mở Xưởng Nhân Vật 3D & Đổi Trang Phục'
+                  : 'Open 3D Avatar Studio & Costume Shop'}
+              </span>
+            </button>
+          )}
+        </div>
+
+        {/* 6 Automatic Level Milestone Badges (L1 -> L6) */}
+        <div className="lg:col-span-7 rounded-2xl border border-amber-200 bg-white p-5 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Award className="w-5 h-5 text-amber-600" />
+              <div>
+                <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                  {lang === 'vi'
+                    ? `Huy Hiệu Tự Phát Theo Cấp Độ (${levelBadgesEval.badges.length}/6 đã nhận)`
+                    : `Automatic Level Milestone Badges (${levelBadgesEval.badges.length}/6 Earned)`}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'vi'
+                    ? 'Hệ thống tự động phát huy hiệu danh dự ngay khi em chạm mốc Cấp 1 → Cấp 6.'
+                    : 'Automatically issued by the system as soon as you reach Level 1 → Level 6.'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {LEVEL_MILESTONE_BADGES.map((spec) => {
+              const earnedAt = earnedLevelMap.get(spec.level);
+              const unlocked = Boolean(earnedAt);
+              return (
+                <div
+                  key={spec.id}
+                  className={`rounded-xl border p-3 flex items-start gap-2.5 transition ${
+                    unlocked
+                      ? 'border-amber-200 bg-gradient-to-br from-amber-50/70 to-white'
+                      : 'border-slate-200 bg-slate-50/70 opacity-75'
+                  }`}
+                >
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center font-black text-xs shrink-0 shadow-2xs ${
+                      unlocked ? 'text-white' : 'bg-slate-200 text-slate-500'
+                    }`}
+                    style={
+                      unlocked
+                        ? {
+                            background: `linear-gradient(135deg, ${spec.accentHex}, ${spec.secondaryHex})`,
+                          }
+                        : undefined
+                    }
+                  >
+                    {unlocked ? spec.code : <Lock className="w-3.5 h-3.5" />}
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-1">
+                      <p className="text-xs font-extrabold text-slate-900 truncate">
+                        {lang === 'vi' ? spec.titleVi : spec.titleEn}
+                      </p>
+                      {unlocked && (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      )}
+                    </div>
+                    <p className="text-[10px] text-slate-600 leading-snug">
+                      {unlocked
+                        ? lang === 'vi'
+                          ? `Đã tự phát · ${new Date(earnedAt!).toLocaleDateString('vi-VN')}`
+                          : `Auto-awarded · ${new Date(earnedAt!).toLocaleDateString('en-US')}`
+                        : lang === 'vi'
+                          ? spec.requirementVi
+                          : spec.requirementEn}
+                    </p>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>

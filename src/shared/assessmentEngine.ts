@@ -14,6 +14,12 @@ import {
   hasCompletedDailyChallenge,
   PROGRESSION_META_KEY,
 } from './assessmentProgression';
+import {
+  computeEarnedLevelBadges,
+  getUnlockedAvatarIds,
+  LevelMilestoneBadgeSpec,
+  resolveProfileAvatar3D,
+} from './avatar3dCatalog';
 import { COMPETENCIES_24, COMPETENCY_DOMAINS } from './competencies';
 import {
   AssessmentExercise,
@@ -522,6 +528,7 @@ export interface ApplyOutcomesResult {
   xpAdded: number;
   dailyBonusXp: number;
   dailyCapApplied: boolean;
+  newlyEarnedLevelBadges: LevelMilestoneBadgeSpec[];
 }
 
 /**
@@ -663,9 +670,19 @@ export function applyAssessmentOutcomesDetailed(
     activeDaysCount: streakUpdate.activeDaysCount,
   });
 
+  const nextLevel = Math.max(profile.currentLevel, computedLevel) as AssessmentLevel;
+  const badgeEval = computeEarnedLevelBadges(
+    {
+      currentLevel: nextLevel,
+      totalExercisesDone: nextTotalDone,
+      earnedLevelBadges: profile.earnedLevelBadges,
+    },
+    now,
+  );
+
   const updatedProfile: LearnerProfile = {
     ...profile,
-    currentLevel: Math.max(profile.currentLevel, computedLevel) as AssessmentLevel,
+    currentLevel: nextLevel,
     totalXp: nextTotalXp,
     bestCombo: Math.max(profile.bestCombo, maxCombo),
     totalExercisesDone: nextTotalDone,
@@ -678,6 +695,10 @@ export function applyAssessmentOutcomesDetailed(
     dailyChallengeCompletedDates: streakUpdate.dailyChallengeCompletedDates,
     dailyXpDate: dateKey,
     dailyXpEarned: prevDailyXp + addedRegularXp,
+    earnedLevelBadges: badgeEval.badges,
+    avatarConfig: resolveProfileAvatar3D(profile),
+    unlockedAvatarIds: getUnlockedAvatarIds(profile),
+    avatarPointsSpent: Math.max(0, Math.round(profile.avatarPointsSpent ?? 0)),
     updatedAt: now,
     lastActiveAt: now,
   };
@@ -688,6 +709,7 @@ export function applyAssessmentOutcomesDetailed(
     xpAdded: totalXpAdded,
     dailyBonusXp,
     dailyCapApplied,
+    newlyEarnedLevelBadges: badgeEval.newlyEarned,
   };
 }
 
@@ -1047,6 +1069,7 @@ export function buildPublicLearnerHonorList(
         b.createdAt.localeCompare(a.createdAt),
       );
       const prestige = computePrestigeAndBadges(p);
+      const levelBadgesEval = computeEarnedLevelBadges(p, p.lastActiveAt || p.updatedAt);
 
       return {
         uid: p.uid,
@@ -1062,10 +1085,13 @@ export function buildPublicLearnerHonorList(
         accuracyPercent,
         totalExercisesDone: p.totalExercisesDone,
         awardsCount: learnerAwards.length,
-        latestBadgeTitle: learnerAwards[0]?.badgeTitle,
+        latestBadgeTitle:
+          learnerAwards[0]?.badgeTitle || levelBadgesEval.highestBadge?.titleVi,
         prestigeStars: prestige.stars,
         streakDays: Math.max(0, p.streakDays ?? 0),
         domainBadgesCount: prestige.earnedDomainBadgesCount,
+        earnedLevelBadgesCount: levelBadgesEval.badges.length,
+        avatarConfig: resolveProfileAvatar3D(p),
         lastActiveAt: p.lastActiveAt,
       };
     })
@@ -1247,6 +1273,37 @@ export function mergeLearnerProfiles(
   const className = newer.className?.trim() || older.className?.trim() || '';
   const schoolName = newer.schoolName?.trim() || older.schoolName?.trim() || '';
 
+  const mergedUnlockedAvatarIds = Array.from(
+    new Set([
+      ...getUnlockedAvatarIds(a),
+      ...getUnlockedAvatarIds(b),
+    ]),
+  );
+  const mergedAvatarPointsSpent = Math.min(
+    mergedTotalXp,
+    Math.max(
+      0,
+      Math.round(a.avatarPointsSpent ?? 0),
+      Math.round(b.avatarPointsSpent ?? 0),
+    ),
+  );
+  const mergedAvatarConfig = newer.avatarConfig
+    ? resolveProfileAvatar3D(newer)
+    : older.avatarConfig
+      ? resolveProfileAvatar3D(older)
+      : resolveProfileAvatar3D(newer);
+  const mergedLevelBadges = computeEarnedLevelBadges(
+    {
+      currentLevel: mergedLevel,
+      totalExercisesDone: mergedTotalDone,
+      earnedLevelBadges: [
+        ...(a.earnedLevelBadges ?? []),
+        ...(b.earnedLevelBadges ?? []),
+      ],
+    },
+    newer.updatedAt || older.updatedAt || new Date().toISOString(),
+  ).badges;
+
   return {
     uid: newer.uid || older.uid,
     authType: a.authType === 'google' || b.authType === 'google' ? 'google' : newer.authType,
@@ -1275,6 +1332,10 @@ export function mergeLearnerProfiles(
     dailyChallengeCompletedDates: mergedDailyDates,
     dailyXpDate: latestDailyXpDate || undefined,
     dailyXpEarned: mergedDailyXpEarned,
+    earnedLevelBadges: mergedLevelBadges,
+    avatarConfig: mergedAvatarConfig,
+    unlockedAvatarIds: mergedUnlockedAvatarIds,
+    avatarPointsSpent: mergedAvatarPointsSpent,
     createdAt:
       a.createdAt && b.createdAt
         ? a.createdAt <= b.createdAt

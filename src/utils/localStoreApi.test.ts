@@ -2794,6 +2794,227 @@ test('applyPublicWorkspaceSnapshotToLocalStore hydrates LOP-7A_AI classes & self
   );
 });
 
+test('Live Presentation is never locked by prior Self-Paced answers AND auto-credits unanswered Self-Paced questions without duplicates', async () => {
+  await withMockFetch(
+    () => new Response(JSON.stringify({}), { status: 404 }),
+    async () => {
+      resetLocalHydrationCache();
+      const storage = createMemoryStorage();
+
+      // Seed class TEST-AI and lesson with 2 questions
+      applyPublicWorkspaceSnapshotToLocalStore(
+        {
+          workspaceId: 'default',
+          classes: [
+            {
+              id: 'TEST-AI',
+              name: 'Lớp Kiểm Thử AI',
+              grade: 'Khối 9',
+              teacherName: 'Thầy An',
+              createdAt: '2026-04-01T00:00:00.000Z',
+            },
+          ],
+          lessons: [
+            {
+              id: 'lesson-9-2',
+              title: '9.2 Giao tiếp và hợp tác',
+              topic: 'Giao tiếp số',
+              sourceFileName: '9.2.pdf',
+              summary: 'Bài học 9.2',
+              assignedClassIds: ['TEST-AI'],
+              createdAt: '2026-04-01T00:00:00.000Z',
+              questions: [
+                {
+                  id: 'q1',
+                  type: 'multiple_choice',
+                  competencyId: '1.3',
+                  questionText: 'Nên lưu tài liệu vào đâu?',
+                  options: ['Thư mục theo chủ đề', 'Để lộn xộn'],
+                  correctAnswer: 'Thư mục theo chủ đề',
+                  explanation: 'Phân loại vào thư mục giúp dễ quản lý.',
+                  aiSearchKeywordHint: 'phân loại thư mục',
+                },
+                {
+                  id: 'q2',
+                  type: 'multiple_choice',
+                  competencyId: '2.1',
+                  questionText: 'Cách giao tiếp số an toàn?',
+                  options: ['Lịch sự và tôn trọng', 'Chia sẻ mật khẩu'],
+                  correctAnswer: 'Lịch sự và tôn trọng',
+                  explanation: 'Luôn lịch sự trên môi trường số.',
+                  aiSearchKeywordHint: 'giao tiếp số văn minh',
+                },
+              ],
+            },
+          ],
+          notifications: [],
+          updatedAt: '2026-04-01T00:00:00.000Z',
+        },
+        storage,
+      );
+
+      // 1) Tablet 01 completes Q1 in Self-Paced mode BEFORE Live Presentation starts (earns 150 pts)
+      const t1Self = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'TEST-AI',
+            tabletNumber: 1,
+            groupName: 'Sao Xanh',
+            lessonId: 'lesson-9-2',
+            questionId: 'q1',
+            userAnswer: 'Thư mục theo chủ đề',
+            elapsedMs: 3000,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal(t1Self.ok, true);
+      assert.equal((t1Self.data as { alreadySubmitted: boolean }).alreadySubmitted, false);
+
+      // 2) Teacher starts a brand-new Live Presentation (`live-session-99`) for the same lesson
+      const token = await seedAuthenticatedTeacherToken(storage);
+      const startLive = await handleLocalApi(
+        '/api/live-session',
+        {
+          method: 'POST',
+          authToken: token,
+          body: JSON.stringify({
+            sessionId: 'live-session-99',
+            classId: 'TEST-AI',
+            lessonId: 'lesson-9-2',
+            phase: 'question',
+            currentQuestionIndex: 0,
+            totalQuestions: 2,
+            questionDurationSec: 30,
+            active: true,
+          }),
+        },
+        storage,
+      );
+      assert.equal(startLive.ok, true);
+
+      // GET /api/live-session MUST return 0 stale Self-Paced submissions so nobody is locked out!
+      const liveStateBefore = await handleLocalApi(
+        '/api/live-session?classId=TEST-AI',
+        { method: 'GET' },
+        storage,
+      );
+      assert.equal(
+        (liveStateBefore.data as { submissions: unknown[] }).submissions.length,
+        0,
+      );
+
+      // 3) Tablet 01 (who ALREADY did Q1 in Self-Paced!) answers Q1 on Live Presentation -> MUST SUCCEED (NOT LOCKED!)
+      const t1Live = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'TEST-AI',
+            tabletNumber: 1,
+            groupName: 'Sao Xanh',
+            lessonId: 'lesson-9-2',
+            questionId: 'q1',
+            userAnswer: 'Để lộn xộn',
+            elapsedMs: 4000,
+            lang: 'vi',
+            liveSessionId: 'live-session-99',
+          }),
+        },
+        storage,
+      );
+      assert.equal(t1Live.ok, true);
+      const t1LiveData = t1Live.data as {
+        alreadySubmitted: boolean;
+        submission: { id: string; isCorrect: boolean };
+        officialSubmission: unknown;
+        leaderboard: Array<{ tabletNumber: number; Score: number }>;
+      };
+      assert.equal(t1LiveData.alreadySubmitted, false);
+      assert.ok(t1LiveData.submission.id.startsWith('live--live-session-99--'));
+      assert.equal(t1LiveData.officialSubmission, null);
+      // Tablet 01's official Self-Paced score on main leaderboard remains 150 (NOT overwritten to 0 and NOT double-counted!)
+      assert.equal(t1LiveData.leaderboard.find((r) => r.tabletNumber === 1)?.Score, 150);
+
+      // Tablet 01 trying to answer Q1 a 2nd time in the SAME Live Presentation IS locked
+      const t1LiveDup = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'TEST-AI',
+            tabletNumber: 1,
+            groupName: 'Sao Xanh',
+            lessonId: 'lesson-9-2',
+            questionId: 'q1',
+            userAnswer: 'Thư mục theo chủ đề',
+            elapsedMs: 5000,
+            lang: 'vi',
+            liveSessionId: 'live-session-99',
+          }),
+        },
+        storage,
+      );
+      assert.equal((t1LiveDup.data as { alreadySubmitted: boolean }).alreadySubmitted, true);
+
+      // 4) Tablet 02 (who has NOT done Self-Paced yet!) answers Q1 on Live Presentation
+      const t2Live = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'TEST-AI',
+            tabletNumber: 2,
+            groupName: 'Tia Chớp',
+            lessonId: 'lesson-9-2',
+            questionId: 'q1',
+            userAnswer: 'Thư mục theo chủ đề',
+            elapsedMs: 2500,
+            lang: 'vi',
+            liveSessionId: 'live-session-99',
+          }),
+        },
+        storage,
+      );
+      assert.equal(t2Live.ok, true);
+      const t2LiveData = t2Live.data as {
+        alreadySubmitted: boolean;
+        officialSubmission: { id: string; totalPoints: number } | null;
+      };
+      assert.equal(t2LiveData.alreadySubmitted, false);
+      assert.ok(t2LiveData.officialSubmission);
+      assert.equal(t2LiveData.officialSubmission?.totalPoints, 150);
+
+      // 5) When Live Presentation ends and Tablet 02 returns to Self-Paced, Q1 is ALREADY in groupProgress!
+      const t2Boot = await handleLocalApi(
+        '/api/bootstrap?classId=TEST-AI&lang=vi&role=student&tabletNumber=2&groupId=M%C3%A1y-02%20%C2%B7%20Tia%20Ch%E1%BB%9Bp',
+        { method: 'GET' },
+        storage,
+      );
+      assert.equal(t2Boot.ok, true);
+      const t2BootData = t2Boot.data as {
+        groupProgress: Record<string, { answeredQuestionIds: string[]; totalPoints: number }>;
+      };
+      assert.deepEqual(t2BootData.groupProgress['lesson-9-2']?.answeredQuestionIds, ['q1']);
+      assert.equal(t2BootData.groupProgress['lesson-9-2']?.totalPoints, 150);
+
+      // Live session endpoint returns ONLY the 2 live-session submissions (Tablet 01 & Tablet 02)
+      const liveStateAfter = await handleLocalApi(
+        '/api/live-session?classId=TEST-AI',
+        { method: 'GET' },
+        storage,
+      );
+      assert.equal(
+        (liveStateAfter.data as { submissions: unknown[] }).submissions.length,
+        2,
+      );
+    },
+  );
+});
+
 
 
 

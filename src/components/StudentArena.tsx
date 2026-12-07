@@ -442,6 +442,20 @@ export function StudentArena({
           : ''
         : textAnswer;
   const isLastQuestion = questionIndex >= totalQ - 1;
+  const activeLessonProgress = groupProgress[activeLesson.id];
+  const activeLessonAnsweredSet = new Set(activeLessonProgress?.answeredQuestionIds ?? []);
+  const isAlreadyDoneCurrent = !feedback && activeLessonAnsweredSet.has(currentQuestion.id);
+
+  const findNextUnansweredIndex = (fromIdx: number): number => {
+    for (let i = fromIdx + 1; i < activeLesson.questions.length; i += 1) {
+      if (!activeLessonAnsweredSet.has(activeLesson.questions[i].id)) return i;
+    }
+    for (let i = 0; i < fromIdx; i += 1) {
+      if (!activeLessonAnsweredSet.has(activeLesson.questions[i].id)) return i;
+    }
+    return -1;
+  };
+  const nextUnansweredIdx = findNextUnansweredIndex(questionIndex);
 
   const handleCopyKeyword = async () => {
     try {
@@ -604,11 +618,16 @@ export function StudentArena({
   };
 
   const handleNext = () => {
+    if (nextUnansweredIdx >= 0) {
+      setQuestionIndex(nextUnansweredIdx);
+      return;
+    }
     if (isLastQuestion) {
       onSelectLesson(null);
       onGoToHonorBoard();
     } else {
-      setQuestionIndex((i) => i + 1);
+      onSelectLesson(null);
+      onGoToHonorBoard();
     }
   };
 
@@ -730,6 +749,39 @@ export function StudentArena({
             })()}
           </span>
         </div>
+        {/* Compact Question Progress Map (shows questions already credited from Self-Paced OR Live Presentation!) */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+          {activeLesson.questions.map((q, idx) => {
+            const done = activeLessonAnsweredSet.has(q.id);
+            const active = idx === questionIndex;
+            return (
+              <button
+                key={q.id}
+                type="button"
+                onClick={() => setQuestionIndex(idx)}
+                title={
+                  done
+                    ? lang === 'vi'
+                      ? `Câu ${idx + 1}: Đã hoàn thành & ghi nhận điểm`
+                      : `Q${idx + 1}: Completed`
+                    : lang === 'vi'
+                      ? `Câu ${idx + 1}: Chưa làm`
+                      : `Q${idx + 1}: Unanswered`
+                }
+                className={`h-7 min-w-[28px] px-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer inline-flex items-center justify-center gap-0.5 tabular-nums ${
+                  active
+                    ? 'bg-sky-600 text-white border-sky-700 ring-2 ring-sky-200'
+                    : done
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-sky-300'
+                }`}
+              >
+                {done && <Check className="w-3 h-3 shrink-0" />}
+                <span>{idx + 1}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Main Question Stage */}
@@ -742,6 +794,50 @@ export function StudentArena({
           {currentQuestion.questionText}
         </h2>
 
+        {isAlreadyDoneCurrent ? (
+          <div className="rounded-2xl border-2 border-emerald-200 bg-emerald-50/70 p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-extrabold text-emerald-950">
+                  {lang === 'vi'
+                    ? `Câu ${questionIndex + 1} đã hoàn thành & tự động ghi nhận điểm!`
+                    : `Question ${questionIndex + 1} Already Completed & Credited!`}
+                </h3>
+                <p className="text-sm text-emerald-900 leading-relaxed">
+                  {lang === 'vi'
+                    ? `Máy ${String(session.tabletNumber).padStart(2, '0')} đã trả lời câu này (trong phần Trình chiếu trực tiếp hoặc lượt làm trước). Em không cần làm lại câu này — hãy chuyển sang câu chưa làm tiếp theo nhé!`
+                    : `Tablet ${String(session.tabletNumber).padStart(2, '0')} already completed this question (during Live Presentation or earlier). No need to redo it!`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-emerald-200/80">
+              <span className="text-xs font-bold text-emerald-800 tabular-nums">
+                {lang === 'vi'
+                  ? `Tiến độ bài này: ${activeLessonAnsweredSet.size}/${totalQ} câu · ${activeLessonProgress?.totalPoints ?? 0} điểm`
+                  : `Lesson progress: ${activeLessonAnsweredSet.size}/${totalQ} · ${activeLessonProgress?.totalPoints ?? 0} pts`}
+              </span>
+              <button
+                type="button"
+                onClick={handleNext}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl cursor-pointer shadow-xs"
+              >
+                <span>
+                  {nextUnansweredIdx >= 0
+                    ? lang === 'vi'
+                      ? `Sang câu chưa làm tiếp theo (Câu ${nextUnansweredIdx + 1})`
+                      : `Next Unanswered (Q${nextUnansweredIdx + 1})`
+                    : copy.finishLeaderboardBtn}
+                </span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        ) : (
+        <>
         {/* AI Search Keyword Hint Card (Core EduBot Feature) */}
         <div className="bg-sky-50/70 border border-sky-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
@@ -1103,12 +1199,20 @@ export function StudentArena({
                 className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-xl cursor-pointer"
               >
                 <span>
-                  {isLastQuestion ? copy.finishLeaderboardBtn : copy.nextQuestionBtn}
+                  {nextUnansweredIdx < 0
+                    ? copy.finishLeaderboardBtn
+                    : nextUnansweredIdx !== questionIndex + 1
+                      ? lang === 'vi'
+                        ? `Sang câu chưa làm (Câu ${nextUnansweredIdx + 1})`
+                        : `Skip to Unanswered (Q${nextUnansweredIdx + 1})`
+                      : copy.nextQuestionBtn}
                 </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>
           </div>
+        )}
+        </>
         )}
       </div>
     </section>

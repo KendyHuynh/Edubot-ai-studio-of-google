@@ -1,7 +1,13 @@
 import { COMPETENCIES_24, COMPETENCY_DOMAINS } from './competencies';
 import {
+  getUnlockedAvatarIds,
+  normalizeAvatar3DConfig,
+} from './avatar3dCatalog';
+import {
   AssessmentLevel,
   CompetencyMasteryRecord,
+  EarnedLevelBadge,
+  LearnerAvatar3DConfig,
   LearnerProfile,
 } from './types';
 
@@ -543,7 +549,7 @@ export function getNextLevelRoadmap(profile: LearnerProfile): NextLevelRoadmap {
 // ---------- Zero-Rules-Breakage Firestore Wire Serialization ----------
 
 export interface PackedProgressionMeta {
-  v: 2;
+  v: 2 | 3;
   trueLevel: AssessmentLevel;
   streakDays: number;
   bestStreakDays: number;
@@ -552,19 +558,37 @@ export interface PackedProgressionMeta {
   dailyChallengeCompletedDates: string[];
   dailyXpDate: string;
   dailyXpEarned: number;
+  earnedLevelBadges?: EarnedLevelBadge[];
+  avatarConfig?: LearnerAvatar3DConfig;
+  unlockedAvatarIds?: string[];
+  avatarPointsSpent?: number;
 }
 
 /**
- * Packs streak / daily challenge / L5-L6 progression fields into the unconstrained
- * `masteryByCompetency.__progression` map slot so live Firestore rules (which enforce
- * strict top-level keys & `currentLevel <= 4`) accept 100% of writes with zero rule changes!
+ * Packs streak / daily challenge / L5-L6 progression / auto level badges / 3D avatar fields
+ * into the unconstrained `masteryByCompetency.__progression` map slot so live Firestore rules
+ * (which enforce strict top-level keys & `currentLevel <= 4`) accept 100% of writes with zero rule changes!
  */
 export function packProgressionIntoMastery(
   profile: LearnerProfile,
   cleanMastery: Record<string, CompetencyMasteryRecord>,
 ): Record<string, unknown> {
+  const cleanBadges: EarnedLevelBadge[] = [];
+  const seenLevels = new Set<number>();
+  for (const b of profile.earnedLevelBadges ?? []) {
+    const lvl = Math.round(Number(b?.level) || 0);
+    if (lvl >= 1 && lvl <= 6 && !seenLevels.has(lvl)) {
+      seenLevels.add(lvl);
+      cleanBadges.push({
+        level: lvl as AssessmentLevel,
+        earnedAt: String(b.earnedAt || profile.updatedAt || new Date().toISOString()).slice(0, 64),
+      });
+    }
+  }
+  cleanBadges.sort((a, b) => a.level - b.level);
+
   const meta: PackedProgressionMeta = {
-    v: 2,
+    v: 3,
     trueLevel: Math.max(1, Math.min(6, Math.round(profile.currentLevel || 1))) as AssessmentLevel,
     streakDays: Math.max(0, Math.min(3650, Math.round(profile.streakDays ?? 0))),
     bestStreakDays: Math.max(0, Math.min(3650, Math.round(profile.bestStreakDays ?? 0))),
@@ -578,6 +602,10 @@ export function packProgressionIntoMastery(
       .slice(-30),
     dailyXpDate: String(profile.dailyXpDate || '').slice(0, 16),
     dailyXpEarned: Math.max(0, Math.min(100000, Math.round(profile.dailyXpEarned ?? 0))),
+    earnedLevelBadges: cleanBadges,
+    avatarConfig: normalizeAvatar3DConfig(profile.avatarConfig),
+    unlockedAvatarIds: getUnlockedAvatarIds(profile).slice(0, 60),
+    avatarPointsSpent: Math.max(0, Math.min(1000000, Math.round(profile.avatarPointsSpent ?? 0))),
   };
   return {
     ...cleanMastery,
@@ -593,6 +621,34 @@ export function unpackProgressionFromRawMastery(
   if (!rawMeta || typeof rawMeta !== 'object') return {};
   const m = rawMeta as Record<string, unknown>;
   const rawTrueLvl = Math.round(Number(m.trueLevel) || 0);
+
+  const parsedBadges: EarnedLevelBadge[] = [];
+  const seenLevels = new Set<number>();
+  if (Array.isArray(m.earnedLevelBadges)) {
+    for (const item of m.earnedLevelBadges) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const lvl = Math.round(Number(obj.level) || 0);
+      if (lvl >= 1 && lvl <= 6 && !seenLevels.has(lvl)) {
+        seenLevels.add(lvl);
+        parsedBadges.push({
+          level: lvl as AssessmentLevel,
+          earnedAt: typeof obj.earnedAt === 'string' ? obj.earnedAt.slice(0, 64) : '',
+        });
+      }
+    }
+  }
+  parsedBadges.sort((a, b) => a.level - b.level);
+
+  const parsedAvatarConfig =
+    m.avatarConfig && typeof m.avatarConfig === 'object'
+      ? normalizeAvatar3DConfig(m.avatarConfig as Partial<LearnerAvatar3DConfig>)
+      : undefined;
+
+  const parsedUnlockedIds = Array.isArray(m.unlockedAvatarIds)
+    ? m.unlockedAvatarIds.map((id) => String(id).trim()).filter(Boolean).slice(0, 60)
+    : undefined;
+
   return {
     trueLevel:
       rawTrueLvl >= 1 && rawTrueLvl <= 6 ? (rawTrueLvl as AssessmentLevel) : undefined,
@@ -608,5 +664,9 @@ export function unpackProgressionFromRawMastery(
       : [],
     dailyXpDate: typeof m.dailyXpDate === 'string' ? m.dailyXpDate.slice(0, 16) : '',
     dailyXpEarned: Math.max(0, Math.round(Number(m.dailyXpEarned) || 0)),
+    earnedLevelBadges: parsedBadges,
+    avatarConfig: parsedAvatarConfig,
+    unlockedAvatarIds: parsedUnlockedIds,
+    avatarPointsSpent: Math.max(0, Math.round(Number(m.avatarPointsSpent) || 0)),
   };
 }

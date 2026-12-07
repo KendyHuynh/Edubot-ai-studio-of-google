@@ -19,7 +19,11 @@ import { TeacherPinGate } from './components/TeacherPinGate';
 import { TeacherStudio } from './components/TeacherStudio';
 import { ActiveTab, TopNav } from './components/TopNav';
 import { getCopy } from './shared/i18n';
-import { getLiveSessionDocId } from './shared/liveSession';
+import {
+  filterSubmissionsForLiveSession,
+  getLiveSessionDocId,
+  isLiveSessionScopedSubmission,
+} from './shared/liveSession';
 import {
   buildCompetencyMatrix,
   buildDomainChampions,
@@ -411,13 +415,14 @@ export default function App() {
         ...(teacherShareCode ? [teacherShareCode] : []),
         DEFAULT_PUBLIC_WORKSPACE_ID,
         LEGACY_FALLBACK_WORKSPACE_ID,
-        ...(activeClassId ? [getLiveSessionDocId(activeClassId)] : []),
       ]),
     );
     const unsub = subscribeLivePublicSubmissions(wsSources, (rows) => {
       if (cancelled || rows.length === 0) return;
-      cloudSubsRef.current = rows;
-      const mergedAll = applyPublicSubmissionsToLocalStore(rows);
+      const officialRows = rows.filter((s) => !isLiveSessionScopedSubmission(s));
+      if (officialRows.length === 0) return;
+      cloudSubsRef.current = officialRows;
+      const mergedAll = applyPublicSubmissionsToLocalStore(officialRows);
       setSubmissions(mergedAll);
       recomputeScoreViewsFromSubs(mergedAll, activeClassId, lessonsRef.current);
     });
@@ -669,8 +674,14 @@ export default function App() {
         );
         if (cancelled || !res.ok || !res.data) return;
         applyPollSnapshot(res.data.session ?? null, res.data.lesson ?? null);
-        if (Array.isArray(res.data.submissions) && res.data.submissions.length > 0) {
-          setLiveSubmissions((prev) => mergeLatestSubmissions(prev, res.data.submissions ?? []));
+        if (Array.isArray(res.data.submissions) && res.data.submissions.length > 0 && res.data.session?.sessionId) {
+          const scoped = filterSubmissionsForLiveSession(
+            res.data.submissions,
+            res.data.session.sessionId,
+          );
+          if (scoped.length > 0) {
+            setLiveSubmissions((prev) => mergeLatestSubmissions(prev, scoped));
+          }
         }
       } catch {
         // Non-fatal
@@ -688,34 +699,38 @@ export default function App() {
     };
   }, [isOfflineEffective, lang, portal, session?.classId]);
 
-  // Real-time submissions stream while a Live Classroom Session is active (for instant per-question ranks)
+  // Real-time submissions stream strictly scoped to THIS Live Presentation sessionId
   useEffect(() => {
     if (portal !== 'student' || !session?.classId || !liveSession?.active || isOfflineEffective) {
       return;
     }
-    const wsSources = Array.from(
-      new Set([
-        getLiveSessionDocId(session.classId),
-        ...(liveSession.workspaceId ? [liveSession.workspaceId] : []),
-        ...(workspaceCode ? [workspaceCode] : []),
-        DEFAULT_PUBLIC_WORKSPACE_ID,
-        LEGACY_FALLBACK_WORKSPACE_ID,
-      ]),
-    );
+    const activeSessionId = liveSession.sessionId;
+    setLiveSubmissions((prev) => filterSubmissionsForLiveSession(prev, activeSessionId));
+    const wsSources = [getLiveSessionDocId(session.classId)];
     const unsub = subscribeLivePublicSubmissions(wsSources, (rows) => {
-      const relevant = rows.filter((s) => s.lessonId === liveSession.lessonId);
-      setLiveSubmissions((prev) => mergeLatestSubmissions(prev, relevant));
+      const relevant = filterSubmissionsForLiveSession(rows, activeSessionId).filter(
+        (s) => s.lessonId === liveSession.lessonId,
+      );
+      if (relevant.length > 0) {
+        setLiveSubmissions((prev) => mergeLatestSubmissions(prev, relevant));
+      }
     });
     return () => unsub();
   }, [
     isOfflineEffective,
     liveSession?.active,
     liveSession?.lessonId,
-    liveSession?.workspaceId,
+    liveSession?.sessionId,
     portal,
     session?.classId,
-    workspaceCode,
   ]);
+
+  // Whenever Live Presentation ends or is dismissed, immediately refresh groupProgress so Self-Paced skips already-completed questions!
+  useEffect(() => {
+    if (portal === 'student' && session?.classId && (!liveSession?.active || Boolean(dismissedLiveSessionId))) {
+      void fetchBootstrap(true);
+    }
+  }, [dismissedLiveSessionId, fetchBootstrap, liveSession?.active, portal, session?.classId]);
 
   // If a brand-new Live Session starts (different sessionId), clear any earlier dismissal automatically
   useEffect(() => {
@@ -1110,7 +1125,27 @@ export default function App() {
                 onRefreshLessons={() => fetchBootstrap(true)}
                 isOfflineEffective={isOfflineEffective}
                 onOnlineSubmission={(sub) => {
-                  setLiveSubmissions((prev) => mergeLatestSubmissions(prev, [sub]));
+                  if (isLiveSessionScopedSubmission(sub)) {
+                    setLiveSubmissions((prev) => mergeLatestSubmissions(prev, [sub]));
+                  }
+                  setGroupProgress((prev) => {
+                    const entry = prev[sub.lessonId] ?? {
+                      answeredQuestionIds: [],
+                      correctCount: 0,
+                      totalPoints: 0,
+                    };
+                    if (entry.answeredQuestionIds.includes(sub.questionId)) {
+                      return prev;
+                    }
+                    return {
+                      ...prev,
+                      [sub.lessonId]: {
+                        answeredQuestionIds: [...entry.answeredQuestionIds, sub.questionId],
+                        correctCount: entry.correctCount + (sub.isCorrect ? 1 : 0),
+                        totalPoints: entry.totalPoints + sub.totalPoints,
+                      },
+                    };
+                  });
                   fetchBootstrap(true);
                 }}
                 onQueueOffline={handleQueueOffline}

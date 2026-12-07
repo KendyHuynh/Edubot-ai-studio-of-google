@@ -33,6 +33,7 @@ import {
   decodeLiveSessionFromPublicDoc,
   encodeLiveSessionForPublicDoc,
   getLiveSessionDocId,
+  isLiveSessionScopedSubmission,
 } from '../shared/liveSession';
 import {
   computeOverallLevel,
@@ -43,6 +44,11 @@ import {
   packProgressionIntoMastery,
   unpackProgressionFromRawMastery,
 } from '../shared/assessmentProgression';
+import {
+  computeEarnedLevelBadges,
+  getUnlockedAvatarIds,
+  resolveProfileAvatar3D,
+} from '../shared/avatar3dCatalog';
 import {
   hasStrippedAnswers,
   recoverMissingCorrectAnswers,
@@ -641,6 +647,7 @@ export async function fetchTeacherCloudData(ownerUid: string): Promise<{
         );
         for (const d of pubSnap.docs) {
           const data = d.data();
+          if (isLiveSessionScopedSubmission({ id: String(data.id ?? '') })) continue;
           publicSubmissions.push({
             id: String(data.id),
             classId: String(data.classId),
@@ -1039,11 +1046,27 @@ function parseLearnerDoc(id: string, d: Record<string, unknown>): LearnerProfile
     computedLevel,
   ) as LearnerProfile['currentLevel'];
 
+  const updatedAtIso = normalizeTimestampToIso(d.updatedAt);
+  const lastActiveAtIso = String(d.lastActiveAt ?? updatedAtIso);
+  const badgeEval = computeEarnedLevelBadges(
+    {
+      currentLevel: resolvedLevel,
+      totalExercisesDone,
+      earnedLevelBadges: unpacked.earnedLevelBadges,
+    },
+    lastActiveAtIso,
+  );
+  const rawPhotoUrl = d.photoUrl ? String(d.photoUrl) : undefined;
+  const resolvedAvatar = resolveProfileAvatar3D({
+    avatarConfig: unpacked.avatarConfig,
+    photoUrl: rawPhotoUrl,
+  });
+
   return {
     uid: String(d.uid ?? id),
     authType: d.authType === 'guest' ? 'guest' : 'google',
     email: d.email ? String(d.email) : undefined,
-    photoUrl: d.photoUrl ? String(d.photoUrl) : undefined,
+    photoUrl: rawPhotoUrl,
     fullName: String(d.fullName ?? ''),
     className: String(d.className ?? ''),
     schoolName: String(d.schoolName ?? ''),
@@ -1064,9 +1087,13 @@ function parseLearnerDoc(id: string, d: Record<string, unknown>): LearnerProfile
     dailyChallengeCompletedDates: unpacked.dailyChallengeCompletedDates ?? [],
     dailyXpDate: unpacked.dailyXpDate || undefined,
     dailyXpEarned: unpacked.dailyXpEarned ?? 0,
+    earnedLevelBadges: badgeEval.badges,
+    avatarConfig: resolvedAvatar,
+    unlockedAvatarIds: getUnlockedAvatarIds({ unlockedAvatarIds: unpacked.unlockedAvatarIds }),
+    avatarPointsSpent: Math.min(totalXp, Math.max(0, unpacked.avatarPointsSpent ?? 0)),
     createdAt: normalizeTimestampToIso(d.createdAt),
-    updatedAt: normalizeTimestampToIso(d.updatedAt),
-    lastActiveAt: String(d.lastActiveAt ?? normalizeTimestampToIso(d.updatedAt)),
+    updatedAt: updatedAtIso,
+    lastActiveAt: lastActiveAtIso,
   };
 }
 
@@ -1145,12 +1172,15 @@ export async function savePublicLearnerHonorToFirestore(
     const accuracyPercent =
       totalDone > 0 ? Math.min(100, Math.round((totalCorrect / totalDone) * 100)) : 0;
     const prestige = computePrestigeAndBadges({ ...profile, masteryByCompetency: cleanMastery });
+    const levelBadges = computeEarnedLevelBadges(profile, profile.lastActiveAt || profile.updatedAt);
     const autoBadge =
-      profile.currentLevel >= 5 || prestige.stars > 0
-        ? `Cấp ${profile.currentLevel}${prestige.stars > 0 ? ` · ${'★'.repeat(prestige.stars)}` : ''}${
-            (profile.streakDays ?? 0) >= 2 ? ` · Chuỗi ${profile.streakDays} ngày` : ''
-          }`
-        : '';
+      levelBadges.highestBadge
+        ? `${levelBadges.highestBadge.titleVi}${
+            prestige.stars > 0 ? ` · ${'★'.repeat(prestige.stars)}` : ''
+          }${(profile.streakDays ?? 0) >= 2 ? ` · Chuỗi ${profile.streakDays} ngày` : ''}`
+        : profile.currentLevel >= 5 || prestige.stars > 0
+          ? `Cấp ${profile.currentLevel}${prestige.stars > 0 ? ` · ${'★'.repeat(prestige.stars)}` : ''}`
+          : '';
     const resolvedBadgeTitle = (latestBadgeTitle?.trim() || autoBadge).slice(0, 140);
 
     // Publicly readable honor summary (NO email or photoUrl PII!)

@@ -40,10 +40,12 @@ import {
   Language,
   UiMode,
 } from '../shared/types';
+import type { LevelMilestoneBadgeSpec } from '../shared/avatar3dCatalog';
 
 export interface SessionSaveOutcome {
   cloudSaved: boolean;
   error?: string;
+  newlyEarnedLevelBadges?: LevelMilestoneBadgeSpec[];
 }
 
 interface SelfAssessmentRunnerProps {
@@ -423,6 +425,44 @@ export function SelfAssessmentRunner({
                   </span>
                 );
               })}
+            </div>
+          </div>
+        )}
+
+        {saveOutcome?.newlyEarnedLevelBadges && saveOutcome.newlyEarnedLevelBadges.length > 0 && (
+          <div className="rounded-2xl border-2 border-amber-300 bg-gradient-to-r from-amber-50 via-yellow-50 to-orange-50 p-4 space-y-2.5 shadow-xs">
+            <div className="flex items-center gap-2 text-amber-900">
+              <Award className="w-5 h-5 text-amber-600 shrink-0" />
+              <p className="text-sm font-extrabold">
+                {lang === 'vi'
+                  ? '🎉 Hệ thống tự động phát Huy hiệu Cấp độ mới cho em!'
+                  : '🎉 New Automatic Level Milestone Badge Awarded!'}
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {saveOutcome.newlyEarnedLevelBadges.map((b) => (
+                <div
+                  key={b.id}
+                  className="bg-white border border-amber-200 rounded-xl p-3 flex items-center gap-3"
+                >
+                  <div
+                    className="w-10 h-10 rounded-xl flex items-center justify-center text-white font-black text-xs shrink-0 shadow-xs"
+                    style={{
+                      background: `linear-gradient(135deg, ${b.accentHex}, ${b.secondaryHex})`,
+                    }}
+                  >
+                    {b.code}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-extrabold text-slate-900 truncate">
+                      {lang === 'vi' ? b.titleVi : b.titleEn}
+                    </p>
+                    <p className="text-[11px] text-slate-600 truncate">
+                      {lang === 'vi' ? b.subtitleVi : b.subtitleEn}
+                    </p>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}

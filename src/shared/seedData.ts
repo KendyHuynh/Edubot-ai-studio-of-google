@@ -55,6 +55,7 @@ export interface StoreData {
   assessmentAttempts?: AssessmentSessionAttempt[];
   teacherAwards?: TeacherAward[];
   liveSessions?: Record<string, LiveQuizSession>;
+  liveSessionSubmissions?: Record<string, AnswerSubmission[]>;
   tenGroupArenas?: Record<string, TenGroupArenaStoreRecord>;
   syncMeta?: SyncLedgerMeta;
 }

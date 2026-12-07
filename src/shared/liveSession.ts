@@ -33,6 +33,62 @@ export function getLiveSessionDocId(classId: string): string {
   return `LIVE-${safeClass}`;
 }
 
+export const LIVE_SESSION_SUB_PREFIX = 'live--';
+
+function cleanLiveToken(raw: string, maxLen: number): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return (cleaned || 'x').slice(0, maxLen);
+}
+
+/**
+ * Builds a deterministic, Firestore-safe submission ID scoped strictly to one Live Presentation
+ * `sessionId` so students who completed the lesson earlier in Self-Paced mode are NEVER locked out
+ * during a Live Presentation, and live standings reflect ONLY the active Live Presentation!
+ */
+export function buildLiveSessionSubmissionId(
+  sessionId: string,
+  tabletNumber: number,
+  questionId: string,
+): string {
+  const cleanSess = cleanLiveToken(sessionId, 44);
+  const padTab = String(Math.max(1, Math.min(10, Math.round(Number(tabletNumber) || 1)))).padStart(
+    2,
+    '0',
+  );
+  const cleanQ = cleanLiveToken(questionId, 48);
+  return `${LIVE_SESSION_SUB_PREFIX}${cleanSess}--t${padTab}--${cleanQ}`.slice(0, 128);
+}
+
+export function isLiveSessionScopedSubmission(
+  sub: Pick<AnswerSubmission, 'id'> | null | undefined,
+): boolean {
+  return Boolean(sub?.id && String(sub.id).startsWith(LIVE_SESSION_SUB_PREFIX));
+}
+
+export function isSubmissionForLiveSession(
+  sub: Pick<AnswerSubmission, 'id'> | null | undefined,
+  sessionId: string | null | undefined,
+): boolean {
+  if (!sub?.id || !sessionId) return false;
+  const prefix = `${LIVE_SESSION_SUB_PREFIX}${cleanLiveToken(sessionId, 44)}--`;
+  return String(sub.id).startsWith(prefix);
+}
+
+/**
+ * Filters a list of submissions down to ONLY those recorded inside the specified Live Presentation
+ * sessionId — completely isolating Live Presentation from earlier Self-Paced or older live rounds.
+ */
+export function filterSubmissionsForLiveSession(
+  submissions: AnswerSubmission[],
+  sessionId: string | null | undefined,
+): AnswerSubmission[] {
+  if (!sessionId) return [];
+  return submissions.filter((s) => isSubmissionForLiveSession(s, sessionId));
+}
+
 /**
  * Normalizes a class code for case/accent-insensitive comparison.
  */

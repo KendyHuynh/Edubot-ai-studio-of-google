@@ -43,6 +43,7 @@ import {
   UiMode,
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
+import { classroomMusic } from '../utils/classroomMusicEngine';
 import {
   enqueueArenaOfflineAnswer,
   loadArenaOfflineQueue,
@@ -346,6 +347,7 @@ export function TenGroupArenaStudentView({
         Number.isFinite(parsedStart) && Math.abs(now - parsedStart) <= 5000
           ? parsedStart
           : now;
+      classroomMusic.playQuestionAppearCue(true);
     }
     const tick = () => {
       const elapsedSec = Math.max(0, (Date.now() - effectiveQuestionStartMsRef.current) / 1000);

@@ -13,7 +13,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { getCompetencyById } from '../shared/competencies';
-import { buildLiveCumulativeStandings, getLiveSessionDocId } from '../shared/liveSession';
+import {
+  buildLiveCumulativeStandings,
+  filterSubmissionsForLiveSession,
+  getLiveSessionDocId,
+} from '../shared/liveSession';
 import { formatTrueFalseMultiAnswer, getTabletSlotKey } from '../shared/scoring';
 import {
   AnswerSubmission,
@@ -24,6 +28,7 @@ import {
   SessionIdentity,
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
+import { classroomMusic } from '../utils/classroomMusicEngine';
 
 interface LiveStudentViewProps {
   liveSession: LiveQuizSession;
@@ -104,11 +109,15 @@ export function LiveStudentView({
         Number.isFinite(parsedStart) && Math.abs(now - parsedStart) <= 5000
           ? parsedStart
           : now;
+      if (liveSession.phase === 'question') {
+        classroomMusic.playQuestionAppearCue(true);
+      }
     }
   }, [
     currentQuestion?.id,
     currentQuestion?.options?.length,
     currentQuestion?.type,
+    liveSession.phase,
     liveSession.sessionId,
     liveSession.currentQuestionIndex,
     liveSession.questionStartedAt,
@@ -142,20 +151,31 @@ export function LiveStudentView({
     liveSession.questionStartedAt,
   ]);
 
+  // Clear locally cached live results whenever a brand-new Live Presentation session starts
+  useEffect(() => {
+    setLocalResultsByQ({});
+  }, [liveSession.sessionId]);
+
   const myTabletSlot = getTabletSlotKey(session.tabletNumber, session.groupId);
+
+  // Strictly scope to THIS live presentation sessionId so prior Self-Paced answers NEVER lock out the student!
+  const sessionLiveSubs = useMemo(
+    () => filterSubmissionsForLiveSession(liveSubmissions, liveSession.sessionId),
+    [liveSession.sessionId, liveSubmissions],
+  );
 
   // Merge cloud/server submissions with any locally recorded submission for this tablet slot
   const myCurrentCloudSub = useMemo(() => {
     if (!currentQuestion) return null;
     return (
-      liveSubmissions.find(
+      sessionLiveSubs.find(
         (s) =>
           getTabletSlotKey(s.tabletNumber, s.groupId) === myTabletSlot &&
           s.lessonId === liveSession.lessonId &&
           s.questionId === currentQuestion.id,
       ) ?? null
     );
-  }, [currentQuestion, liveSession.lessonId, liveSubmissions, myTabletSlot]);
+  }, [currentQuestion, liveSession.lessonId, myTabletSlot, sessionLiveSubs]);
 
   const myCurrentResult: RecordedQuestionResult | null = useMemo(() => {
     if (!currentQuestion) return null;
@@ -177,13 +197,13 @@ export function LiveStudentView({
     () =>
       buildLiveCumulativeStandings(
         lesson,
-        liveSubmissions,
+        sessionLiveSubs,
         session.classId,
         liveSession.phase === 'finished'
           ? Math.max(0, (lesson?.questions.length ?? 1) - 1)
           : liveSession.currentQuestionIndex,
       ),
-    [lesson, liveSession.currentQuestionIndex, liveSession.phase, liveSubmissions, session.classId],
+    [lesson, liveSession.currentQuestionIndex, liveSession.phase, session.classId, sessionLiveSubs],
   );
 
   const myStanding = useMemo(
@@ -242,6 +262,7 @@ export function LiveStudentView({
         userAnswer: clean,
         elapsedMs,
         lang,
+        liveSessionId: liveSession.sessionId,
         liveSessionDocId: getLiveSessionDocId(session.classId),
         liveWorkspaceId: liveSession.workspaceId,
       });

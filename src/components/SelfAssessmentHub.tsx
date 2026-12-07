@@ -71,8 +71,17 @@ import {
   waitForAuthReady,
 } from '../utils/googleDrive';
 import { AuthErrorBanner } from './AuthErrorBanner';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
+import { Avatar3DStudioModal } from './Avatar3DStudioModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { SelfAssessmentRunner, SessionSaveOutcome } from './SelfAssessmentRunner';
+import {
+  computeEarnedLevelBadges,
+  encodeAvatar3DPhotoMarker,
+  LevelMilestoneBadgeSpec,
+  parseAvatar3DPhotoMarker,
+  resolveProfileAvatar3D,
+} from '../shared/avatar3dCatalog';
 
 interface SelfAssessmentHubProps {
   classes: ClassRoom[];
@@ -123,6 +132,9 @@ export function SelfAssessmentHub({
   const [formGradeBand, setFormGradeBand] = useState<LearnerGradeBand>('primary');
   const [savingProfile, setSavingProfile] = useState(false);
   const [formError, setFormError] = useState('');
+  const [avatarStudioOpen, setAvatarStudioOpen] = useState(false);
+  const [savingAvatar, setSavingAvatar] = useState(false);
+  const [recentNewBadges, setRecentNewBadges] = useState<LevelMilestoneBadgeSpec[]>([]);
 
   // Active exercise runner state
   const [activeRun, setActiveRun] = useState<ActiveSessionConfig | null>(null);
@@ -489,13 +501,32 @@ export function SelfAssessmentHub({
       return { cloudSaved: false, error: errMsg };
     }
 
-    const updatedProfile = res.data.profile;
+    const prevEarnedLevels = new Set(
+      computeEarnedLevelBadges(profile ?? { currentLevel: 1, totalExercisesDone: 0 }).badges.map(
+        (b) => b.level,
+      ),
+    );
+    const updatedBadgesEval = computeEarnedLevelBadges(res.data.profile);
+    const newlyEarnedLevelBadges = updatedBadgesEval.badges
+      .filter((b) => !prevEarnedLevels.has(b.level))
+      .map((b) =>
+        computeEarnedLevelBadges({ currentLevel: b.level, totalExercisesDone: 1 }).highestBadge,
+      )
+      .filter((spec): spec is LevelMilestoneBadgeSpec => Boolean(spec));
+
+    const updatedProfile: LearnerProfile = {
+      ...res.data.profile,
+      earnedLevelBadges: updatedBadgesEval.badges,
+    };
     const nextAwards =
       res.data.awards && res.data.awards.length > awards.length
         ? res.data.awards
         : awards;
 
     setProfile(updatedProfile);
+    if (newlyEarnedLevelBadges.length > 0) {
+      setRecentNewBadges(newlyEarnedLevelBadges);
+    }
     if (res.data.attempt) {
       setAttempts((prev) =>
         [res.data.attempt!, ...prev.filter((a) => a.id !== res.data.attempt!.id)].slice(0, 40),
@@ -527,7 +558,61 @@ export function SelfAssessmentHub({
     return {
       cloudSaved: cloudRes.ok,
       error: cloudRes.error,
+      newlyEarnedLevelBadges,
     };
+  };
+
+  const handlePersistAvatarProfile = async (nextProfile: LearnerProfile) => {
+    const resolvedCfg = resolveProfileAvatar3D(nextProfile);
+    const prepared: LearnerProfile = {
+      ...nextProfile,
+      avatarConfig: resolvedCfg,
+      photoUrl: resolvedCfg.useAsProfileAvatar
+        ? encodeAvatar3DPhotoMarker(resolvedCfg)
+        : googleUser?.photoURL || undefined,
+      updatedAt: new Date().toISOString(),
+    };
+
+    setProfile(prepared);
+    if (!googleUser || !googleUser.emailVerified) return;
+
+    setSavingAvatar(true);
+    setCloudSyncState({ status: 'syncing' });
+    try {
+      const idToken = await googleUser.getIdToken().catch(() => undefined);
+      if (idToken) {
+        await apiRequestJson(
+          '/api/learners/hydrate',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              idToken,
+              profile: prepared,
+              attempts: [],
+              awards: [],
+            }),
+          },
+          lang,
+        ).catch(() => null);
+      }
+
+      const cloudRes = await saveLearnerProfileToFirestore(prepared, {
+        awardsCount: awards.length,
+        latestBadgeTitle: awards[0]?.badgeTitle,
+      });
+      setCloudSyncState(
+        cloudRes.ok
+          ? { status: 'synced', savedAt: cloudRes.savedAt }
+          : {
+              status: 'error',
+              error: cloudRes.error,
+              permissionDenied: cloudRes.permissionDenied,
+            },
+      );
+    } finally {
+      setSavingAvatar(false);
+    }
   };
 
   const mastery = profile?.masteryByCompetency ?? {};
@@ -935,25 +1020,82 @@ export function SelfAssessmentHub({
     profile.totalExercisesDone > 0
       ? Math.round((profile.totalCorrect / profile.totalExercisesDone) * 100)
       : 0;
+  const resolvedAvatar = resolveProfileAvatar3D(profile);
+  const externalPhotoUrl =
+    profile.photoUrl && !parseAvatar3DPhotoMarker(profile.photoUrl)
+      ? profile.photoUrl
+      : googleUser?.photoURL || undefined;
+  const levelBadgesEval = computeEarnedLevelBadges(profile);
 
   return (
     <section className="max-w-7xl mx-auto space-y-6">
+      {/* Celebratory Auto-Issued Level Badge Toast Banner */}
+      {recentNewBadges.length > 0 && (
+        <div className="rounded-2xl border-2 border-amber-300 bg-gradient-to-r from-amber-50 via-yellow-50 to-orange-50 p-4 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-2xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <Award className="w-6 h-6" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-extrabold uppercase tracking-wide text-amber-800">
+                {lang === 'vi'
+                  ? '🎉 Hệ thống tự động phát Huy hiệu Cấp độ mới!'
+                  : '🎉 New Automatic Level Milestone Badge Issued!'}
+              </p>
+              <p className="text-sm font-extrabold text-slate-900">
+                {recentNewBadges
+                  .map((b) => (lang === 'vi' ? b.titleVi : b.titleEn))
+                  .join(' · ')}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRecentNewBadges([])}
+            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-white border border-amber-200 text-amber-900 hover:bg-amber-100 cursor-pointer"
+          >
+            {lang === 'vi' ? 'Tuyệt vời!' : 'Awesome!'}
+          </button>
+        </div>
+      )}
+
       {/* Top Personal Identity & Progress Strip */}
       <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex items-center gap-4 min-w-0">
-            {profile.photoUrl ? (
-              <img
-                src={profile.photoUrl}
-                alt={profile.fullName}
-                referrerPolicy="no-referrer"
-                className="w-14 h-14 rounded-2xl border border-slate-200 object-cover shrink-0"
-              />
-            ) : (
-              <div className="w-14 h-14 rounded-2xl bg-sky-100 border border-sky-200 text-sky-700 flex items-center justify-center shrink-0">
-                <UserCircle2 className="w-8 h-8" />
-              </div>
-            )}
+            <button
+              type="button"
+              onClick={() => setAvatarStudioOpen(true)}
+              title={
+                lang === 'vi'
+                  ? 'Bấm để tùy biến Nhân vật 3D & đổi trang phục XP'
+                  : 'Click to customize your 3D Character & XP outfits'
+              }
+              className="relative group shrink-0 cursor-pointer"
+            >
+              {resolvedAvatar.useAsProfileAvatar ? (
+                <Avatar3DRenderer
+                  config={resolvedAvatar}
+                  size="md"
+                  interactive
+                  label={profile.fullName}
+                />
+              ) : externalPhotoUrl ? (
+                <img
+                  src={externalPhotoUrl}
+                  alt={profile.fullName}
+                  referrerPolicy="no-referrer"
+                  className="w-16 h-16 rounded-2xl border border-slate-200 object-cover"
+                />
+              ) : (
+                <div className="w-16 h-16 rounded-2xl bg-sky-100 border border-sky-200 text-sky-700 flex items-center justify-center">
+                  <UserCircle2 className="w-9 h-9" />
+                </div>
+              )}
+              <span className="absolute -bottom-1.5 -right-1.5 px-1.5 py-0.5 rounded-lg bg-indigo-600 text-white text-[9px] font-extrabold shadow-xs group-hover:bg-indigo-700">
+                3D
+              </span>
+            </button>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-xl sm:text-2xl font-bold text-slate-900 truncate">
@@ -964,6 +1106,18 @@ export function SelfAssessmentHub({
                 >
                   {lang === 'vi' ? currentLevelMeta.nameVi : currentLevelMeta.nameEn}
                 </span>
+                {levelBadgesEval.highestBadge && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border ${levelBadgesEval.highestBadge.badgeClass}`}
+                  >
+                    <Award className="w-3 h-3" />
+                    <span>
+                      {lang === 'vi'
+                        ? levelBadgesEval.highestBadge.titleVi
+                        : levelBadgesEval.highestBadge.titleEn}
+                    </span>
+                  </span>
+                )}
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                   <ShieldCheck className="w-3 h-3" />
                   <span>Gmail</span>
@@ -991,6 +1145,14 @@ export function SelfAssessmentHub({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAvatarStudioOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-extrabold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-2xs cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{lang === 'vi' ? 'Tủ đồ Nhân vật 3D' : '3D Avatar Studio'}</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -1281,6 +1443,7 @@ export function SelfAssessmentHub({
             profile={profile}
             unlockSummary={expansionSummary}
             lang={lang}
+            onOpenAvatarStudio={() => setAvatarStudioOpen(true)}
             onStartDailyChallenge={() =>
               setActiveRun({
                 title:
@@ -1804,6 +1967,15 @@ export function SelfAssessmentHub({
             ))}
           </div>
         </div>
+      )}
+      {avatarStudioOpen && profile && (
+        <Avatar3DStudioModal
+          profile={profile}
+          lang={lang}
+          saving={savingAvatar}
+          onPersistProfile={handlePersistAvatarProfile}
+          onClose={() => setAvatarStudioOpen(false)}
+        />
       )}
     </section>
   );

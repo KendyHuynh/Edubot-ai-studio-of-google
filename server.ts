@@ -53,6 +53,11 @@ import {
 import { recoverMissingCorrectAnswers } from './src/utils/answerRecovery';
 import { mergeLessonsPreservingCustom } from './src/utils/aiLessonVault';
 import {
+  buildLiveSessionSubmissionId,
+  filterSubmissionsForLiveSession,
+  getLiveSessionDocId,
+} from './src/shared/liveSession';
+import {
   ActivityLog,
   AnswerSubmission,
   AssessmentExerciseOutcome,
@@ -906,10 +911,9 @@ async function startServer() {
 
     const activeSession = resolved && resolved.active ? resolved : null;
     const submissions = activeSession
-      ? store.submissions.filter(
-          (s) =>
-            normalizeClassCode(s.classId) === normClassId &&
-            s.lessonId === activeSession.lessonId,
+      ? filterSubmissionsForLiveSession(
+          store.liveSessionSubmissions?.[activeSession.sessionId] ?? [],
+          activeSession.sessionId,
         )
       : [];
     const matchedLesson = activeSession
@@ -1555,6 +1559,7 @@ async function startServer() {
       userAnswer: string;
       elapsedMs: number;
       submittedAt?: string;
+      liveSessionId?: string;
     },
     lang: Language,
     syncedFromOffline = false,
@@ -1562,6 +1567,7 @@ async function startServer() {
     | {
         status: 'ok';
         submission: AnswerSubmission;
+        officialSubmission?: AnswerSubmission;
         alreadySubmitted?: boolean;
         evaluation?: AnswerEvaluation;
       }
@@ -1586,25 +1592,43 @@ async function startServer() {
 
     const groupId = formatGroupId(item.tabletNumber, item.groupName);
     const targetSlot = getTabletSlotKey(item.tabletNumber, groupId);
+    const cleanLiveSessionId = item.liveSessionId?.trim() || '';
 
-    // Official 1st-attempt lock: strictly locked by (ClassCode + TabletNumber), NEVER bypassed by renaming team!
-    const existing = store.submissions.find(
+    const existingOfficial = store.submissions.find(
       (s) =>
         isSameClassId(s.classId, item.classId) &&
         getTabletSlotKey(s.tabletNumber, s.groupId) === targetSlot &&
         s.lessonId === lesson.id &&
         s.questionId === question.id,
     );
-    if (existing) {
+
+    if (cleanLiveSessionId) {
+      const liveBucket = store.liveSessionSubmissions?.[cleanLiveSessionId] ?? [];
+      const existingLive = liveBucket.find(
+        (s) =>
+          isSameClassId(s.classId, item.classId) &&
+          getTabletSlotKey(s.tabletNumber, s.groupId) === targetSlot &&
+          s.lessonId === lesson.id &&
+          s.questionId === question.id,
+      );
+      if (existingLive) {
+        return {
+          status: 'ok',
+          submission: existingLive,
+          alreadySubmitted: true,
+        };
+      }
+    } else if (existingOfficial) {
+      // Official 1st-attempt lock: strictly locked by (ClassCode + TabletNumber), NEVER bypassed by renaming team!
       const padTab = String(item.tabletNumber).padStart(2, '0');
       return {
         status: 'ok',
         submission: {
-          ...existing,
+          ...existingOfficial,
           feedbackText:
             lang === 'en'
-              ? `Tablet ${padTab} (${item.classId}) already submitted this question earlier (${existing.totalPoints} pts). Scores are locked by Class + Tablet so renaming your team cannot reset or overwrite it.`
-              : `Máy ${padTab} (Lớp ${item.classId}) đã hoàn thành câu này trước đó (${existing.totalPoints} điểm). Điểm được khóa cố định theo Mã lớp + Số máy — đổi tên nhóm sẽ không làm mới hay ghi đè kết quả đã khóa.`,
+              ? `Tablet ${padTab} (${item.classId}) already submitted this question earlier (${existingOfficial.totalPoints} pts). Scores are locked by Class + Tablet so renaming your team cannot reset or overwrite it.`
+              : `Máy ${padTab} (Lớp ${item.classId}) đã hoàn thành câu này trước đó (${existingOfficial.totalPoints} điểm). Điểm được khóa cố định theo Mã lớp + Số máy — đổi tên nhóm sẽ không làm mới hay ghi đè kết quả đã khóa.`,
         },
         alreadySubmitted: true,
       };
@@ -1644,9 +1668,9 @@ async function startServer() {
       breakdown,
       lang,
     );
+    const submittedAt = item.submittedAt || new Date().toISOString();
 
-    const submission: AnswerSubmission = {
-      id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    const baseFields = {
       classId: item.classId,
       groupId,
       tabletNumber: item.tabletNumber,
@@ -1662,10 +1686,61 @@ async function startServer() {
       speedBonus: breakdown.speedBonus,
       totalPoints: breakdown.totalPoints,
       elapsedMs: safeElapsedMs,
-      submittedAt: item.submittedAt || new Date().toISOString(),
+      submittedAt,
       feedbackText,
       explanation,
       syncedFromOffline,
+    };
+
+    if (cleanLiveSessionId) {
+      const liveSubmission: AnswerSubmission = {
+        ...baseFields,
+        id: buildLiveSessionSubmissionId(cleanLiveSessionId, item.tabletNumber, question.id),
+      };
+      const prevMap = store.liveSessionSubmissions ?? {};
+      const prevList = prevMap[cleanLiveSessionId] ?? [];
+      store.liveSessionSubmissions = {
+        ...prevMap,
+        [cleanLiveSessionId]: [...prevList, liveSubmission],
+      };
+
+      let officialSubmission: AnswerSubmission | undefined;
+      if (!existingOfficial) {
+        officialSubmission = {
+          ...baseFields,
+          id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        };
+        store.submissions.push(officialSubmission);
+        const isPartial = evaluation.matchTier === 'fuzzy_partial';
+        store.activityLogs.unshift({
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          classId: officialSubmission.classId,
+          groupId: officialSubmission.groupId,
+          action: isCorrect
+            ? isPartial
+              ? 'Trình chiếu trực tiếp · Gần đúng'
+              : 'Trình chiếu trực tiếp · Đúng'
+            : 'Trình chiếu trực tiếp · Chưa đúng',
+          detail: `Năng lực ${comp.id} (${comp.nameVi}) · ${(officialSubmission.elapsedMs / 1000).toFixed(1)}s`,
+          competencyId: officialSubmission.competencyId,
+          pointsDelta: officialSubmission.totalPoints,
+          timestamp: officialSubmission.submittedAt,
+        });
+      }
+
+      saveStore(store);
+      return {
+        status: 'ok',
+        submission: liveSubmission,
+        officialSubmission,
+        alreadySubmitted: false,
+        evaluation,
+      };
+    }
+
+    const submission: AnswerSubmission = {
+      ...baseFields,
+      id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     };
 
     store.submissions.push(submission);
@@ -1694,7 +1769,13 @@ async function startServer() {
     store.activityLogs.unshift(log);
 
     saveStore(store);
-    return { status: 'ok', submission, alreadySubmitted: false, evaluation };
+    return {
+      status: 'ok',
+      submission,
+      officialSubmission: submission,
+      alreadySubmitted: false,
+      evaluation,
+    };
   }
 
   // Teacher manual grade review / override for any recorded student answer
@@ -1853,6 +1934,9 @@ async function startServer() {
       userAnswer: string;
       elapsedMs: number;
       lang?: Language;
+      liveSessionId?: string;
+      liveSessionDocId?: string;
+      liveWorkspaceId?: string;
     };
 
     if (!body.classId || !body.tabletNumber || !body.lessonId || !body.questionId) {
@@ -1878,14 +1962,26 @@ async function startServer() {
       return;
     }
 
-    const { submission, alreadySubmitted } = graded;
+    const { submission, officialSubmission, alreadySubmitted } = graded;
 
     // Mirror newly graded submission to Firestore publicSubmissions so GitHub Pages / other devices & teacher see it live
     if (!alreadySubmitted) {
       const cfg = readFirebaseConfig();
-      const written = await writePublicSubmissionViaRest(cfg, activePublicWorkspaceId, submission);
-      if (!written && activePublicWorkspaceId === DEFAULT_PUBLIC_WORKSPACE_ID) {
-        await writePublicSubmissionViaRest(cfg, LEGACY_FALLBACK_WORKSPACE_ID, submission);
+      const isLiveMode = Boolean(body.liveSessionId?.trim());
+      const officialTarget = isLiveMode ? officialSubmission : submission;
+      if (officialTarget) {
+        const primaryWs = body.liveWorkspaceId?.trim() || activePublicWorkspaceId;
+        const written = await writePublicSubmissionViaRest(cfg, primaryWs, officialTarget);
+        if (!written && primaryWs !== DEFAULT_PUBLIC_WORKSPACE_ID) {
+          await writePublicSubmissionViaRest(cfg, DEFAULT_PUBLIC_WORKSPACE_ID, officialTarget);
+        }
+        if (!written) {
+          await writePublicSubmissionViaRest(cfg, LEGACY_FALLBACK_WORKSPACE_ID, officialTarget);
+        }
+      }
+      if (isLiveMode) {
+        const liveDocTarget = body.liveSessionDocId?.trim() || getLiveSessionDocId(body.classId);
+        await writePublicSubmissionViaRest(cfg, liveDocTarget, submission);
       }
     }
 
@@ -1896,7 +1992,12 @@ async function startServer() {
       body.lang === 'en' ? 'en' : 'vi',
     );
 
-    res.json({ submission, alreadySubmitted: Boolean(alreadySubmitted), leaderboard });
+    res.json({
+      submission,
+      officialSubmission: officialSubmission ?? null,
+      alreadySubmitted: Boolean(alreadySubmitted),
+      leaderboard,
+    });
   });
 
   // Sync queued offline answers

@@ -20,7 +20,11 @@ import {
   PRIMARY_ADMIN_EMAIL,
   StoreData,
 } from '../shared/seedData';
-import { getLiveSessionDocId } from '../shared/liveSession';
+import {
+  buildLiveSessionSubmissionId,
+  filterSubmissionsForLiveSession,
+  getLiveSessionDocId,
+} from '../shared/liveSession';
 import {
   ActivityLog,
   AnswerSubmission,
@@ -608,6 +612,7 @@ type LocalGradeResult =
   | {
       status: 'ok';
       submission: AnswerSubmission;
+      officialSubmission?: AnswerSubmission;
       alreadySubmitted?: boolean;
       evaluation?: AnswerEvaluation;
     }
@@ -625,6 +630,7 @@ function gradeOneLocally(
     userAnswer: string;
     elapsedMs: number;
     submittedAt?: string;
+    liveSessionId?: string;
   },
   lang: Language,
   syncedFromOffline = false,
@@ -643,26 +649,47 @@ function gradeOneLocally(
 
   const groupId = formatGroupId(item.tabletNumber, item.groupName);
   const targetSlot = getTabletSlotKey(item.tabletNumber, groupId);
+  const cleanLiveSessionId = item.liveSessionId?.trim() || '';
 
-  // Official 1st-attempt lock: strictly locked by (ClassCode + TabletNumber), NEVER bypassed by renaming team!
-  const existing = store.submissions.find(
+  // Official 1st-attempt record in Self-Paced / main classroom store
+  const existingOfficial = store.submissions.find(
     (s) =>
       isSameClassId(s.classId, item.classId) &&
       getTabletSlotKey(s.tabletNumber, s.groupId) === targetSlot &&
       s.lessonId === lesson.id &&
       s.questionId === question.id,
   );
-  if (existing) {
+
+  if (cleanLiveSessionId) {
+    // Live Presentation mode: lock ONLY per (sessionId, classId, tabletSlot, questionId)
+    // so students who already completed Self-Paced earlier can ALWAYS participate freely on Live Presentation!
+    const liveBucket = store.liveSessionSubmissions?.[cleanLiveSessionId] ?? [];
+    const existingLive = liveBucket.find(
+      (s) =>
+        isSameClassId(s.classId, item.classId) &&
+        getTabletSlotKey(s.tabletNumber, s.groupId) === targetSlot &&
+        s.lessonId === lesson.id &&
+        s.questionId === question.id,
+    );
+    if (existingLive) {
+      return {
+        status: 'ok',
+        alreadySubmitted: true,
+        submission: existingLive,
+      };
+    }
+  } else if (existingOfficial) {
+    // Self-Paced mode: strictly locked by (ClassCode + TabletNumber), NEVER bypassed by renaming team!
     const padTab = String(item.tabletNumber).padStart(2, '0');
     return {
       status: 'ok',
       alreadySubmitted: true,
       submission: {
-        ...existing,
+        ...existingOfficial,
         feedbackText:
           lang === 'en'
-            ? `Tablet ${padTab} (${item.classId}) already submitted this question earlier (${existing.totalPoints} pts). Scores are locked by Class + Tablet so renaming your team cannot reset or overwrite it.`
-            : `Máy ${padTab} (Lớp ${item.classId}) đã hoàn thành câu này trước đó (${existing.totalPoints} điểm). Điểm được khóa cố định theo Mã lớp + Số máy — đổi tên nhóm sẽ không làm mới hay ghi đè kết quả đã khóa.`,
+            ? `Tablet ${padTab} (${item.classId}) already submitted this question earlier (${existingOfficial.totalPoints} pts). Scores are locked by Class + Tablet so renaming your team cannot reset or overwrite it.`
+            : `Máy ${padTab} (Lớp ${item.classId}) đã hoàn thành câu này trước đó (${existingOfficial.totalPoints} điểm). Điểm được khóa cố định theo Mã lớp + Số máy — đổi tên nhóm sẽ không làm mới hay ghi đè kết quả đã khóa.`,
       },
     };
   }
@@ -698,9 +725,9 @@ function gradeOneLocally(
     breakdown,
     lang,
   );
+  const submittedAt = item.submittedAt || new Date().toISOString();
 
-  const submission: AnswerSubmission = {
-    id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+  const baseFields = {
     classId: item.classId,
     groupId,
     tabletNumber: item.tabletNumber,
@@ -716,10 +743,62 @@ function gradeOneLocally(
     speedBonus: breakdown.speedBonus,
     totalPoints: breakdown.totalPoints,
     elapsedMs: safeElapsedMs,
-    submittedAt: item.submittedAt || new Date().toISOString(),
+    submittedAt,
     feedbackText,
     explanation: question.explanation,
     syncedFromOffline,
+  };
+
+  if (cleanLiveSessionId) {
+    const liveSubmission: AnswerSubmission = {
+      ...baseFields,
+      id: buildLiveSessionSubmissionId(cleanLiveSessionId, item.tabletNumber, question.id),
+    };
+    const prevMap = store.liveSessionSubmissions ?? {};
+    const prevList = prevMap[cleanLiveSessionId] ?? [];
+    store.liveSessionSubmissions = {
+      ...prevMap,
+      [cleanLiveSessionId]: [...prevList, liveSubmission],
+    };
+
+    // Smart Self-Paced sync: if this tablet has NOT done this question in Self-Paced yet,
+    // automatically credit it once into official store.submissions so students NEVER have to redo it after Live Presentation!
+    // If they ALREADY did it in Self-Paced earlier, keep their original 1st-attempt score untouched (no duplicate points!).
+    let officialSubmission: AnswerSubmission | undefined;
+    if (!existingOfficial) {
+      officialSubmission = {
+        ...baseFields,
+        id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      };
+      store.submissions.push(officialSubmission);
+      const isPartial = evaluation.matchTier === 'fuzzy_partial';
+      store.activityLogs.unshift({
+        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        classId: officialSubmission.classId,
+        groupId: officialSubmission.groupId,
+        action: isCorrect
+          ? isPartial
+            ? 'Trình chiếu trực tiếp · Gần đúng'
+            : 'Trình chiếu trực tiếp · Đúng'
+          : 'Trình chiếu trực tiếp · Chưa đúng',
+        detail: `Năng lực ${comp.id} (${comp.nameVi}) · ${(officialSubmission.elapsedMs / 1000).toFixed(1)}s`,
+        competencyId: officialSubmission.competencyId,
+        pointsDelta: officialSubmission.totalPoints,
+        timestamp: officialSubmission.submittedAt,
+      });
+    }
+
+    return {
+      status: 'ok',
+      submission: liveSubmission,
+      officialSubmission,
+      evaluation,
+    };
+  }
+
+  const submission: AnswerSubmission = {
+    ...baseFields,
+    id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
   };
 
   store.submissions.push(submission);
@@ -746,7 +825,7 @@ function gradeOneLocally(
     timestamp: submission.submittedAt,
   });
 
-  return { status: 'ok', submission, evaluation };
+  return { status: 'ok', submission, officialSubmission: submission, evaluation };
 }
 
 export interface LocalApiResult {
@@ -1237,41 +1316,35 @@ export async function handleLocalApi(
 
     const activeSession = resolved && resolved.active ? resolved : null;
 
-    // Also pull fresh public submissions for live per-question standings on static host
+    // Pull ONLY submissions scoped to this exact Live Presentation sessionId
+    // so earlier Self-Paced answers NEVER lock out students or pollute live rankings!
     let submissions: AnswerSubmission[] = activeSession
-      ? store.submissions.filter(
-          (s) =>
-            normalizeClassCode(s.classId) === normClassId &&
-            s.lessonId === activeSession.lessonId,
+      ? filterSubmissionsForLiveSession(
+          store.liveSessionSubmissions?.[activeSession.sessionId] ?? [],
+          activeSession.sessionId,
         )
       : [];
 
     if (activeSession) {
-      const wsSources = Array.from(
-        new Set([
-          getLiveSessionDocId(normClassId),
-          activeSession.workspaceId || DEFAULT_PUBLIC_WORKSPACE_ID,
-          DEFAULT_PUBLIC_WORKSPACE_ID,
-          LEGACY_FALLBACK_WORKSPACE_ID,
-        ]),
-      );
-      for (const wsId of wsSources) {
-        try {
-          const { ok, submissions: rows } = await fetchPublicSubmissionsViaRestDetailed(firebaseConfig, wsId);
-          if (ok && rows.length > 0) {
-            const matching = rows.filter(
-              (s) =>
-                !isDemoSeedArtifactId(s.id) &&
-                normalizeClassCode(s.classId) === normClassId &&
-                s.lessonId === activeSession.lessonId,
-            );
-            if (matching.length > 0) {
-              submissions = mergeLatestSubmissions(submissions, matching);
-            }
+      const liveWsId = getLiveSessionDocId(normClassId);
+      try {
+        const { ok, submissions: rows } = await fetchPublicSubmissionsViaRestDetailed(
+          firebaseConfig,
+          liveWsId,
+        );
+        if (ok && rows.length > 0) {
+          const matching = filterSubmissionsForLiveSession(rows, activeSession.sessionId).filter(
+            (s) =>
+              !isDemoSeedArtifactId(s.id) &&
+              normalizeClassCode(s.classId) === normClassId &&
+              s.lessonId === activeSession.lessonId,
+          );
+          if (matching.length > 0) {
+            submissions = mergeLatestSubmissions(submissions, matching);
           }
-        } catch {
-          // Non-fatal
         }
+      } catch {
+        // Non-fatal
       }
     }
 
@@ -2107,6 +2180,7 @@ export async function handleLocalApi(
       userAnswer: string;
       elapsedMs: number;
       lang?: Language;
+      liveSessionId?: string;
       liveSessionDocId?: string;
       liveWorkspaceId?: string;
     };
@@ -2140,51 +2214,57 @@ export async function handleLocalApi(
     if (graded.status === 'not_found') {
       return { ok: false, status: 404, data: { error: 'Không tìm thấy câu hỏi tương ứng.' } };
     }
-    const { submission, alreadySubmitted } = graded;
+    const { submission, officialSubmission, alreadySubmitted } = graded;
     if (!alreadySubmitted) {
       saveLocalStore(store, storage);
-      const primaryWs = item.liveWorkspaceId?.trim() || activePublicWorkspaceId;
-      let written = await writePublicSubmissionViaRest(
-        firebaseConfig,
-        primaryWs,
-        submission,
-      );
-      if (!written && primaryWs !== DEFAULT_PUBLIC_WORKSPACE_ID) {
-        written = await writePublicSubmissionViaRest(
+      const isLiveMode = Boolean(item.liveSessionId?.trim());
+
+      // 1) Write official Self-Paced / Honor Board submission when this is the tablet's 1st attempt on this question
+      const officialTarget = isLiveMode ? officialSubmission : submission;
+      if (officialTarget) {
+        const primaryWs = item.liveWorkspaceId?.trim() || activePublicWorkspaceId;
+        let written = await writePublicSubmissionViaRest(
           firebaseConfig,
-          DEFAULT_PUBLIC_WORKSPACE_ID,
-          submission,
+          primaryWs,
+          officialTarget,
         );
-      }
-      if (!written) {
-        written = await writePublicSubmissionViaRest(
-          firebaseConfig,
-          LEGACY_FALLBACK_WORKSPACE_ID,
-          submission,
-        );
-      }
-      if (!written && typeof window !== 'undefined') {
-        try {
-          const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
-          const sdkOk = await writePublicSubmissionViaSdk(primaryWs, submission);
-          if (!sdkOk && primaryWs !== DEFAULT_PUBLIC_WORKSPACE_ID) {
-            await writePublicSubmissionViaSdk(DEFAULT_PUBLIC_WORKSPACE_ID, submission);
+        if (!written && primaryWs !== DEFAULT_PUBLIC_WORKSPACE_ID) {
+          written = await writePublicSubmissionViaRest(
+            firebaseConfig,
+            DEFAULT_PUBLIC_WORKSPACE_ID,
+            officialTarget,
+          );
+        }
+        if (!written) {
+          written = await writePublicSubmissionViaRest(
+            firebaseConfig,
+            LEGACY_FALLBACK_WORKSPACE_ID,
+            officialTarget,
+          );
+        }
+        if (!written && typeof window !== 'undefined') {
+          try {
+            const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
+            const sdkOk = await writePublicSubmissionViaSdk(primaryWs, officialTarget);
+            if (!sdkOk && primaryWs !== DEFAULT_PUBLIC_WORKSPACE_ID) {
+              await writePublicSubmissionViaSdk(DEFAULT_PUBLIC_WORKSPACE_ID, officialTarget);
+            }
+            if (!sdkOk) {
+              await writePublicSubmissionViaSdk(LEGACY_FALLBACK_WORKSPACE_ID, officialTarget);
+            }
+          } catch {
+            // Non-fatal
           }
-          if (!sdkOk) {
-            await writePublicSubmissionViaSdk(LEGACY_FALLBACK_WORKSPACE_ID, submission);
-          }
-        } catch {
-          // Non-fatal
         }
       }
-      // Also mirror directly into LIVE-{CLASS}/submissions when submitting during a Live Quiz
-      // so teacher & all 10 student tablets always see instant per-question rankings!
+
+      // 2) Write session-scoped Live Presentation submission ONLY to LIVE-{CLASS}/submissions
       const liveDocTarget =
         item.liveSessionDocId?.trim() ||
-        (store.liveSessions?.[normalizeClassCode(item.classId)]?.active
+        (isLiveMode || store.liveSessions?.[normalizeClassCode(item.classId)]?.active
           ? getLiveSessionDocId(item.classId)
           : '');
-      if (liveDocTarget) {
+      if (liveDocTarget && isLiveMode) {
         const liveRestOk = await writePublicSubmissionViaRest(
           firebaseConfig,
           liveDocTarget,
@@ -2204,7 +2284,12 @@ export async function handleLocalApi(
     return {
       ok: true,
       status: 200,
-      data: { submission, alreadySubmitted: Boolean(alreadySubmitted), leaderboard },
+      data: {
+        submission,
+        officialSubmission: officialSubmission ?? null,
+        alreadySubmitted: Boolean(alreadySubmitted),
+        leaderboard,
+      },
     };
   }
 

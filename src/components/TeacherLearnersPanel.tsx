@@ -43,7 +43,12 @@ import {
   mergeLearnerProfiles,
 } from '../shared/assessmentEngine';
 import { computePrestigeAndBadges } from '../shared/assessmentProgression';
+import {
+  computeEarnedLevelBadges,
+  resolveProfileAvatar3D,
+} from '../shared/avatar3dCatalog';
 import { COMPETENCIES_24, COMPETENCY_DOMAINS } from '../shared/competencies';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
 import {
   AssessmentSessionAttempt,
   Language,
@@ -1131,24 +1136,34 @@ export function TeacherLearnersPanel({
                       return (
                         <tr key={l.uid} className="hover:bg-slate-50/70">
                           <td className="py-3.5 px-4">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-bold text-slate-900">{l.fullName}</span>
-                              {l.authType === 'google' && (
-                                <span
-                                  title={l.email || 'Google verified'}
-                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold"
-                                >
-                                  <ShieldCheck className="w-3 h-3" />
-                                  Gmail
-                                </span>
-                              )}
+                            <div className="flex items-center gap-2.5">
+                              <Avatar3DRenderer
+                                config={resolveProfileAvatar3D(l)}
+                                size="xs"
+                                className="shrink-0"
+                                label={l.fullName}
+                              />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-bold text-slate-900">{l.fullName}</span>
+                                  {l.authType === 'google' && (
+                                    <span
+                                      title={l.email || 'Google verified'}
+                                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold"
+                                    >
+                                      <ShieldCheck className="w-3 h-3" />
+                                      Gmail
+                                    </span>
+                                  )}
+                                </div>
+                                {l.email && (
+                                  <p className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5 truncate max-w-[230px]">
+                                    <Mail className="w-3 h-3 shrink-0 text-slate-400" />
+                                    <span className="truncate">{l.email}</span>
+                                  </p>
+                                )}
+                              </div>
                             </div>
-                            {l.email && (
-                              <p className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5 truncate max-w-[230px]">
-                                <Mail className="w-3 h-3 shrink-0 text-slate-400" />
-                                <span className="truncate">{l.email}</span>
-                              </p>
-                            )}
                           </td>
                           <td className="py-3.5 px-3">
                             <p className="font-semibold text-slate-800">{l.className}</p>
@@ -1173,6 +1188,7 @@ export function TeacherLearnersPanel({
                           <td className="py-3.5 px-3">
                             {(() => {
                               const prestige = computePrestigeAndBadges(l);
+                              const autoLvlBadges = computeEarnedLevelBadges(l);
                               return (
                                 <div className="space-y-1">
                                   <span
@@ -1180,6 +1196,11 @@ export function TeacherLearnersPanel({
                                   >
                                     {lvlMeta.code} · {lang === 'vi' ? `Cấp ${l.currentLevel}` : `Lv.${l.currentLevel}`}
                                   </span>
+                                  {autoLvlBadges.highestBadge && (
+                                    <p className="text-[10px] font-bold text-amber-700 truncate max-w-[155px]">
+                                      🏅 {lang === 'vi' ? autoLvlBadges.highestBadge.titleVi : autoLvlBadges.highestBadge.titleEn}
+                                    </p>
+                                  )}
                                   {(prestige.stars > 0 || (l.streakDays ?? 0) > 0) && (
                                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
                                       {prestige.stars > 0 && (

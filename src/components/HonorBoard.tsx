@@ -33,6 +33,7 @@ import {
   fetchPublicLearnerHonorFromFirestore,
 } from '../utils/firestoreSync';
 import { auth } from '../utils/googleDrive';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
 
 interface HonorBoardProps {
   classes: ClassRoom[];
@@ -316,18 +317,26 @@ export function HonorBoard({
                       {entry.totalXp} XP
                     </span>
                   </div>
-                  <div>
-                    <h2 className="text-lg font-bold text-slate-900 truncate">
-                      {entry.fullName}
-                    </h2>
-                    <p className="text-xs text-slate-600 truncate">
-                      {entry.className} · {entry.schoolName}
-                    </p>
-                    {entry.latestBadgeTitle && (
-                      <p className="text-xs font-bold text-amber-700 mt-1">
-                        ★ {entry.latestBadgeTitle}
+                  <div className="flex items-center gap-3">
+                    <Avatar3DRenderer
+                      config={entry.avatarConfig}
+                      size="sm"
+                      className="shrink-0"
+                      label={entry.fullName}
+                    />
+                    <div className="min-w-0">
+                      <h2 className="text-lg font-bold text-slate-900 truncate">
+                        {entry.fullName}
+                      </h2>
+                      <p className="text-xs text-slate-600 truncate">
+                        {entry.className} · {entry.schoolName}
                       </p>
-                    )}
+                      {entry.latestBadgeTitle && (
+                        <p className="text-xs font-bold text-amber-700 mt-0.5 truncate">
+                          ★ {entry.latestBadgeTitle}
+                        </p>
+                      )}
+                    </div>
                   </div>
                   <div className="pt-2.5 border-t border-slate-200/70 flex items-center justify-between text-xs tabular-nums">
                     <span
@@ -382,17 +391,27 @@ export function HonorBoard({
                           #{idx + 1}
                         </td>
                         <td className="py-3.5 px-4">
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-slate-900">{row.fullName}</span>
-                            {row.authType === 'google' && (
-                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                            )}
+                          <div className="flex items-center gap-2.5">
+                            <Avatar3DRenderer
+                              config={row.avatarConfig}
+                              size="xs"
+                              className="shrink-0"
+                              label={row.fullName}
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-bold text-slate-900 truncate">{row.fullName}</span>
+                                {row.authType === 'google' && (
+                                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                )}
+                              </div>
+                              {row.latestBadgeTitle && (
+                                <p className="text-xs font-semibold text-amber-700 mt-0.5 truncate max-w-[240px]">
+                                  ★ {row.latestBadgeTitle}
+                                </p>
+                              )}
+                            </div>
                           </div>
-                          {row.latestBadgeTitle && (
-                            <p className="text-xs font-semibold text-amber-700 mt-0.5">
-                              ★ {row.latestBadgeTitle}
-                            </p>
-                          )}
                         </td>
                         <td className="py-3.5 px-4 text-xs text-slate-700">
                           <p className="font-semibold flex items-center gap-1">
