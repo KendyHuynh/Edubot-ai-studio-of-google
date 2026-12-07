@@ -122,7 +122,7 @@ export function encodeLiveSessionForPublicDoc(
     currentQuestionIndex: Math.max(0, Math.round(Number(session.currentQuestionIndex) || 0)),
     totalQuestions: Math.max(1, Math.round(Number(session.totalQuestions) || 1)),
     questionDurationSec: Math.max(
-      10,
+      1,
       Math.min(180, Math.round(Number(session.questionDurationSec) || 30)),
     ),
     questionStartedAt: String(session.questionStartedAt || new Date().toISOString()).slice(0, 64),
@@ -156,7 +156,7 @@ export function decodeLiveSessionFromPublicDoc(
     currentQuestionIndex: Math.max(0, Math.round(Number(entry.currentQuestionIndex) || 0)),
     totalQuestions: Math.max(1, Math.round(Number(entry.totalQuestions) || 1)),
     questionDurationSec: Math.max(
-      10,
+      1,
       Math.min(180, Math.round(Number(entry.questionDurationSec) || 30)),
     ),
     questionStartedAt: String(entry.questionStartedAt || new Date().toISOString()),

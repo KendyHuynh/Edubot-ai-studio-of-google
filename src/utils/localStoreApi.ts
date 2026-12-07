@@ -1619,7 +1619,7 @@ export async function handleLocalApi(
       ),
       totalQuestions,
       questionDurationSec: Math.max(
-        10,
+        1,
         Math.min(180, Math.round(Number(payload.questionDurationSec) || 30)),
       ),
       questionStartedAt: String(payload.questionStartedAt || new Date().toISOString()),

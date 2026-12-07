@@ -1797,6 +1797,7 @@ export async function publishLiveQuizSessionToCloud(
   session: LiveQuizSession,
   ownerUid: string,
   lesson?: Lesson | null,
+  options?: { lightweightUpdate?: boolean },
 ): Promise<{ ok: boolean; docId: string; error?: string }> {
   const docId = getLiveSessionDocId(session.classId);
   if (!isActiveOwner(ownerUid)) {
@@ -1806,6 +1807,19 @@ export async function publishLiveQuizSessionToCloud(
     ...session,
     updatedAt: session.updatedAt || new Date().toISOString(),
   });
+  // Fast single-RTT path for mid-question timer updates (+10s / -10s) so every student tablet updates instantaneously
+  if (options?.lightweightUpdate) {
+    try {
+      const ref = doc(db, 'publicWorkspaces', docId);
+      await updateDoc(ref, {
+        classes: [encoded],
+        updatedAt: serverTimestamp(),
+      });
+      return { ok: true, docId };
+    } catch {
+      // Fall through to full create/update path if document does not exist yet
+    }
+  }
   const embeddedLessons =
     session.active && lesson
       ? [

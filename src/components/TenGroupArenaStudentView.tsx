@@ -53,6 +53,7 @@ import {
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
 import { classroomMusic } from '../utils/classroomMusicEngine';
+import { resolveAntiCheatQuestionStartMs } from '../utils/livePresenterRecovery';
 import {
   enqueueArenaOfflineAnswer,
   loadArenaOfflineQueue,
@@ -340,7 +341,7 @@ export function TenGroupArenaStudentView({
     setTfMultiSelections(stmtCount > 0 ? Array(stmtCount).fill(null) : []);
   }, [activeArena?.arenaId, activeArena?.currentQuestionIndex, tabletResetVersion, currentQuestion?.id, currentQuestion?.type, currentQuestion?.options?.length]);
 
-  // Synchronized countdown timer during 'playing' with clock-skew protection
+  // Synchronized anti-F5 countdown timer during 'playing'
   useEffect(() => {
     if (!activeArena || activeArena.phase !== 'playing') {
       setRemainingSec(activeArena?.questionDurationSec ?? 25);
@@ -349,14 +350,17 @@ export function TenGroupArenaStudentView({
     const arrivalKey = `${activeArena.arenaId}:${activeArena.currentQuestionIndex}:${activeArena.questionStartedAt || ''}:${tabletResetVersion}`;
     if (timerArrivalKeyRef.current !== arrivalKey) {
       timerArrivalKeyRef.current = arrivalKey;
-      const parsedStart = Date.parse(activeArena.questionStartedAt || '');
-      const now = Date.now();
-      // Protect against skewed tablet system clocks (>5s drift from teacher laptop)
-      effectiveQuestionStartMsRef.current =
-        Number.isFinite(parsedStart) && Math.abs(now - parsedStart) <= 5000
-          ? parsedStart
-          : now;
-      classroomMusic.playQuestionAppearCue(true);
+      effectiveQuestionStartMsRef.current = resolveAntiCheatQuestionStartMs(
+        arrivalKey,
+        activeArena.questionStartedAt,
+      );
+      const elapsedAtArrival = Math.max(
+        0,
+        (Date.now() - effectiveQuestionStartMsRef.current) / 1000,
+      );
+      if (elapsedAtArrival < activeArena.questionDurationSec) {
+        classroomMusic.playQuestionAppearCue(true);
+      }
     }
     const tick = () => {
       const elapsedSec = Math.max(0, (Date.now() - effectiveQuestionStartMsRef.current) / 1000);
@@ -414,10 +418,20 @@ export function TenGroupArenaStudentView({
   const submitAnswer = async (rawAnswer: string) => {
     if (!activeArena || !activeLesson || !currentQuestion) return;
     if (activeArena.phase !== 'playing' || isTimeUp || hasLockedCurrent || submitting) return;
+    const arrivalKey = `${activeArena.arenaId}:${activeArena.currentQuestionIndex}:${activeArena.questionStartedAt || ''}:${tabletResetVersion}`;
+    const verifiedStartMs = resolveAntiCheatQuestionStartMs(
+      arrivalKey,
+      activeArena.questionStartedAt,
+    );
+    effectiveQuestionStartMsRef.current = verifiedStartMs;
+    if ((Date.now() - verifiedStartMs) / 1000 >= activeArena.questionDurationSec) {
+      setRemainingSec(0);
+      return;
+    }
     const cleaned = rawAnswer.trim();
     if (!cleaned) return;
 
-    const elapsedMs = Math.max(500, Date.now() - effectiveQuestionStartMsRef.current);
+    const elapsedMs = Math.max(500, Date.now() - verifiedStartMs);
 
     setSubmitting(true);
     const lockKey = attemptLockKey;

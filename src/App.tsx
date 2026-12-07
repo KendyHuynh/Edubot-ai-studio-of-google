@@ -695,11 +695,16 @@ export default function App() {
     const pollTimer = window.setInterval(() => {
       void pollLive();
     }, 3000);
+    const onStorageSync = () => {
+      void pollLive();
+    };
+    window.addEventListener('storage', onStorageSync);
 
     return () => {
       cancelled = true;
       unsubCloud();
       window.clearInterval(pollTimer);
+      window.removeEventListener('storage', onStorageSync);
     };
   }, [isOfflineEffective, lang, portal, session?.classId]);
 

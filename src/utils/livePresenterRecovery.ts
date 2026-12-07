@@ -125,3 +125,76 @@ export function matchesLivePresenterRecovery(
     normalizeClassCode(snapshot.classId) === normalizeClassCode(classId)
   );
 }
+
+const STUDENT_TIMER_ANCHORS_KEY = 'edubot_student_timer_anchors_v1';
+const MAX_CLOCK_FUTURE_SKEW_MS = 5000;
+const MAX_QUESTION_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+/**
+ * Resolves the authoritative start timestamp (ms) for a live/arena question on a student device
+ * AND persists it in localStorage by `arrivalKey` so pressing F5 / reloading NEVER resets
+ * a running or expired countdown timer!
+ *
+ * Rules:
+ * 1. If an anchor was already stored locally for this exact `arrivalKey`, always reuse it
+ *    (even after F5 or reload when the timer already hit 0s!).
+ * 2. Otherwise, if `questionStartedAt` is in the past (within 2 hours) or <= 5s ahead,
+ *    trust `questionStartedAt` directly so late joiners / incognito F5 reloads immediately
+ *    see the real remaining time (or 0s locked if expired!).
+ * 3. Only fall back to `nowMs` when `questionStartedAt` is invalid or skewed >5s in the future.
+ */
+export function resolveAntiCheatQuestionStartMs(
+  arrivalKey: string,
+  questionStartedAt: string | undefined,
+  storage: RecoveryStorageLike | null = resolveDefaultStorage(),
+  nowMs = Date.now(),
+): number {
+  const cleanKey = String(arrivalKey || '').trim();
+  const parsedStart = Date.parse(questionStartedAt || '');
+  const hasTrustedServerStart =
+    Number.isFinite(parsedStart) &&
+    parsedStart <= nowMs + MAX_CLOCK_FUTURE_SKEW_MS &&
+    nowMs - parsedStart <= MAX_QUESTION_AGE_MS;
+
+  let map: Record<string, number> = {};
+  if (storage && cleanKey) {
+    try {
+      const raw = storage.getItem(STUDENT_TIMER_ANCHORS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === 'number' && Number.isFinite(v)) {
+              map[k] = v;
+            }
+          }
+        }
+      }
+    } catch {
+      map = {};
+    }
+
+    if (typeof map[cleanKey] === 'number' && Number.isFinite(map[cleanKey])) {
+      // If teacher's timestamp is even earlier (valid past), prefer the earlier anchor so timer never jumps backwards
+      return hasTrustedServerStart ? Math.min(map[cleanKey], parsedStart) : map[cleanKey];
+    }
+  }
+
+  const resolvedStart = hasTrustedServerStart ? parsedStart : nowMs;
+
+  if (storage && cleanKey) {
+    try {
+      map[cleanKey] = resolvedStart;
+      // Keep only the 20 most recent question anchors to keep localStorage tiny
+      const entries = Object.entries(map)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 20);
+      storage.setItem(STUDENT_TIMER_ANCHORS_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return resolvedStart;
+}
+

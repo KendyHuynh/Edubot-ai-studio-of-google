@@ -11,6 +11,7 @@ import {
   Crown,
   Maximize2,
   Minimize2,
+  Minus,
   Music,
   Play,
   Plus,
@@ -148,6 +149,9 @@ export function LiveQuizPresenterModal({
   const [durationSec, setDurationSec] = useState<number>(
     () => initialRecovery?.durationSec ?? 30,
   );
+  // Per-question time adjustment (+10s / -10s) strictly applies to the CURRENT question only and resets to 0 on the next question!
+  const [extraTimeSec, setExtraTimeSec] = useState<number>(0);
+  const effectiveDurationSec = Math.max(1, durationSec + extraTimeSec);
   const [phase, setPhase] = useState<LiveQuizPhase>(
     () => initialRecovery?.phase ?? 'lobby',
   );
@@ -180,6 +184,9 @@ export function LiveQuizPresenterModal({
   const [cloudSynced, setCloudSynced] = useState<boolean>(false);
   const [muted, setMuted] = useState<boolean>(false);
   const [musicTheme, setMusicTheme] = useState<ClassroomMusicTheme>('focus_pulse');
+  const [musicVolume, setMusicVolume] = useState<number>(() =>
+    Math.round(classroomMusic.getVolume() * 100),
+  );
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [resettingOld, setResettingOld] = useState<boolean>(false);
@@ -195,6 +202,7 @@ export function LiveQuizPresenterModal({
     phase,
     questionIndex,
     durationSec,
+    extraTimeSec,
     questionStartedAt,
     sessionId,
   });
@@ -203,6 +211,7 @@ export function LiveQuizPresenterModal({
     phase,
     questionIndex,
     durationSec,
+    extraTimeSec,
     questionStartedAt,
     sessionId,
   };
@@ -246,6 +255,7 @@ export function LiveQuizPresenterModal({
       questionStartedAt: string;
       active: boolean;
       overrideSessionId?: string;
+      lightweightUpdate?: boolean;
     }) => {
       if (!next.classId) return;
       const effectiveSessionId = next.overrideSessionId || sessionId;
@@ -265,32 +275,32 @@ export function LiveQuizPresenterModal({
         updatedAt: new Date().toISOString(),
       };
 
-      // 1) Local / Express API persistence
-      try {
-        await apiRequestJson(
-          '/api/live-session',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          },
-          lang,
-        );
-      } catch {
-        // Non-fatal
-      }
+      // Push to Local/Express API AND Cloud Firestore IN PARALLEL so student tablets get instant updates (no waiting on static API fallback!)
+      const localPush = apiRequestJson(
+        '/api/live-session',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        lang,
+      ).catch(() => null);
 
-      // 2) Real-time Cloud Firestore push so all 10 tablets on GitHub Pages sync instantaneously
-      if (cloudUid) {
-        const res = await publishLiveQuizSessionToCloud(payload, cloudUid, lesson);
-        if (res.ok) {
-          setCloudSynced(true);
-          setSyncError(null);
-        } else {
-          setCloudSynced(false);
-          setSyncError(res.error || 'Chưa đồng bộ được phiên trình chiếu lên Firestore.');
-        }
-      }
+      const cloudPush = cloudUid
+        ? publishLiveQuizSessionToCloud(payload, cloudUid, lesson, {
+            lightweightUpdate: next.lightweightUpdate,
+          }).then((res) => {
+            if (res.ok) {
+              setCloudSynced(true);
+              setSyncError(null);
+            } else {
+              setCloudSynced(false);
+              setSyncError(res.error || 'Chưa đồng bộ được phiên trình chiếu lên Firestore.');
+            }
+          })
+        : Promise.resolve();
+
+      await Promise.all([localPush, cloudPush]);
     },
     [cloudUid, hostName, lang, lesson, sessionId, workspaceId],
   );
@@ -422,7 +432,7 @@ export function LiveQuizPresenterModal({
         classId: cur.selectedClassId,
         phase: cur.phase,
         currentQuestionIndex: cur.questionIndex,
-        questionDurationSec: cur.durationSec,
+        questionDurationSec: Math.max(1, cur.durationSec + cur.extraTimeSec),
         questionStartedAt: cur.questionStartedAt,
         active: true,
         overrideSessionId: cur.sessionId,
@@ -530,7 +540,7 @@ export function LiveQuizPresenterModal({
     const updateClock = () => {
       const startedMs = Date.parse(questionStartedAt) || Date.now();
       const elapsedSec = (Date.now() - startedMs) / 1000;
-      const left = Math.max(0, Math.ceil(durationSec - elapsedSec));
+      const left = Math.max(0, Math.ceil(effectiveDurationSec - elapsedSec));
       setRemainingSec(left);
       classroomMusic.setUrgent(left <= 5 && left > 0);
       if (left <= 5 && left > 0 && left !== lastTickSecRef.current) {
@@ -545,12 +555,15 @@ export function LiveQuizPresenterModal({
     updateClock();
     const timer = window.setInterval(updateClock, 250);
     return () => window.clearInterval(timer);
-  }, [durationSec, muted, phase, questionStartedAt]);
+  }, [effectiveDurationSec, muted, phase, questionStartedAt]);
 
   const handleStartQuestion = useCallback(
     async (idx: number, customDuration = durationSec) => {
       const clamped = Math.max(0, Math.min(lesson.questions.length - 1, idx));
       const nowIso = new Date().toISOString();
+      // ALWAYS reset per-question +10s/-10s delta so adjustments from a previous question NEVER leak into later questions!
+      stateRef.current.extraTimeSec = 0;
+      setExtraTimeSec(0);
       setQuestionIndex(clamped);
       setQuestionStartedAt(nowIso);
       setRemainingSec(customDuration);
@@ -576,12 +589,12 @@ export function LiveQuizPresenterModal({
       classId: selectedClassId,
       phase: 'reveal',
       currentQuestionIndex: questionIndex,
-      questionDurationSec: durationSec,
+      questionDurationSec: effectiveDurationSec,
       questionStartedAt,
       active: true,
     });
     void onRefreshData();
-  }, [durationSec, muted, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+  }, [effectiveDurationSec, muted, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
   const handleShowLeaderboard = useCallback(async () => {
     setPhase('leaderboard');
@@ -591,12 +604,12 @@ export function LiveQuizPresenterModal({
       classId: selectedClassId,
       phase: 'leaderboard',
       currentQuestionIndex: questionIndex,
-      questionDurationSec: durationSec,
+      questionDurationSec: effectiveDurationSec,
       questionStartedAt,
       active: true,
     });
     void onRefreshData();
-  }, [durationSec, muted, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+  }, [effectiveDurationSec, muted, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
   const handleFinishSession = useCallback(async () => {
     setPhase('finished');
@@ -606,23 +619,61 @@ export function LiveQuizPresenterModal({
       classId: selectedClassId,
       phase: 'finished',
       currentQuestionIndex: lesson.questions.length - 1,
-      questionDurationSec: durationSec,
+      questionDurationSec: effectiveDurationSec,
       questionStartedAt,
       active: true,
     });
     void onRefreshData();
-  }, [durationSec, lesson.questions.length, muted, onRefreshData, pushLiveState, questionStartedAt, selectedClassId]);
+  }, [effectiveDurationSec, lesson.questions.length, muted, onRefreshData, pushLiveState, questionStartedAt, selectedClassId]);
 
   const handleAddExtraTime = useCallback(async () => {
-    const nextDur = Math.min(180, durationSec + 10);
-    setDurationSec(nextDur);
+    const startedMs = Date.parse(questionStartedAt) || Date.now();
+    const elapsedSec = Math.max(0, (Date.now() - startedMs) / 1000);
+    // Add +10s ONLY to extraTimeSec for THIS question (base durationSec stays completely untouched!)
+    const curExtra = stateRef.current.extraTimeSec;
+    const maxExtra = Math.max(0, 180 - durationSec);
+    const nextExtra = Math.min(
+      maxExtra,
+      Math.max(curExtra + 10, Math.ceil(elapsedSec) + 10 - durationSec),
+    );
+    const nextEffective = Math.max(1, Math.min(180, durationSec + nextExtra));
+    stateRef.current.extraTimeSec = nextExtra;
+    setExtraTimeSec(nextExtra);
+    setRemainingSec(Math.max(0, Math.ceil(nextEffective - elapsedSec)));
+    if (!muted && lastTickSecRef.current === 0) {
+      lastTickSecRef.current = -1;
+      classroomMusic.start(musicTheme, false);
+    }
     await pushLiveState({
       classId: selectedClassId,
       phase: 'question',
       currentQuestionIndex: questionIndex,
-      questionDurationSec: nextDur,
+      questionDurationSec: nextEffective,
       questionStartedAt,
       active: true,
+      lightweightUpdate: true,
+    });
+  }, [durationSec, musicTheme, muted, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+
+  const handleReduceTime = useCallback(async () => {
+    const startedMs = Date.parse(questionStartedAt) || Date.now();
+    const elapsedSec = Math.max(0, (Date.now() - startedMs) / 1000);
+    // Reduce 10s ONLY on THIS question (base durationSec stays completely untouched for next questions!)
+    const curEffective = Math.max(1, durationSec + stateRef.current.extraTimeSec);
+    const nextEffective = Math.max(1, curEffective - 10);
+    const nextExtra = nextEffective - durationSec;
+    stateRef.current.extraTimeSec = nextExtra;
+    setExtraTimeSec(nextExtra);
+    const nextRemaining = Math.max(0, Math.ceil(nextEffective - elapsedSec));
+    setRemainingSec(nextRemaining);
+    await pushLiveState({
+      classId: selectedClassId,
+      phase: 'question',
+      currentQuestionIndex: questionIndex,
+      questionDurationSec: nextEffective,
+      questionStartedAt,
+      active: true,
+      lightweightUpdate: true,
     });
   }, [durationSec, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
@@ -632,6 +683,7 @@ export function LiveQuizPresenterModal({
     clearLivePresenterRecovery();
     setSessionId(freshId);
     setLiveCloudSubs([]);
+    setExtraTimeSec(0);
     setPhase('lobby');
     setQuestionIndex(0);
     setQuestionStartedAt(nowIso);
@@ -748,7 +800,10 @@ export function LiveQuizPresenterModal({
     : shareOrigin;
 
   const isLastQuestion = questionIndex + 1 >= lesson.questions.length;
-  const timerPercent = durationSec > 0 ? Math.max(0, Math.min(100, (remainingSec / durationSec) * 100)) : 0;
+  const timerPercent =
+    effectiveDurationSec > 0
+      ? Math.max(0, Math.min(100, (remainingSec / effectiveDurationSec) * 100))
+      : 0;
 
   return (
     <div
@@ -852,6 +907,22 @@ export function LiveQuizPresenterModal({
                 </option>
               ))}
             </select>
+            <input
+              type="range"
+              min={15}
+              max={100}
+              step={5}
+              value={musicVolume}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setMusicVolume(v);
+                classroomMusic.setVolume(v / 100);
+                if (muted && v > 0) setMuted(false);
+              }}
+              aria-label={lang === 'vi' ? 'Âm lượng nhạc nền' : 'Music volume'}
+              title={`${lang === 'vi' ? 'Âm lượng' : 'Volume'}: ${musicVolume}%`}
+              className="w-14 sm:w-16 accent-sky-400 cursor-pointer"
+            />
           </div>
           <button
             type="button"
@@ -1115,7 +1186,22 @@ export function LiveQuizPresenterModal({
                       ? lang === 'vi'
                         ? 'ĐÃ CHỐT ĐÁP ÁN'
                         : 'ANSWER REVEALED'
-                      : `${remainingSec}s`}
+                      : (
+                        <>
+                          {remainingSec}s
+                          {extraTimeSec !== 0 && (
+                            <span
+                              className={`ml-1.5 text-xs font-bold ${
+                                extraTimeSec > 0 ? 'text-sky-300' : 'text-amber-300'
+                              }`}
+                            >
+                              {lang === 'vi'
+                                ? `(${extraTimeSec > 0 ? '+' : ''}${extraTimeSec}s câu này)`
+                                : `(${extraTimeSec > 0 ? '+' : ''}${extraTimeSec}s this Q)`}
+                            </span>
+                          )}
+                        </>
+                      )}
                   </span>
                 </div>
                 <div className="h-3 w-full bg-slate-800 rounded-full overflow-hidden">
@@ -1373,14 +1459,35 @@ export function LiveQuizPresenterModal({
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div className="flex items-center gap-2">
                 {phase === 'question' && (
-                  <button
-                    type="button"
-                    onClick={handleAddExtraTime}
-                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs sm:text-sm font-bold text-slate-200 cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>+10 giây</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleReduceTime}
+                      disabled={remainingSec <= 0 || effectiveDurationSec <= 1}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-xs sm:text-sm font-bold text-amber-200 cursor-pointer"
+                      title={
+                        lang === 'vi'
+                          ? 'Giảm 10 giây cho riêng câu này (không ảnh hưởng các câu sau)'
+                          : 'Subtract 10s for this question only'
+                      }
+                    >
+                      <Minus className="w-4 h-4" />
+                      <span>{lang === 'vi' ? '-10 giây' : '-10s'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAddExtraTime}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs sm:text-sm font-bold text-sky-200 cursor-pointer"
+                      title={
+                        lang === 'vi'
+                          ? 'Cộng thêm 10 giây cho riêng câu này (không dồn sang các câu sau)'
+                          : 'Add 10s for this question only'
+                      }
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>{lang === 'vi' ? '+10 giây' : '+10s'}</span>
+                    </button>
+                  </>
                 )}
               </div>
 

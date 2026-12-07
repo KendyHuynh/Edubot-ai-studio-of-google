@@ -6,6 +6,7 @@ import {
   loadLivePresenterRecovery,
   matchesLivePresenterRecovery,
   RecoveryStorageLike,
+  resolveAntiCheatQuestionStartMs,
   saveLivePresenterRecovery,
 } from './livePresenterRecovery';
 import { AnswerSubmission } from '../shared/types';
@@ -116,3 +117,84 @@ test('livePresenterRecovery expires stale checkpoints older than 2 hours automat
     null,
   );
 });
+
+test('resolveAntiCheatQuestionStartMs keeps expired question locked at 0s after student presses F5', () => {
+  const storage = createMemoryStorage();
+  const questionStartMs = Date.parse('2026-12-07T06:00:00.000Z');
+  const questionStartIso = new Date(questionStartMs).toISOString();
+  const durationSec = 30;
+  const arrivalKey = `live-1:0:${questionStartIso}`;
+
+  // Student first sees question at t = +1s
+  const startAtJoin = resolveAntiCheatQuestionStartMs(
+    arrivalKey,
+    questionStartIso,
+    storage,
+    questionStartMs + 1_000,
+  );
+  assert.equal(startAtJoin, questionStartMs);
+
+  // Student presses F5 at t = +12s (mid-question) -> still anchored to original start (18s left, NOT 30s!)
+  const startAtMidReload = resolveAntiCheatQuestionStartMs(
+    arrivalKey,
+    questionStartIso,
+    storage,
+    questionStartMs + 12_000,
+  );
+  assert.equal(startAtMidReload, questionStartMs);
+  assert.equal(Math.max(0, Math.ceil(durationSec - (questionStartMs + 12_000 - startAtMidReload) / 1000)), 18);
+
+  // Student presses F5 at t = +35s (after 30s expired while teacher hasn't revealed yet) -> stays LOCKED at 0s!
+  const startAfterExpiry = resolveAntiCheatQuestionStartMs(
+    arrivalKey,
+    questionStartIso,
+    storage,
+    questionStartMs + 35_000,
+  );
+  assert.equal(startAfterExpiry, questionStartMs);
+  assert.equal(Math.max(0, Math.ceil(durationSec - (questionStartMs + 35_000 - startAfterExpiry) / 1000)), 0);
+});
+
+test('resolveAntiCheatQuestionStartMs locks expired question even in fresh/incognito tab with empty storage', () => {
+  const freshStorage = createMemoryStorage();
+  const questionStartMs = Date.parse('2026-12-07T06:00:00.000Z');
+  const questionStartIso = new Date(questionStartMs).toISOString();
+  const arrivalKey = `live-1:2:${questionStartIso}`;
+
+  // Incognito reload 35s after question started -> trusts teacher's past timestamp -> 0s remaining (LOCKED!)
+  const resolved = resolveAntiCheatQuestionStartMs(
+    arrivalKey,
+    questionStartIso,
+    freshStorage,
+    questionStartMs + 35_000,
+  );
+  assert.equal(resolved, questionStartMs);
+  assert.equal(Math.max(0, Math.ceil(30 - (questionStartMs + 35_000 - resolved) / 1000)), 0);
+});
+
+test('resolveAntiCheatQuestionStartMs anchors future-skewed teacher clock to first seen time and resists subsequent F5', () => {
+  const storage = createMemoryStorage();
+  const studentNow = Date.parse('2026-12-07T06:00:00.000Z');
+  // Teacher clock skewed 2 minutes ahead of student tablet
+  const skewedFutureIso = new Date(studentNow + 120_000).toISOString();
+  const arrivalKey = `live-skew:0:${skewedFutureIso}`;
+
+  const firstStart = resolveAntiCheatQuestionStartMs(
+    arrivalKey,
+    skewedFutureIso,
+    storage,
+    studentNow,
+  );
+  assert.equal(firstStart, studentNow);
+
+  // 35s later, student hits F5 -> stored anchor is reused, so remaining = 0s (LOCKED!)
+  const reloadStart = resolveAntiCheatQuestionStartMs(
+    arrivalKey,
+    skewedFutureIso,
+    storage,
+    studentNow + 35_000,
+  );
+  assert.equal(reloadStart, studentNow);
+  assert.equal(Math.max(0, Math.ceil(30 - (studentNow + 35_000 - reloadStart) / 1000)), 0);
+});
+

@@ -36,6 +36,7 @@ import {
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
 import { classroomMusic } from '../utils/classroomMusicEngine';
+import { resolveAntiCheatQuestionStartMs } from '../utils/livePresenterRecovery';
 import { ShortAnswerBreakdownChips } from './ShortAnswerBreakdownView';
 
 interface LiveStudentViewProps {
@@ -84,23 +85,38 @@ export function LiveStudentView({
   onExitToSelfPaced,
   lang,
 }: LiveStudentViewProps) {
+  const initialArrivalKey = `${liveSession.sessionId}:${liveSession.currentQuestionIndex}:${liveSession.questionStartedAt || ''}`;
   const [selectedOption, setSelectedOption] = useState('');
   const [tfMultiSelections, setTfMultiSelections] = useState<Array<boolean | null>>([]);
   const [textAnswer, setTextAnswer] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [remainingSec, setRemainingSec] = useState(liveSession.questionDurationSec);
+  const questionStartMsRef = useRef<number>(
+    resolveAntiCheatQuestionStartMs(initialArrivalKey, liveSession.questionStartedAt),
+  );
+  const timerArrivalKeyRef = useRef<string>(initialArrivalKey);
+  const audioCueKeyRef = useRef<string>('');
+  const [remainingSec, setRemainingSec] = useState<number>(() => {
+    if (liveSession.phase !== 'question') return liveSession.questionDurationSec;
+    const elapsedSec = Math.max(0, (Date.now() - questionStartMsRef.current) / 1000);
+    return Math.max(0, Math.ceil(liveSession.questionDurationSec - elapsedSec));
+  });
   const [localResultsByQ, setLocalResultsByQ] = useState<Record<string, RecordedQuestionResult>>({});
-  const questionStartMsRef = useRef<number>(Date.now());
-  const timerArrivalKeyRef = useRef<string>('');
+
+  const [timeDeltaNotice, setTimeDeltaNotice] = useState<{ delta: number; id: number } | null>(null);
+  const prevDurationTrackingRef = useRef<{ key: string; duration: number }>({
+    key: initialArrivalKey,
+    duration: liveSession.questionDurationSec,
+  });
 
   const currentQuestion =
     lesson?.questions[liveSession.currentQuestionIndex] ?? null;
   const currentComp = currentQuestion ? getCompetencyById(currentQuestion.competencyId) : null;
 
-  // Reset input controls whenever teacher advances to a new question
+  // Reset input controls ONLY when teacher advances to a new question (NEVER wipe typed answers on +10s / -10s!)
   useEffect(() => {
     setSelectedOption('');
     setTextAnswer('');
+    setTimeDeltaNotice(null);
     const stmtCount =
       currentQuestion?.type === 'true_false_multi'
         ? currentQuestion.options?.length ?? 0
@@ -108,42 +124,85 @@ export function LiveStudentView({
     setTfMultiSelections(
       stmtCount > 0 ? new Array<boolean | null>(stmtCount).fill(null) : [],
     );
-    const arrivalKey = `${liveSession.sessionId}:${liveSession.currentQuestionIndex}:${liveSession.questionStartedAt || ''}`;
-    if (timerArrivalKeyRef.current !== arrivalKey) {
-      timerArrivalKeyRef.current = arrivalKey;
-      const parsedStart = Date.parse(liveSession.questionStartedAt || '');
-      const now = Date.now();
-      // Protect against skewed tablet system clocks (>5s drift from teacher laptop)
-      questionStartMsRef.current =
-        Number.isFinite(parsedStart) && Math.abs(now - parsedStart) <= 5000
-          ? parsedStart
-          : now;
-      if (liveSession.phase === 'question') {
-        classroomMusic.playQuestionAppearCue(true);
-      }
-    }
   }, [
     currentQuestion?.id,
     currentQuestion?.options?.length,
     currentQuestion?.type,
-    liveSession.phase,
     liveSession.sessionId,
     liveSession.currentQuestionIndex,
     liveSession.questionStartedAt,
   ]);
 
-  // Synchronized countdown clock matching Teacher Projector (with clock-skew guard)
+  // Play question-appear cue once per newly started question (only if time still remains)
+  useEffect(() => {
+    const arrivalKey = `${liveSession.sessionId}:${liveSession.currentQuestionIndex}:${liveSession.questionStartedAt || ''}`;
+    if (timerArrivalKeyRef.current !== arrivalKey) {
+      timerArrivalKeyRef.current = arrivalKey;
+      questionStartMsRef.current = resolveAntiCheatQuestionStartMs(
+        arrivalKey,
+        liveSession.questionStartedAt,
+      );
+    }
+    if (liveSession.phase === 'question' && audioCueKeyRef.current !== arrivalKey) {
+      audioCueKeyRef.current = arrivalKey;
+      const elapsedSec = Math.max(0, (Date.now() - questionStartMsRef.current) / 1000);
+      if (elapsedSec < liveSession.questionDurationSec) {
+        classroomMusic.playQuestionAppearCue(true);
+      }
+    }
+  }, [
+    liveSession.phase,
+    liveSession.sessionId,
+    liveSession.currentQuestionIndex,
+    liveSession.questionDurationSec,
+    liveSession.questionStartedAt,
+  ]);
+
+  // Detect live +10s / -10s adjustments pushed by Teacher for the SAME active question and flash a clear student notice
+  useEffect(() => {
+    const arrivalKey = `${liveSession.sessionId}:${liveSession.currentQuestionIndex}:${liveSession.questionStartedAt || ''}`;
+    const prev = prevDurationTrackingRef.current;
+    if (prev.key !== arrivalKey) {
+      prevDurationTrackingRef.current = {
+        key: arrivalKey,
+        duration: liveSession.questionDurationSec,
+      };
+      return;
+    }
+    if (
+      liveSession.phase === 'question' &&
+      liveSession.questionDurationSec !== prev.duration
+    ) {
+      const delta = liveSession.questionDurationSec - prev.duration;
+      prevDurationTrackingRef.current = {
+        key: arrivalKey,
+        duration: liveSession.questionDurationSec,
+      };
+      const noticeId = Date.now();
+      setTimeDeltaNotice({ delta, id: noticeId });
+      const clearTimer = window.setTimeout(() => {
+        setTimeDeltaNotice((cur) => (cur?.id === noticeId ? null : cur));
+      }, 3500);
+      return () => window.clearTimeout(clearTimer);
+    }
+  }, [
+    liveSession.sessionId,
+    liveSession.currentQuestionIndex,
+    liveSession.phase,
+    liveSession.questionDurationSec,
+    liveSession.questionStartedAt,
+  ]);
+
+  // Synchronized anti-F5 countdown clock matching Teacher Projector (reacts immediately to +10s / -10s!)
   useEffect(() => {
     if (liveSession.phase !== 'question') return;
     const arrivalKey = `${liveSession.sessionId}:${liveSession.currentQuestionIndex}:${liveSession.questionStartedAt || ''}`;
     if (timerArrivalKeyRef.current !== arrivalKey) {
       timerArrivalKeyRef.current = arrivalKey;
-      const parsedStart = Date.parse(liveSession.questionStartedAt || '');
-      const now = Date.now();
-      questionStartMsRef.current =
-        Number.isFinite(parsedStart) && Math.abs(now - parsedStart) <= 5000
-          ? parsedStart
-          : now;
+      questionStartMsRef.current = resolveAntiCheatQuestionStartMs(
+        arrivalKey,
+        liveSession.questionStartedAt,
+      );
     }
     const tick = () => {
       const elapsedSec = Math.max(0, (Date.now() - questionStartMsRef.current) / 1000);
@@ -247,10 +306,21 @@ export function LiveStudentView({
 
   const submitAnswerValue = async (answerValue: string) => {
     if (!lesson || !currentQuestion || submitting || myCurrentResult) return;
+    if (liveSession.phase !== 'question') return;
+    const arrivalKey = `${liveSession.sessionId}:${liveSession.currentQuestionIndex}:${liveSession.questionStartedAt || ''}`;
+    const verifiedStartMs = resolveAntiCheatQuestionStartMs(
+      arrivalKey,
+      liveSession.questionStartedAt,
+    );
+    questionStartMsRef.current = verifiedStartMs;
+    if ((Date.now() - verifiedStartMs) / 1000 >= liveSession.questionDurationSec) {
+      setRemainingSec(0);
+      return;
+    }
     const clean = answerValue.trim();
     if (!clean) return;
     setSubmitting(true);
-    const elapsedMs = Math.max(500, Date.now() - questionStartMsRef.current);
+    const elapsedMs = Math.max(500, Date.now() - verifiedStartMs);
 
     if (isOfflineEffective) {
       const queued: OfflineQueueItem = {
@@ -511,18 +581,33 @@ export function LiveStudentView({
               <span className="text-sky-700">
                 {currentComp ? `NL ${currentComp.id} · ${currentComp.nameVi}` : ''}
               </span>
-              <span
-                className={`inline-flex items-center gap-1 text-base font-black tabular-nums ${
-                  remainingSec <= 5
-                    ? 'text-rose-600 animate-pulse'
-                    : remainingSec <= 10
-                      ? 'text-amber-600'
-                      : 'text-slate-900'
-                }`}
-              >
-                <Clock className="w-4 h-4" />
-                <span>{remainingSec}s</span>
-              </span>
+              <div className="inline-flex items-center gap-2">
+                {timeDeltaNotice && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-extrabold tabular-nums animate-bounce border ${
+                      timeDeltaNotice.delta > 0
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : 'bg-amber-100 text-amber-900 border-amber-300'
+                    }`}
+                  >
+                    {lang === 'vi'
+                      ? `Thầy/Cô ${timeDeltaNotice.delta > 0 ? '+' : ''}${timeDeltaNotice.delta}s!`
+                      : `Teacher ${timeDeltaNotice.delta > 0 ? '+' : ''}${timeDeltaNotice.delta}s!`}
+                  </span>
+                )}
+                <span
+                  className={`inline-flex items-center gap-1 text-base font-black tabular-nums ${
+                    remainingSec <= 5
+                      ? 'text-rose-600 animate-pulse'
+                      : remainingSec <= 10
+                        ? 'text-amber-600'
+                        : 'text-slate-900'
+                  }`}
+                >
+                  <Clock className="w-4 h-4" />
+                  <span>{remainingSec}s</span>
+                </span>
+              </div>
             </div>
             <div className="h-2.5 w-full bg-slate-100 rounded-full overflow-hidden">
               <div

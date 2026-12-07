@@ -99,6 +99,9 @@ export function TenGroupArenaHostModal({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [musicTheme, setMusicTheme] = useState<ClassroomMusicTheme>('arcade_spark');
+  const [musicVolume, setMusicVolume] = useState<number>(() =>
+    Math.round(classroomMusic.getVolume() * 100),
+  );
   const [cloudStatus, setCloudStatus] = useState<'idle' | 'syncing' | 'ok' | 'local'>('idle');
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -648,7 +651,7 @@ export function TenGroupArenaHostModal({
             {lang === 'vi' ? 'Đặt lại lượt chơi' : 'Reset Arena'}
           </button>
 
-          <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2 py-1">
+          <div className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2 py-1">
             <Music className="h-3.5 w-3.5 text-teal-600 shrink-0" />
             <select
               value={musicTheme}
@@ -662,6 +665,22 @@ export function TenGroupArenaHostModal({
                 </option>
               ))}
             </select>
+            <input
+              type="range"
+              min={15}
+              max={100}
+              step={5}
+              value={musicVolume}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setMusicVolume(v);
+                classroomMusic.setVolume(v / 100);
+                if (!soundEnabled && v > 0) setSoundEnabled(true);
+              }}
+              aria-label={lang === 'vi' ? 'Âm lượng nhạc nền' : 'Music volume'}
+              title={`${lang === 'vi' ? 'Âm lượng' : 'Volume'}: ${musicVolume}%`}
+              className="w-14 sm:w-16 accent-teal-600 cursor-pointer"
+            />
           </div>
 
           <button

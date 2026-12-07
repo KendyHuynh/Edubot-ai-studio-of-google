@@ -219,3 +219,27 @@ test('buildLiveCumulativeStandings ranks teams after each question and tracks ra
     ],
   );
 });
+
+test('encodeLiveSessionForPublicDoc & decodeLiveSessionFromPublicDoc preserve -10s reductions (down to 1s/5s) and +10s bonuses identically for student tablets', () => {
+  for (const dur of [1, 5, 20, 40, 180]) {
+    const encoded = encodeLiveSessionForPublicDoc({
+      sessionId: 'live-sync-test',
+      classId: 'LOP-9-5',
+      lessonId: 'lesson-live-1',
+      lessonTitle: 'Bài test đồng bộ giờ',
+      hostName: 'GV',
+      workspaceId: 'default',
+      phase: 'question',
+      currentQuestionIndex: 0,
+      totalQuestions: 2,
+      questionDurationSec: dur,
+      questionStartedAt: '2026-12-07T08:00:00.000Z',
+      active: true,
+      updatedAt: '2026-12-07T08:00:05.000Z',
+    });
+    const decoded = decodeLiveSessionFromPublicDoc({ classes: [encoded] });
+    assert.ok(decoded);
+    assert.equal(decoded.questionDurationSec, dur);
+  }
+});
+
