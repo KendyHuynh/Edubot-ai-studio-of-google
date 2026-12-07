@@ -104,6 +104,11 @@ import { AdminSecurityPanel } from './AdminSecurityPanel';
 import { AuthErrorBanner } from './AuthErrorBanner';
 import { GoogleDrivePanel } from './GoogleDrivePanel';
 import { LessonEditorModal } from './LessonEditorModal';
+import {
+  clearLivePresenterRecovery,
+  LivePresenterRecoverySnapshot,
+  loadLivePresenterRecovery,
+} from '../utils/livePresenterRecovery';
 import { LiveQuizPresenterModal } from './LiveQuizPresenterModal';
 import { TenGroupArenaHostModal } from './TenGroupArenaHostModal';
 import { TeacherLearnersPanel } from './TeacherLearnersPanel';
@@ -196,6 +201,10 @@ export function TeacherStudio({
   const [editingLesson, setEditingLesson] = useState<Lesson | null>(null);
   const [previewLesson, setPreviewLesson] = useState<Lesson | null>(null);
   const [presentingLesson, setPresentingLesson] = useState<Lesson | null>(null);
+  const [presentingClassId, setPresentingClassId] = useState<string | null>(null);
+  const [recoverableLive, setRecoverableLive] = useState<LivePresenterRecoverySnapshot | null>(
+    () => loadLivePresenterRecovery(),
+  );
   const [arena10Lesson, setArena10Lesson] = useState<Lesson | null>(null);
   const [confirmDeleteLessonId, setConfirmDeleteLessonId] = useState<string | null>(null);
 
@@ -1502,6 +1511,58 @@ export function TeacherStudio({
           </button>
         </div>
       </div>
+
+      {/* Recoverable Live Presentation Banner (if browser reloaded / Wi-Fi dropped mid-session) */}
+      {!presentingLesson && recoverableLive && (() => {
+        const matchedLesson = lessons.find((l) => l.id === recoverableLive.lessonId);
+        if (!matchedLesson) return null;
+        const uniqueTeams = new Set(recoverableLive.submissions.map((s) => s.groupId)).size;
+        return (
+          <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+            <div className="flex items-center gap-3 min-w-0">
+              <Radio className="w-5 h-5 text-rose-600 animate-pulse shrink-0" />
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-extrabold text-amber-950 truncate">
+                  {lang === 'vi'
+                    ? `Phiên Trình chiếu đang chạy dở · Lớp ${recoverableLive.classId} · Câu ${recoverableLive.questionIndex + 1}/${matchedLesson.questions.length}`
+                    : `Interrupted Live Session · Class ${recoverableLive.classId} · Q${recoverableLive.questionIndex + 1}/${matchedLesson.questions.length}`}
+                </p>
+                <p className="text-xs text-amber-800 truncate">
+                  {matchedLesson.title}
+                  {uniqueTeams > 0
+                    ? lang === 'vi'
+                      ? ` · Đang lưu an toàn BXH của ${uniqueTeams} nhóm (${recoverableLive.submissions.length} lượt nộp)`
+                      : ` · Preserved leaderboard for ${uniqueTeams} teams`
+                    : ''}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setPresentingClassId(recoverableLive.classId);
+                  setPresentingLesson(matchedLesson);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold cursor-pointer shadow-xs"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>{lang === 'vi' ? 'Tiếp tục trình chiếu & giữ BXH' : 'Resume Live Session'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearLivePresenterRecovery();
+                  setRecoverableLive(null);
+                }}
+                className="px-3 py-2 rounded-xl bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-bold cursor-pointer"
+              >
+                {lang === 'vi' ? 'Bỏ qua' : 'Dismiss'}
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Persistent Cloud Storage (Firestore) Status Bar */}
       <div className="bg-white border border-slate-200 rounded-2xl px-5 py-3.5 space-y-2.5">
@@ -3368,14 +3429,18 @@ export function TeacherStudio({
         <LiveQuizPresenterModal
           lesson={presentingLesson}
           classes={classes}
-          initialClassId={selectedClassId}
+          initialClassId={presentingClassId || selectedClassId}
           submissions={submissions}
           hostName={cloudUser?.displayName || cloudUser?.email || 'Giáo viên'}
           cloudUid={cloudUser?.uid ?? null}
           shareOrigin={shareOrigin}
           lang={lang}
           onRefreshData={onRefreshData}
-          onClose={() => setPresentingLesson(null)}
+          onClose={() => {
+            setPresentingLesson(null);
+            setPresentingClassId(null);
+            setRecoverableLive(loadLivePresenterRecovery());
+          }}
         />
       )}
 

@@ -566,9 +566,13 @@ export default function App() {
 
   // Real-time zero-login listener for Teacher-Paced Live Classroom Session (Kahoot/Quizizz mode)
   useEffect(() => {
-    if (portal !== 'student' || !session?.classId || isOfflineEffective) {
+    if (portal !== 'student' || !session?.classId) {
       setLiveSession(null);
       setEmbeddedLiveLesson(null);
+      return;
+    }
+    // CRITICAL: When Wi-Fi drops briefly, NEVER wipe active liveSession/standings or kick students out!
+    if (isOfflineEffective) {
       return;
     }
     let cancelled = false;

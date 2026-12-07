@@ -11,6 +11,7 @@ import {
   Radio,
   Send,
   Trophy,
+  WifiOff,
   XCircle,
 } from 'lucide-react';
 import { getCompetencyById } from '../shared/competencies';
@@ -221,6 +222,29 @@ export function LiveStudentView({
     [myTabletSlot, standings],
   );
 
+  // During `question` phase, show cumulative rank & score from completed questions (0..currentQuestionIndex-1)
+  // so students ALWAYS see their live rank mid-question WITHOUT spoiling the hidden current question!
+  const priorQuestionStandings = useMemo(() => {
+    if (liveSession.phase !== 'question' || liveSession.currentQuestionIndex <= 0) {
+      return [];
+    }
+    return buildLiveCumulativeStandings(
+      lesson,
+      sessionLiveSubs,
+      session.classId,
+      liveSession.currentQuestionIndex - 1,
+    );
+  }, [lesson, liveSession.currentQuestionIndex, liveSession.phase, session.classId, sessionLiveSubs]);
+
+  const activeStandings =
+    liveSession.phase === 'question' ? priorQuestionStandings : standings;
+  const activeMyStanding = useMemo(
+    () =>
+      activeStandings.find((r) => getTabletSlotKey(r.tabletNumber, r.groupId) === myTabletSlot) ??
+      null,
+    [activeStandings, myTabletSlot],
+  );
+
   const submitAnswerValue = async (answerValue: string) => {
     if (!lesson || !currentQuestion || submitting || myCurrentResult) return;
     const clean = answerValue.trim();
@@ -377,11 +401,32 @@ export function LiveStudentView({
           <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-sky-300">
             {session.groupId}
           </span>
+          {activeMyStanding ? (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-400/20 border border-amber-300/40 text-amber-200 font-extrabold">
+              <Trophy className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span>
+                {lang === 'vi'
+                  ? `Hạng #${activeMyStanding.rank}/${activeStandings.length} · ${activeMyStanding.totalScore.toLocaleString('vi-VN')}đ`
+                  : `#${activeMyStanding.rank}/${activeStandings.length} · ${activeMyStanding.totalScore} pts`}
+              </span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 text-amber-200/90 font-bold">
+              <Trophy className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>{lang === 'vi' ? '0đ' : '0 pts'}</span>
+            </span>
+          )}
           <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
             {lang === 'vi'
               ? `Câu ${liveSession.currentQuestionIndex + 1}/${liveSession.totalQuestions}`
               : `Q ${liveSession.currentQuestionIndex + 1}/${liveSession.totalQuestions}`}
           </span>
+          {isOfflineEffective && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-200">
+              <WifiOff className="w-3.5 h-3.5" />
+              <span>{lang === 'vi' ? 'Mất mạng · Giữ phiên' : 'Offline · Held'}</span>
+            </span>
+          )}
           {onExitToSelfPaced && (
             <button
               type="button"
@@ -425,6 +470,41 @@ export function LiveStudentView({
       {/* PHASE 2: QUESTION */}
       {liveSession.phase === 'question' && currentQuestion && (
         <div className="bg-white border border-slate-200 rounded-3xl p-5 sm:p-7 space-y-5 shadow-xs">
+          {/* Always-visible live rank & Top-3 bar inside active question */}
+          {activeStandings.length > 0 && (
+            <div className="rounded-2xl bg-amber-50/80 border border-amber-200 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="inline-flex items-center gap-1.5 font-extrabold text-amber-950 tabular-nums">
+                <Trophy className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  {activeMyStanding
+                    ? lang === 'vi'
+                      ? `Hạng hiện tại của nhóm: #${activeMyStanding.rank}/${activeStandings.length} · ${activeMyStanding.totalScore.toLocaleString('vi-VN')}đ`
+                      : `Your Rank: #${activeMyStanding.rank}/${activeStandings.length} · ${activeMyStanding.totalScore} pts`
+                    : lang === 'vi'
+                      ? `BXH hiện tại (${activeStandings.length} nhóm đang thi)`
+                      : `Live Standings (${activeStandings.length} teams)`}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeStandings.slice(0, 3).map((row) => {
+                  const isMe = getTabletSlotKey(row.tabletNumber, row.groupId) === myTabletSlot;
+                  return (
+                    <span
+                      key={row.groupId}
+                      className={`px-2 py-0.5 rounded-lg text-[11px] font-bold tabular-nums border ${
+                        isMe
+                          ? 'bg-sky-600 text-white border-sky-600'
+                          : 'bg-white text-slate-700 border-amber-200'
+                      }`}
+                    >
+                      #{row.rank} {row.groupName || row.groupId} · {row.totalScore}đ
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Synchronized countdown bar */}
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 text-xs font-bold">
@@ -473,13 +553,25 @@ export function LiveStudentView({
               </h3>
               <p className="text-sm text-slate-600">
                 {lang === 'vi'
-                  ? 'Nhóm em hãy nhìn lên bảng và chờ Thầy/Cô chốt câu để xem đáp án & thứ hạng nhé!'
-                  : 'Look at the board and wait for your teacher to reveal the answer & rankings!'}
+                  ? 'Nhóm em hãy nhìn lên bảng và chờ Thầy/Cô chốt câu để xem đáp án & thứ hạng mới nhé!'
+                  : 'Look at the board and wait for your teacher to reveal the answer & updated rankings!'}
               </p>
-              <p className="inline-block px-3.5 py-1.5 rounded-xl bg-white border border-sky-200 text-xs font-bold text-sky-900">
-                {lang === 'vi' ? 'Lựa chọn của nhóm: ' : 'Your pick: '}
-                {myCurrentResult.userAnswer}
-              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <p className="inline-block px-3.5 py-1.5 rounded-xl bg-white border border-sky-200 text-xs font-bold text-sky-900">
+                  {lang === 'vi' ? 'Lựa chọn của nhóm: ' : 'Your pick: '}
+                  {myCurrentResult.userAnswer}
+                </p>
+                {activeMyStanding && (
+                  <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-100 border border-amber-300 text-xs font-extrabold text-amber-950 tabular-nums">
+                    <Trophy className="w-3.5 h-3.5 text-amber-600" />
+                    <span>
+                      {lang === 'vi'
+                        ? `Đang xếp hạng #${activeMyStanding.rank}/${activeStandings.length} · ${activeMyStanding.totalScore.toLocaleString('vi-VN')}đ`
+                        : `Current Rank #${activeMyStanding.rank}/${activeStandings.length} · ${activeMyStanding.totalScore} pts`}
+                    </span>
+                  </span>
+                )}
+              </div>
             </div>
           ) : isTimeUp ? (
             <div className="bg-amber-50 border-2 border-amber-200 rounded-2xl p-7 text-center space-y-2">

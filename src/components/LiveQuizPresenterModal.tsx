@@ -15,12 +15,14 @@ import {
   Play,
   Plus,
   Radio,
+  RefreshCw,
   RotateCcw,
   SkipForward,
   Trophy,
   Users,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { getCompetencyById } from '../shared/competencies';
@@ -56,9 +58,17 @@ import {
 import {
   defaultShareCodeForUid,
   deleteSubmissionsFromCloud,
+  fetchActiveLiveQuizSessionFromCloud,
+  fetchPublicSubmissionsViaSdk,
   publishLiveQuizSessionToCloud,
   subscribeLivePublicSubmissions,
 } from '../utils/firestoreSync';
+import {
+  clearLivePresenterRecovery,
+  loadLivePresenterRecovery,
+  matchesLivePresenterRecovery,
+  saveLivePresenterRecovery,
+} from '../utils/livePresenterRecovery';
 import { closeTenGroupArenaOnCloud } from '../utils/tenGroupArenaSync';
 import { buildStudentJoinUrl } from '../utils/routing';
 
@@ -104,21 +114,68 @@ export function LiveQuizPresenterModal({
   );
   const selectableClasses = assignedClasses.length > 0 ? assignedClasses : classes;
 
+  const initialRecovery = useMemo(() => {
+    const saved = loadLivePresenterRecovery();
+    if (!saved || saved.lessonId !== lesson.id) return null;
+    if (
+      initialClassId &&
+      normalizeClassCode(saved.classId) !== normalizeClassCode(initialClassId)
+    ) {
+      return null;
+    }
+    return saved;
+  }, [initialClassId, lesson.id]);
+
   const [selectedClassId, setSelectedClassId] = useState<string>(() => {
+    if (
+      initialRecovery?.classId &&
+      selectableClasses.some(
+        (c) => normalizeClassCode(c.id) === normalizeClassCode(initialRecovery.classId),
+      )
+    ) {
+      return (
+        selectableClasses.find(
+          (c) => normalizeClassCode(c.id) === normalizeClassCode(initialRecovery.classId),
+        )?.id || initialRecovery.classId
+      );
+    }
     if (initialClassId && selectableClasses.some((c) => c.id === initialClassId)) {
       return initialClassId;
     }
     return selectableClasses[0]?.id || classes[0]?.id || '';
   });
 
-  const [durationSec, setDurationSec] = useState<number>(30);
-  const [phase, setPhase] = useState<LiveQuizPhase>('lobby');
-  const [questionIndex, setQuestionIndex] = useState<number>(0);
-  const [questionStartedAt, setQuestionStartedAt] = useState<string>(() =>
-    new Date().toISOString(),
+  const [durationSec, setDurationSec] = useState<number>(
+    () => initialRecovery?.durationSec ?? 30,
   );
-  const [remainingSec, setRemainingSec] = useState<number>(30);
-  const [sessionId] = useState<string>(() => `live-${Date.now()}`);
+  const [phase, setPhase] = useState<LiveQuizPhase>(
+    () => initialRecovery?.phase ?? 'lobby',
+  );
+  const [questionIndex, setQuestionIndex] = useState<number>(() =>
+    Math.min(
+      Math.max(0, initialRecovery?.questionIndex ?? 0),
+      Math.max(0, lesson.questions.length - 1),
+    ),
+  );
+  const [questionStartedAt, setQuestionStartedAt] = useState<string>(
+    () => initialRecovery?.questionStartedAt || new Date().toISOString(),
+  );
+  const [remainingSec, setRemainingSec] = useState<number>(
+    () => initialRecovery?.durationSec ?? 30,
+  );
+  const [sessionId, setSessionId] = useState<string>(
+    () => initialRecovery?.sessionId || `live-${Date.now()}`,
+  );
+  const [recoveredBanner, setRecoveredBanner] = useState<boolean>(() =>
+    Boolean(initialRecovery && (initialRecovery.phase !== 'lobby' || initialRecovery.submissions.length > 0)),
+  );
+  const [cloudRecoveryCheckedClass, setCloudRecoveryCheckedClass] = useState<string | null>(() =>
+    initialRecovery ? normalizeClassCode(initialRecovery.classId) : null,
+  );
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [reconnecting, setReconnecting] = useState<boolean>(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [cloudSynced, setCloudSynced] = useState<boolean>(false);
   const [muted, setMuted] = useState<boolean>(false);
@@ -126,9 +183,29 @@ export function LiveQuizPresenterModal({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [resettingOld, setResettingOld] = useState<boolean>(false);
-  const [liveCloudSubs, setLiveCloudSubs] = useState<AnswerSubmission[]>([]);
+  const [liveCloudSubs, setLiveCloudSubs] = useState<AnswerSubmission[]>(() =>
+    initialRecovery
+      ? filterSubmissionsForLiveSession(initialRecovery.submissions, initialRecovery.sessionId)
+      : [],
+  );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lastTickSecRef = useRef<number>(-1);
+  const stateRef = useRef({
+    selectedClassId,
+    phase,
+    questionIndex,
+    durationSec,
+    questionStartedAt,
+    sessionId,
+  });
+  stateRef.current = {
+    selectedClassId,
+    phase,
+    questionIndex,
+    durationSec,
+    questionStartedAt,
+    sessionId,
+  };
 
   const shareCode = cloudUid ? defaultShareCodeForUid(cloudUid) : null;
   const workspaceId = shareCode || DEFAULT_PUBLIC_WORKSPACE_ID;
@@ -168,10 +245,12 @@ export function LiveQuizPresenterModal({
       questionDurationSec: number;
       questionStartedAt: string;
       active: boolean;
+      overrideSessionId?: string;
     }) => {
       if (!next.classId) return;
+      const effectiveSessionId = next.overrideSessionId || sessionId;
       const payload: LiveQuizSession = {
-        sessionId,
+        sessionId: effectiveSessionId,
         classId: normalizeClassCode(next.classId),
         lessonId: lesson.id,
         lessonTitle: lesson.title,
@@ -216,9 +295,108 @@ export function LiveQuizPresenterModal({
     [cloudUid, hostName, lang, lesson, sessionId, workspaceId],
   );
 
-  // Publish lobby state immediately when opening or changing class/duration in lobby
+  // Auto-checkpoint active Live Presentation & leaderboard to localStorage so Wi-Fi drops or reloads NEVER lose progress!
+  useEffect(() => {
+    if (!selectedClassId || !sessionId) return;
+    saveLivePresenterRecovery({
+      sessionId,
+      classId: selectedClassId,
+      lessonId: lesson.id,
+      lessonTitle: lesson.title,
+      phase,
+      questionIndex,
+      durationSec,
+      questionStartedAt,
+      submissions: mergedSubmissions,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [
+    durationSec,
+    lesson.id,
+    lesson.title,
+    mergedSubmissions,
+    phase,
+    questionIndex,
+    questionStartedAt,
+    selectedClassId,
+    sessionId,
+  ]);
+
+  // Check Cloud LIVE-{CLASS} BEFORE publishing a new lobby so re-opening after Wi-Fi drop NEVER overwrites an active session or wipes its leaderboard!
+  useEffect(() => {
+    if (!selectedClassId) return;
+    const normCls = normalizeClassCode(selectedClassId);
+    if (cloudRecoveryCheckedClass === normCls) return;
+
+    let cancelled = false;
+    const inspectExistingSession = async () => {
+      // First check local recovery for this class/lesson
+      const localSaved = loadLivePresenterRecovery();
+      if (matchesLivePresenterRecovery(localSaved, lesson.id, selectedClassId)) {
+        if (cancelled) return;
+        setSessionId(localSaved.sessionId);
+        setPhase(localSaved.phase);
+        setQuestionIndex(
+          Math.min(localSaved.questionIndex, Math.max(0, lesson.questions.length - 1)),
+        );
+        setDurationSec(localSaved.durationSec);
+        setQuestionStartedAt(localSaved.questionStartedAt);
+        setLiveCloudSubs((prev) =>
+          mergeLatestSubmissions(
+            prev,
+            filterSubmissionsForLiveSession(localSaved.submissions, localSaved.sessionId),
+          ),
+        );
+        if (localSaved.phase !== 'lobby' || localSaved.submissions.length > 0) {
+          setRecoveredBanner(true);
+        }
+        setCloudRecoveryCheckedClass(normCls);
+        return;
+      }
+
+      // Otherwise check Cloud Firestore for an active session of THIS lesson
+      const cloudExisting = await fetchActiveLiveQuizSessionFromCloud(selectedClassId).catch(
+        () => null,
+      );
+      if (cancelled) return;
+      if (cloudExisting && cloudExisting.lessonId === lesson.id && cloudExisting.active) {
+        setSessionId(cloudExisting.sessionId);
+        setPhase(cloudExisting.phase);
+        setQuestionIndex(
+          Math.min(cloudExisting.currentQuestionIndex, Math.max(0, lesson.questions.length - 1)),
+        );
+        setDurationSec(cloudExisting.questionDurationSec || 30);
+        setQuestionStartedAt(cloudExisting.questionStartedAt || new Date().toISOString());
+        if (cloudExisting.phase !== 'lobby') {
+          setRecoveredBanner(true);
+        }
+        const liveDocId = getLiveSessionDocId(selectedClassId);
+        const fetched = await fetchPublicSubmissionsViaSdk([liveDocId]).catch(() => ({
+          ok: false,
+          submissions: [] as AnswerSubmission[],
+        }));
+        if (!cancelled && fetched.submissions.length > 0) {
+          const scoped = filterSubmissionsForLiveSession(
+            fetched.submissions,
+            cloudExisting.sessionId,
+          );
+          if (scoped.length > 0) {
+            setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
+          }
+        }
+      }
+      setCloudRecoveryCheckedClass(normCls);
+    };
+    void inspectExistingSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [cloudRecoveryCheckedClass, lesson.id, lesson.questions.length, selectedClassId]);
+
+  // Publish lobby state ONLY after confirming there is no active Cloud session to resume
   useEffect(() => {
     if (!selectedClassId || phase !== 'lobby') return;
+    if (cloudRecoveryCheckedClass !== normalizeClassCode(selectedClassId)) return;
     void pushLiveState({
       classId: selectedClassId,
       phase: 'lobby',
@@ -227,41 +405,88 @@ export function LiveQuizPresenterModal({
       questionStartedAt: new Date().toISOString(),
       active: true,
     });
-  }, [durationSec, phase, pushLiveState, selectedClassId]);
+  }, [cloudRecoveryCheckedClass, durationSec, phase, pushLiveState, selectedClassId]);
 
   // Close any stale 10-Group Arena session for this class when opening Live Presentation so modes never conflict
   useEffect(() => {
-    if (!selectedClassId || !cloudUid) return;
+    if (!selectedClassId || !cloudUid || !isOnline) return;
     void closeTenGroupArenaOnCloud(selectedClassId, cloudUid);
-  }, [cloudUid, selectedClassId]);
+  }, [cloudUid, isOnline, selectedClassId]);
 
-  // Real-time Firestore listener + periodic server poll strictly scoped to LIVE-{CLASS} & active sessionId
+  const handleReconnectSync = useCallback(async () => {
+    const cur = stateRef.current;
+    if (!cur.selectedClassId) return;
+    setReconnecting(true);
+    try {
+      await pushLiveState({
+        classId: cur.selectedClassId,
+        phase: cur.phase,
+        currentQuestionIndex: cur.questionIndex,
+        questionDurationSec: cur.durationSec,
+        questionStartedAt: cur.questionStartedAt,
+        active: true,
+        overrideSessionId: cur.sessionId,
+      });
+      const liveDocId = getLiveSessionDocId(cur.selectedClassId);
+      const fetched = await fetchPublicSubmissionsViaSdk([liveDocId]).catch(() => ({
+        ok: false,
+        submissions: [] as AnswerSubmission[],
+      }));
+      if (fetched.submissions.length > 0) {
+        const scoped = filterSubmissionsForLiveSession(fetched.submissions, cur.sessionId);
+        if (scoped.length > 0) {
+          setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
+        }
+      }
+      void onRefreshData();
+    } finally {
+      setReconnecting(false);
+    }
+  }, [onRefreshData, pushLiveState]);
+
+  // Automatic Wi-Fi drop protection & instant reconnect sync when connectivity returns
   useEffect(() => {
-    const liveDocId = selectedClassId ? getLiveSessionDocId(selectedClassId) : null;
-    const wsList = liveDocId ? [liveDocId] : [];
-    const unsub = subscribeLivePublicSubmissions(wsList, (rows) => {
+    const onOffline = () => {
+      setIsOnline(false);
+      setCloudSynced(false);
+    };
+    const onOnline = () => {
+      setIsOnline(true);
+      void handleReconnectSync();
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [handleReconnectSync]);
+
+  // Real-time Firestore listener strictly scoped to LIVE-{CLASS} & active sessionId.
+  // Stays permanently connected across phase transitions (question -> reveal -> leaderboard) so ZERO answers drop!
+  useEffect(() => {
+    if (!selectedClassId || !isOnline) return;
+    const liveDocId = getLiveSessionDocId(selectedClassId);
+    const unsub = subscribeLivePublicSubmissions([liveDocId], (rows) => {
       const scoped = filterSubmissionsForLiveSession(rows, sessionId);
       if (scoped.length > 0) {
         setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
       }
     });
     const pollLiveSubs = async () => {
-      if (selectedClassId) {
-        try {
-          const res = await apiRequestJson<{ submissions?: AnswerSubmission[] }>(
-            `/api/live-session?classId=${encodeURIComponent(selectedClassId)}`,
-            {},
-            lang,
-          );
-          const scoped = filterSubmissionsForLiveSession(res.data?.submissions ?? [], sessionId);
-          if (res.ok && scoped.length > 0) {
-            setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
-          }
-        } catch {
-          // Non-fatal
+      try {
+        const res = await apiRequestJson<{ submissions?: AnswerSubmission[] }>(
+          `/api/live-session?classId=${encodeURIComponent(selectedClassId)}`,
+          {},
+          lang,
+        );
+        const scoped = filterSubmissionsForLiveSession(res.data?.submissions ?? [], sessionId);
+        if (res.ok && scoped.length > 0) {
+          setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
         }
+      } catch {
+        // Non-fatal
       }
-      void onRefreshData();
     };
     void pollLiveSubs();
     const poll = window.setInterval(() => {
@@ -271,7 +496,7 @@ export function LiveQuizPresenterModal({
       unsub();
       window.clearInterval(poll);
     };
-  }, [lang, onRefreshData, phase, selectedClassId, sessionId]);
+  }, [isOnline, lang, selectedClassId, sessionId]);
 
   // Royalty-free focus background music during active question countdown
   useEffect(() => {
@@ -401,7 +626,33 @@ export function LiveQuizPresenterModal({
     });
   }, [durationSec, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
+  const handleStartFreshSession = useCallback(async () => {
+    const freshId = `live-${Date.now()}`;
+    const nowIso = new Date().toISOString();
+    clearLivePresenterRecovery();
+    setSessionId(freshId);
+    setLiveCloudSubs([]);
+    setPhase('lobby');
+    setQuestionIndex(0);
+    setQuestionStartedAt(nowIso);
+    setRemainingSec(durationSec);
+    setRecoveredBanner(false);
+    if (selectedClassId) {
+      setCloudRecoveryCheckedClass(normalizeClassCode(selectedClassId));
+      await pushLiveState({
+        classId: selectedClassId,
+        phase: 'lobby',
+        currentQuestionIndex: 0,
+        questionDurationSec: durationSec,
+        questionStartedAt: nowIso,
+        active: true,
+        overrideSessionId: freshId,
+      });
+    }
+  }, [durationSec, pushLiveState, selectedClassId]);
+
   const handleClosePresenter = useCallback(async () => {
+    clearLivePresenterRecovery();
     if (selectedClassId) {
       await pushLiveState({
         classId: selectedClassId,
@@ -529,28 +780,63 @@ export function LiveQuizPresenterModal({
                 : `Q ${questionIndex + 1} / ${lesson.questions.length}`}
             </span>
           )}
-          {cloudUid ? (
-            <span
-              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold ${
+          {!isOnline ? (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-200 border border-amber-400/50 text-[11px] font-bold">
+              <WifiOff className="w-3.5 h-3.5" />
+              <span>{lang === 'vi' ? 'Mất Wi-Fi · Đang giữ phiên' : 'Offline · Session Held'}</span>
+            </span>
+          ) : cloudUid ? (
+            <button
+              type="button"
+              onClick={() => void handleReconnectSync()}
+              disabled={reconnecting}
+              title={lang === 'vi' ? 'Đồng bộ lại phiên & Bảng xếp hạng ngay' : 'Re-sync session & leaderboard now'}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
                 cloudSynced
-                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25'
+                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25'
               }`}
             >
+              <RefreshCw className={`w-3 h-3 ${reconnecting ? 'animate-spin' : ''}`} />
               <span>
-                {cloudSynced
+                {reconnecting
                   ? lang === 'vi'
-                    ? 'Đồng bộ Cloud trực tiếp'
-                    : 'Live Cloud Sync'
-                  : lang === 'vi'
-                    ? 'Đang kết nối Cloud...'
-                    : 'Connecting Cloud...'}
+                    ? 'Đang đồng bộ...'
+                    : 'Syncing...'
+                  : cloudSynced
+                    ? lang === 'vi'
+                      ? 'Đồng bộ Cloud trực tiếp'
+                      : 'Live Cloud Sync'
+                    : lang === 'vi'
+                      ? 'Đồng bộ lại Cloud'
+                      : 'Re-sync Cloud'}
               </span>
-            </span>
+            </button>
           ) : (
             <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-500/30 text-[11px] font-semibold">
               {lang === 'vi' ? 'Chế độ cục bộ (bật Firestore để đồng bộ nhiều máy)' : 'Local mode'}
             </span>
+          )}
+          {(phase !== 'lobby' || mergedSubmissions.length > 0) && (
+            <button
+              type="button"
+              onClick={() => {
+                if (
+                  window.confirm(
+                    lang === 'vi'
+                      ? 'Bắt đầu phiên trình chiếu mới từ Câu 1 và làm mới Bảng xếp hạng trực tiếp? (Điểm đã lưu ở Tự chủ không bị mất)'
+                      : 'Start a brand-new live session from Q1 with a fresh live leaderboard?',
+                  )
+                ) {
+                  void handleStartFreshSession();
+                }
+              }}
+              title={lang === 'vi' ? 'Bắt đầu phiên mới từ Câu 1' : 'Start fresh session from Q1'}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">{lang === 'vi' ? 'Phiên mới' : 'New Session'}</span>
+            </button>
           )}
           <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200">
             <Music className="w-3.5 h-3.5 text-sky-400 shrink-0" />
@@ -594,23 +880,43 @@ export function LiveQuizPresenterModal({
         </div>
       </header>
 
-      {syncError && (
+      {!isOnline && (
+        <div className="px-6 py-2.5 bg-amber-500/20 border-b border-amber-400/40 text-amber-100 text-xs font-bold flex flex-wrap items-center justify-center gap-3">
+          <WifiOff className="w-4 h-4 text-amber-300 shrink-0" />
+          <span>
+            {lang === 'vi'
+              ? 'Đang mất kết nối Wi-Fi — Hệ thống đang GIỮ NGUYÊN màn hình trình chiếu và toàn bộ Bảng xếp hạng. Khi có mạng trở lại sẽ tự động đồng bộ tiếp!'
+              : 'Wi-Fi disconnected — Keeping your live session and full leaderboard safe. Will auto-sync as soon as network returns!'}
+          </span>
+        </div>
+      )}
+
+      {recoveredBanner && (
+        <div className="px-6 py-2 bg-emerald-500/20 border-b border-emerald-400/40 text-emerald-100 text-xs font-bold flex flex-wrap items-center justify-center gap-3">
+          <span>
+            {lang === 'vi'
+              ? `✓ Đã tự động khôi phục phiên trình chiếu đang chạy (Câu ${questionIndex + 1}/${lesson.questions.length} · ${standings.length} nhóm trên Bảng xếp hạng)!`
+              : `✓ Resumed active live session (Q${questionIndex + 1}/${lesson.questions.length} · ${standings.length} teams on leaderboard)!`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setRecoveredBanner(false)}
+            className="px-2 py-0.5 rounded bg-emerald-400/20 hover:bg-emerald-400/30 text-emerald-100 cursor-pointer"
+          >
+            {lang === 'vi' ? 'Đã hiểu' : 'Dismiss'}
+          </button>
+        </div>
+      )}
+
+      {syncError && isOnline && (
         <div className="px-6 py-2 bg-amber-500/20 border-b border-amber-500/30 text-amber-200 text-xs font-medium flex flex-wrap items-center justify-center gap-3">
           <span>⚠️ {syncError}</span>
-          {cloudUid && selectedClassId && (
+          {selectedClassId && (
             <button
               type="button"
-              onClick={() =>
-                void pushLiveState({
-                  classId: selectedClassId,
-                  phase,
-                  currentQuestionIndex: questionIndex,
-                  questionDurationSec: durationSec,
-                  questionStartedAt,
-                  active: true,
-                })
-              }
-              className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold cursor-pointer"
+              onClick={() => void handleReconnectSync()}
+              disabled={reconnecting}
+              className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
             >
               {lang === 'vi' ? 'Đồng bộ lại Cloud ngay' : 'Retry Cloud Sync'}
             </button>

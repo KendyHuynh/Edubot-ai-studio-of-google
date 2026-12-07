@@ -1918,6 +1918,8 @@ export function subscribeLiveQuizSession(
       ref,
       (snap) => {
         if (!snap.exists()) {
+          // Never kick students out on a transient offline cache miss
+          if (snap.metadata?.fromCache) return;
           onChange(null, null);
           return;
         }
@@ -1939,6 +1941,33 @@ export function subscribeLiveQuizSession(
     );
   } catch {
     return () => undefined;
+  }
+}
+
+/**
+ * One-shot fetch of an active Cloud Live Presentation session for a class (`LIVE-{CLASS}`)
+ * so Teacher Presenter can seamlessly resume an interrupted session & keep its leaderboard
+ * instead of accidentally overwriting it with a fresh lobby.
+ */
+export async function fetchActiveLiveQuizSessionFromCloud(
+  classId: string,
+): Promise<LiveQuizSession | null> {
+  if (!classId?.trim()) return null;
+  const docId = getLiveSessionDocId(classId);
+  try {
+    const ref = doc(db, 'publicWorkspaces', docId);
+    const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
+    if (!snap.exists()) return null;
+    const raw = snap.data() as Record<string, unknown>;
+    const parsed = decodeLiveSessionFromPublicDoc(raw);
+    if (!parsed || !parsed.active) return null;
+    const ts = Date.parse(parsed.updatedAt || '');
+    if (Number.isFinite(ts) && Date.now() - ts > 2 * 60 * 60 * 1000) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
   }
 }
 
