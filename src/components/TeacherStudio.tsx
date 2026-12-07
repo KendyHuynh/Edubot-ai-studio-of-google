@@ -67,7 +67,16 @@ import {
   firebaseGoogleSignIn,
   logoutGoogle,
 } from '../utils/googleDrive';
-import { apiRequestJson, isStaticHostingEnvironment } from '../utils/apiClient';
+import {
+  apiRequestJson,
+  isKnownStaticHostname,
+  isStaticHostingEnvironment,
+} from '../utils/apiClient';
+import {
+  generateLessonQuestionsInBrowser,
+  loadTeacherGeminiApiKey,
+  saveTeacherGeminiApiKey,
+} from '../utils/browserGeminiGenerator';
 import {
   buildStudentJoinUrl,
   buildTeacherPortalUrl,
@@ -207,6 +216,13 @@ export function TeacherStudio({
   );
   const [arena10Lesson, setArena10Lesson] = useState<Lesson | null>(null);
   const [confirmDeleteLessonId, setConfirmDeleteLessonId] = useState<string | null>(null);
+  const [teacherGeminiKey, setTeacherGeminiKey] = useState<string>(() =>
+    loadTeacherGeminiApiKey(),
+  );
+  const [showGeminiKeyBox, setShowGeminiKeyBox] = useState<boolean>(
+    () => isKnownStaticHostname() || isStaticHostingEnvironment(),
+  );
+  const [geminiKeySavedFlash, setGeminiKeySavedFlash] = useState<boolean>(false);
 
   // Student Submissions Archive & Manual Review/Override state
   const [reviewClassId, setReviewClassId] = useState<string>(
@@ -996,44 +1012,116 @@ export function TeacherStudio({
     setGenerating(true);
     setGenStatus(null);
     try {
-      const res = await apiRequestJson<{ lesson?: Lesson; error?: string }>(
-        '/api/lessons/generate',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+      let createdLesson: Lesson | null = null;
+      let usedBrowserGemini = false;
+      const cleanLocalKey = teacherGeminiKey.trim();
+
+      // 1) Try AI Studio / Express backend first when not on a guaranteed static host (github.io)
+      let needsBrowserFallback = isKnownStaticHostname();
+      if (!needsBrowserFallback) {
+        const res = await apiRequestJson<{ lesson?: Lesson; error?: string }>(
+          '/api/lessons/generate',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: lessonTitle.trim() || undefined,
+              sourceFileName,
+              textContent: textContent.trim() || undefined,
+              base64Data,
+              mimeType,
+              questionCount,
+              questionStyle,
+              assignedClassIds: targetClassIds,
+              language: lang,
+            }),
+          },
+          lang,
+        );
+        if (res.ok && res.data?.lesson) {
+          createdLesson = res.data.lesson;
+        } else if (
+          res.fromStaticFallback ||
+          res.status === 503 ||
+          /GEMINI_API_KEY/i.test(res.data?.error || '')
+        ) {
+          needsBrowserFallback = true;
+        } else {
+          throw new Error(res.data?.error || 'Không thể tạo bài học.');
+        }
+      }
+
+      // 2) On GitHub Pages (or when backend lacks GEMINI_API_KEY), call Gemini directly from Teacher's browser using Teacher's local API Key!
+      if (!createdLesson && needsBrowserFallback) {
+        if (!cleanLocalKey) {
+          setShowGeminiKeyBox(true);
+          throw new Error(
+            lang === 'vi'
+              ? 'Trang đang chạy trên GitHub Pages (hoặc máy chủ chưa cấu hình GEMINI_API_KEY). Thầy/Cô hãy dán Gemini API Key miễn phí từ Google AI Studio vào ô "Gemini API Key của GV" ngay bên trên rồi bấm Tạo lại nhé!'
+              : 'Running on GitHub Pages (or server has no GEMINI_API_KEY). Paste your free Gemini API Key from Google AI Studio into the box above and click Generate again!',
+          );
+        }
+        saveTeacherGeminiApiKey(cleanLocalKey);
+        const generated = await generateLessonQuestionsInBrowser(
+          {
             title: lessonTitle.trim() || undefined,
-            sourceFileName,
+            sourceFileName: sourceFileName || 'BaiHoc_CongDanSo.txt',
             textContent: textContent.trim() || undefined,
             base64Data,
             mimeType,
             questionCount,
             questionStyle,
-            assignedClassIds: targetClassIds,
             language: lang,
-          }),
-        },
-        lang,
-      );
-      const data = res.data;
-      if (!res.ok || !data?.lesson) {
-        throw new Error(data?.error || 'Không thể tạo bài học.');
+          },
+          cleanLocalKey,
+        );
+        const targetClasses =
+          targetClassIds.length > 0
+            ? targetClassIds
+            : classes[0]?.id
+              ? [classes[0].id]
+              : [];
+        const draftLesson: Lesson = {
+          id: `lesson-${Date.now()}`,
+          title: generated.title,
+          topic: generated.topic,
+          sourceFileName: sourceFileName || 'BaiHoc_CongDanSo.txt',
+          summary: generated.summary,
+          assignedClassIds: targetClasses,
+          createdAt: new Date().toISOString(),
+          questions: generated.questions,
+        };
+        const saveRes = await apiRequestJson<{ lesson?: Lesson; error?: string }>(
+          '/api/lessons/save-generated',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ lesson: draftLesson }),
+          },
+          lang,
+        );
+        createdLesson = saveRes.ok && saveRes.data?.lesson ? saveRes.data.lesson : draftLesson;
+        usedBrowserGemini = true;
+      }
+
+      if (!createdLesson) {
+        throw new Error('Không thể tạo bài học.');
       }
 
       // Permanently remember this AI-generated lesson + pre-saved answer keys in local vault
-      rememberAiLessons([data.lesson]);
+      rememberAiLessons([createdLesson]);
 
       if (cloudUser) {
-        await saveLessonToFirestore(data.lesson, cloudUser.uid);
-        await publishLatestPublicSnapshot(cloudUser.uid, { updatedLesson: data.lesson });
+        await saveLessonToFirestore(createdLesson, cloudUser.uid);
+        await publishLatestPublicSnapshot(cloudUser.uid, { updatedLesson: createdLesson });
       }
       await onRefreshData();
       setGenStatus({
         type: 'ok',
         text:
           lang === 'vi'
-            ? `Đã tạo và ghi nhớ "${data.lesson.title}" (${data.lesson.questions.length} câu kèm đáp án sẵn, chấm trực tiếp không cần AI) tới lớp ${targetClassIds.join(', ')}!`
-            : `Generated & saved "${data.lesson.title}" (${data.lesson.questions.length} pre-keyed questions, instant non-AI grading) for ${targetClassIds.join(', ')}!`,
+            ? `Đã tạo và ghi nhớ "${createdLesson.title}" (${createdLesson.questions.length} câu kèm đáp án sẵn${usedBrowserGemini ? ' · Gemini AI trực tiếp' : ''}) tới lớp ${createdLesson.assignedClassIds.join(', ')}!`
+            : `Generated & saved "${createdLesson.title}" (${createdLesson.questions.length} pre-keyed questions${usedBrowserGemini ? ' · Direct Gemini AI' : ''}) for ${createdLesson.assignedClassIds.join(', ')}!`,
       });
       setLessonTitle('');
       setTextContent('');
@@ -2017,6 +2105,97 @@ export function TeacherStudio({
                   );
                 })}
               </div>
+            </div>
+
+            {/* Direct Gemini AI Key panel for GitHub Pages (stored ONLY locally in Teacher browser) */}
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-indigo-900">
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  <span>
+                    {lang === 'vi'
+                      ? 'Tạo bài học AI trực tiếp trên GitHub Pages (Gemini API Key của GV)'
+                      : 'Direct AI Lesson Generation on GitHub Pages (Teacher Gemini API Key)'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowGeminiKeyBox((v) => !v)}
+                  className="text-xs font-semibold text-indigo-700 hover:underline cursor-pointer"
+                >
+                  {showGeminiKeyBox
+                    ? lang === 'vi'
+                      ? 'Thu gọn'
+                      : 'Hide'
+                    : teacherGeminiKey.trim()
+                      ? lang === 'vi'
+                        ? 'Đã lưu Key · Sửa'
+                        : 'Key Saved · Edit'
+                      : lang === 'vi'
+                        ? 'Nhập Gemini API Key'
+                        : 'Enter Gemini API Key'}
+                </button>
+              </div>
+              {showGeminiKeyBox && (
+                <div className="space-y-2">
+                  <p className="text-[11px] text-indigo-900/80 leading-relaxed">
+                    {lang === 'vi'
+                      ? 'Khi chạy trên GitHub Pages (không có Node.js backend của AI Studio), Thầy/Cô dán Gemini API Key miễn phí vào đây để tạo bộ câu hỏi trực tiếp. Key chỉ lưu riêng trên trình duyệt máy này, KHÔNG đồng bộ lên Cloud hay lộ cho học sinh.'
+                      : 'When running on static GitHub Pages, paste your free Gemini API Key here to generate lessons directly. Stored strictly in this browser only.'}{' '}
+                    <a
+                      href="https://aistudio.google.com/apikey"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-bold text-indigo-700 underline"
+                    >
+                      {lang === 'vi' ? 'Lấy API Key miễn phí tại Google AI Studio →' : 'Get a free key at Google AI Studio →'}
+                    </a>
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="password"
+                      value={teacherGeminiKey}
+                      onChange={(e) => {
+                        setTeacherGeminiKey(e.target.value);
+                        setGeminiKeySavedFlash(false);
+                      }}
+                      placeholder="AIzaSy..."
+                      autoComplete="off"
+                      className="flex-1 min-w-[200px] px-3 py-1.5 text-xs border border-indigo-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        saveTeacherGeminiApiKey(teacherGeminiKey);
+                        setGeminiKeySavedFlash(true);
+                      }}
+                      className="px-3 py-1.5 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
+                    >
+                      {lang === 'vi' ? 'Lưu Key trên máy này' : 'Save Key Locally'}
+                    </button>
+                    {teacherGeminiKey.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTeacherGeminiKey('');
+                          saveTeacherGeminiApiKey('');
+                          setGeminiKeySavedFlash(false);
+                        }}
+                        className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-600 cursor-pointer"
+                      >
+                        {lang === 'vi' ? 'Xóa' : 'Clear'}
+                      </button>
+                    )}
+                  </div>
+                  {geminiKeySavedFlash && teacherGeminiKey.trim() && (
+                    <p className="text-[11px] font-semibold text-emerald-700">
+                      {lang === 'vi'
+                        ? 'Đã lưu Gemini API Key trên trình duyệt máy GV! Thầy/Cô có thể bấm "Tạo bộ câu hỏi Công dân số" ngay bây giờ.'
+                        : 'Saved Gemini API Key locally! You can now generate AI lessons directly.'}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {genStatus && (

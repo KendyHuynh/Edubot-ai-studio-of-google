@@ -1395,6 +1395,49 @@ async function startServer() {
     }
   });
 
+  app.post('/api/lessons/save-generated', requireTeacherAuth, (req, res) => {
+    const incoming = (req.body as { lesson?: Lesson })?.lesson;
+    if (!incoming || !incoming.title?.trim() || !Array.isArray(incoming.questions) || incoming.questions.length === 0) {
+      res.status(400).json({ error: 'Dữ liệu bài học AI không hợp lệ.' });
+      return;
+    }
+    const store = loadStore();
+    const targetClasses =
+      incoming.assignedClassIds && incoming.assignedClassIds.length > 0
+        ? Array.from(new Set(incoming.assignedClassIds.map((c) => normalizeClassCode(c)).filter(Boolean)))
+        : store.classes[0]?.id
+          ? [store.classes[0].id]
+          : [];
+    const savedLesson: Lesson = {
+      ...incoming,
+      id: incoming.id || `lesson-${Date.now()}`,
+      assignedClassIds: targetClasses,
+      createdAt: incoming.createdAt || new Date().toISOString(),
+    };
+    store.lessons = [savedLesson, ...store.lessons.filter((l) => l.id !== savedLesson.id)];
+    for (const classId of targetClasses) {
+      store.notifications.unshift({
+        id: `notif-${Date.now()}-${classId}`,
+        classId,
+        lessonId: savedLesson.id,
+        title: `Bài tập mới: ${savedLesson.title}`,
+        message: `Giáo viên vừa giao ${savedLesson.questions.length} câu hỏi Công dân số cho lớp ${classId}. Hãy tra cứu từ khóa AI và chinh phục bảng xếp hạng!`,
+        createdAt: new Date().toISOString(),
+        readByGroupIds: [],
+      });
+    }
+    store.activityLogs.unshift({
+      id: `log-${Date.now()}`,
+      classId: targetClasses[0],
+      groupId: 'Giáo viên',
+      action: 'Tạo bài học AI',
+      detail: `${savedLesson.title} (${savedLesson.questions.length} câu hỏi · Giao cho ${targetClasses.join(', ')})`,
+      timestamp: new Date().toISOString(),
+    });
+    saveStore(store);
+    res.json({ lesson: savedLesson });
+  });
+
   // Update an existing lesson and its full questions list
   app.put('/api/lessons/:id', requireTeacherAuth, (req, res) => {
     const lessonId = req.params.id;

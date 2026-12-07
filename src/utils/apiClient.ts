@@ -5,15 +5,18 @@ import { HtmlInsteadOfJsonError, readJsonSafe } from './safeJson';
 
 let detectedStaticHost = false;
 
-export function isStaticHostingEnvironment(): boolean {
-  if (detectedStaticHost) return true;
+export function isKnownStaticHostname(): boolean {
   if (typeof window === 'undefined') return false;
   const { hostname, protocol } = window.location;
-  if (protocol === 'file:' || hostname.endsWith('.github.io')) {
+  return protocol === 'file:' || hostname.endsWith('.github.io');
+}
+
+export function isStaticHostingEnvironment(): boolean {
+  if (isKnownStaticHostname()) {
     detectedStaticHost = true;
     return true;
   }
-  return false;
+  return detectedStaticHost;
 }
 
 export interface ApiJsonResponse<T> {
@@ -42,7 +45,13 @@ export async function apiRequestJson<T = unknown>(
   const learnerToken = headers.get('x-learner-token') ?? undefined;
   const authedInit: RequestInit = { ...init, headers };
 
-  if (isStaticHostingEnvironment()) {
+  // Never permanently skip the real backend for AI lesson generation unless actually on github.io / file:
+  const isBackendRequiredAiRoute = url.startsWith('/api/lessons/generate');
+  const shouldShortcutStatic = isBackendRequiredAiRoute
+    ? isKnownStaticHostname()
+    : isStaticHostingEnvironment();
+
+  if (shouldShortcutStatic) {
     const local = await handleLocalApi(url, {
       method: authedInit.method,
       body: authedInit.body,
@@ -62,12 +71,16 @@ export async function apiRequestJson<T = unknown>(
     const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
 
     // Static hosts return 404/405 or HTML (index.html / 404.html) for /api/*
+    // Note: Do NOT permanently poison detectedStaticHost on transient 5xx proxy HTML pages in AI Studio!
+    const isTransientProxyHtml = res.status >= 500 && contentType.includes('text/html');
     if (
       res.status === 405 ||
       (res.status === 404 && !contentType.includes('application/json')) ||
-      contentType.includes('text/html')
+      (contentType.includes('text/html') && !isTransientProxyHtml)
     ) {
-      detectedStaticHost = true;
+      if (!isBackendRequiredAiRoute) {
+        detectedStaticHost = true;
+      }
       const local = await handleLocalApi(url, {
         method: authedInit.method,
         body: authedInit.body,
@@ -83,6 +96,8 @@ export async function apiRequestJson<T = unknown>(
     }
 
     const data = await readJsonSafe<T>(res, lang);
+    // Real backend JSON succeeded -> clear any stale static latch
+    detectedStaticHost = false;
     return {
       ok: res.ok,
       status: res.status,
@@ -91,7 +106,9 @@ export async function apiRequestJson<T = unknown>(
     };
   } catch (err) {
     if (err instanceof HtmlInsteadOfJsonError) {
-      detectedStaticHost = true;
+      if (!isBackendRequiredAiRoute) {
+        detectedStaticHost = true;
+      }
       const local = await handleLocalApi(url, {
         method: authedInit.method,
         body: authedInit.body,

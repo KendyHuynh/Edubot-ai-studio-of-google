@@ -1902,6 +1902,49 @@ export async function handleLocalApi(
     return { ok: true, status: 200, data: { ok: true, classes: store.classes } };
   }
 
+  // POST /api/lessons/save-generated (Persist AI lesson generated directly in Teacher browser on GitHub Pages)
+  if (pathname === '/api/lessons/save-generated' && method === 'POST') {
+    const incoming = (body as { lesson?: Lesson })?.lesson;
+    if (!incoming || !incoming.title?.trim() || !Array.isArray(incoming.questions) || incoming.questions.length === 0) {
+      return { ok: false, status: 400, data: { error: 'Dữ liệu bài học AI không hợp lệ.' } };
+    }
+    const store = loadLocalStore(storage);
+    const targetClasses =
+      incoming.assignedClassIds && incoming.assignedClassIds.length > 0
+        ? Array.from(new Set(incoming.assignedClassIds.map((c) => normalizeClassCode(c)).filter(Boolean)))
+        : store.classes[0]?.id
+          ? [store.classes[0].id]
+          : [];
+    const savedLesson: Lesson = {
+      ...incoming,
+      id: incoming.id || `lesson-${Date.now()}`,
+      assignedClassIds: targetClasses,
+      createdAt: incoming.createdAt || new Date().toISOString(),
+    };
+    store.lessons = [savedLesson, ...store.lessons.filter((l) => l.id !== savedLesson.id)];
+    for (const classId of targetClasses) {
+      store.notifications.unshift({
+        id: `notif-${Date.now()}-${classId}`,
+        classId,
+        lessonId: savedLesson.id,
+        title: `Bài tập mới: ${savedLesson.title}`,
+        message: `Giáo viên vừa giao ${savedLesson.questions.length} câu hỏi Công dân số cho lớp ${classId}. Hãy tra cứu từ khóa AI và chinh phục bảng xếp hạng!`,
+        createdAt: new Date().toISOString(),
+        readByGroupIds: [],
+      });
+    }
+    store.activityLogs.unshift({
+      id: `log-${Date.now()}`,
+      classId: targetClasses[0],
+      groupId: 'Giáo viên',
+      action: 'Tạo bài học AI',
+      detail: `${savedLesson.title} (${savedLesson.questions.length} câu hỏi · Giao cho ${targetClasses.join(', ')})`,
+      timestamp: new Date().toISOString(),
+    });
+    saveLocalStore(store, storage);
+    return { ok: true, status: 200, data: { lesson: savedLesson } };
+  }
+
   // POST /api/lessons/generate (static hosting notice)
   if (pathname === '/api/lessons/generate' && method === 'POST') {
     const lang = (body as { language?: Language }).language === 'en' ? 'en' : 'vi';
@@ -1911,8 +1954,8 @@ export async function handleLocalApi(
       data: {
         error:
           lang === 'vi'
-            ? 'Trang đang chạy trên máy chủ tĩnh GitHub Pages (không có Node.js để gọi Gemini AI trực tiếp). Thầy/cô có thể: (1) Tạo bộ đề AI trên AI Studio rồi đồng bộ Firestore hoặc Xuất/Nhập file JSON sang đây, hoặc (2) Chỉnh sửa trực tiếp kho bài học có sẵn.'
-            : 'Running on static GitHub Pages (no backend server for Gemini AI). Generate lessons in AI Studio and sync via Firestore or JSON Export/Import, or edit existing lessons directly.',
+            ? 'Trang đang chạy trên máy chủ tĩnh GitHub Pages (không có Node.js để gọi Gemini AI trực tiếp). Thầy/cô hãy nhập Gemini API Key cá nhân ngay ở ô bên trên để tạo bài AI trực tiếp tại đây, hoặc tạo trên AI Studio rồi đồng bộ Firestore.'
+            : 'Running on static GitHub Pages (no backend server). Paste your personal Gemini API Key above to generate AI lessons directly here, or generate in AI Studio and sync via Firestore.',
       },
     };
   }
