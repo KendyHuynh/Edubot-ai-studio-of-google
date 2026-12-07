@@ -26,6 +26,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { getCompetencyById, getDomainByCompetencyId } from '../shared/competencies';
+import { gradeShortAnswer, hasMultiFactorAndPattern } from '../shared/scoring';
 import {
   buildTenGroupQuestionBreakdown,
   buildTenGroupStandings,
@@ -39,6 +40,10 @@ import {
   TenGroupArenaState,
 } from '../shared/tenGroupArena';
 import { ClassRoom, Language, Lesson } from '../shared/types';
+import {
+  ShortAnswerBreakdownChips,
+  ShortAnswerKeyPills,
+} from './ShortAnswerBreakdownView';
 import { apiRequestJson } from '../utils/apiClient';
 import {
   CLASSROOM_MUSIC_THEMES,
@@ -941,6 +946,13 @@ export function TenGroupArenaHostModal({
                     <div className="text-xl font-black text-emerald-950">
                       {currentQuestion.correctAnswer}
                     </div>
+                    {currentQuestion.correctAnswer && (
+                      <ShortAnswerKeyPills
+                        correctPattern={currentQuestion.correctAnswer}
+                        lang={lang}
+                        variant="projector"
+                      />
+                    )}
                     {currentQuestion.explanation && (
                       <p className="text-sm text-emerald-900 leading-relaxed">
                         {currentQuestion.explanation}
@@ -990,8 +1002,8 @@ export function TenGroupArenaHostModal({
                     <div className="space-y-2 pt-1">
                       <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
                         {lang === 'vi'
-                          ? `Kết quả các nhóm ở câu này (${breakdown.correctCount}/${breakdown.totalAnswered} đúng)`
-                          : `Group Results for This Question (${breakdown.correctCount}/${breakdown.totalAnswered} correct)`}
+                          ? `Kết quả các nhóm ở câu này (${breakdown.correctCount}/${breakdown.totalAnswered} đạt điểm)`
+                          : `Group Results for This Question (${breakdown.correctCount}/${breakdown.totalAnswered} scored)`}
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         {breakdown.tabletSlots
@@ -1000,37 +1012,72 @@ export function TenGroupArenaHostModal({
                             if (b.totalPoints !== a.totalPoints) return b.totalPoints - a.totalPoints;
                             return a.elapsedMs - b.elapsedMs;
                           })
-                          .map((slot) => (
-                            <div
-                              key={slot.tabletNumber}
-                              className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
-                                slot.isCorrect
-                                  ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
-                                  : 'border-rose-200 bg-rose-50/70 text-rose-950'
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <p className="font-extrabold truncate">
-                                  {lang === 'vi'
-                                    ? `Máy ${String(slot.tabletNumber).padStart(2, '0')}`
-                                    : `Tab ${String(slot.tabletNumber).padStart(2, '0')}`}
-                                  {slot.groupName ? ` · ${slot.groupName}` : ''}
-                                </p>
-                                <p className="text-[11px] opacity-85 truncate">
-                                  “{slot.userAnswer}” · {(slot.elapsedMs / 1000).toFixed(1)}s
-                                </p>
-                              </div>
-                              <span
-                                className={`shrink-0 font-mono font-black px-2 py-0.5 rounded-lg ${
-                                  slot.isCorrect
-                                    ? 'bg-emerald-600 text-white'
-                                    : 'bg-rose-600 text-white'
+                          .map((slot) => {
+                            const isMultiKey =
+                              (currentQuestion.type === 'short_answer' ||
+                                currentQuestion.type === 'fill_blank') &&
+                              Boolean(currentQuestion.correctAnswer) &&
+                              hasMultiFactorAndPattern(currentQuestion.correctAnswer ?? '');
+                            const multiGrade =
+                              isMultiKey && currentQuestion.correctAnswer
+                                ? gradeShortAnswer(slot.userAnswer, currentQuestion.correctAnswer, 100)
+                                : null;
+                            const isPartial = multiGrade
+                              ? multiGrade.status === 'partial'
+                              : Boolean(slot.isCorrect) && slot.totalPoints > 0 && slot.totalPoints < 100;
+
+                            return (
+                              <div
+                                key={slot.tabletNumber}
+                                className={`rounded-xl border px-3 py-2 text-xs space-y-1.5 ${
+                                  isPartial
+                                    ? 'border-amber-300 bg-amber-50/80 text-amber-950'
+                                    : slot.isCorrect
+                                      ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+                                      : 'border-rose-200 bg-rose-50/70 text-rose-950'
                                 }`}
                               >
-                                {slot.isCorrect ? `+${slot.totalPoints}đ` : '0đ'}
-                              </span>
-                            </div>
-                          ))}
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="font-extrabold truncate">
+                                      {lang === 'vi'
+                                        ? `Máy ${String(slot.tabletNumber).padStart(2, '0')}`
+                                        : `Tab ${String(slot.tabletNumber).padStart(2, '0')}`}
+                                      {slot.groupName ? ` · ${slot.groupName}` : ''}
+                                    </p>
+                                    <p className="text-[11px] opacity-85 truncate">
+                                      “{slot.userAnswer}” · {(slot.elapsedMs / 1000).toFixed(1)}s
+                                    </p>
+                                  </div>
+                                  <span
+                                    className={`shrink-0 font-mono font-black px-2 py-0.5 rounded-lg ${
+                                      isPartial
+                                        ? 'bg-amber-500 text-white'
+                                        : slot.isCorrect
+                                          ? 'bg-emerald-600 text-white'
+                                          : 'bg-rose-600 text-white'
+                                    }`}
+                                  >
+                                    {multiGrade
+                                      ? `${multiGrade.matchedCount}/${multiGrade.totalCount} · +${slot.totalPoints}đ`
+                                      : slot.isCorrect
+                                        ? `+${slot.totalPoints}đ`
+                                        : '0đ'}
+                                  </span>
+                                </div>
+                                {multiGrade && multiGrade.status !== 'full' && (
+                                  <ShortAnswerBreakdownChips
+                                    matchedKeywords={multiGrade.matchedKeywords}
+                                    missingKeywords={multiGrade.missingKeywords}
+                                    matchedCount={multiGrade.matchedCount}
+                                    totalCount={multiGrade.totalCount}
+                                    lang={lang}
+                                    compact
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
                       </div>
                     </div>
                   )}

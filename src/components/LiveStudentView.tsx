@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   Award,
@@ -18,7 +19,12 @@ import {
   filterSubmissionsForLiveSession,
   getLiveSessionDocId,
 } from '../shared/liveSession';
-import { formatTrueFalseMultiAnswer, getTabletSlotKey } from '../shared/scoring';
+import {
+  formatTrueFalseMultiAnswer,
+  getTabletSlotKey,
+  gradeShortAnswer,
+  hasMultiFactorAndPattern,
+} from '../shared/scoring';
 import {
   AnswerSubmission,
   Language,
@@ -29,6 +35,7 @@ import {
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
 import { classroomMusic } from '../utils/classroomMusicEngine';
+import { ShortAnswerBreakdownChips } from './ShortAnswerBreakdownView';
 
 interface LiveStudentViewProps {
   liveSession: LiveQuizSession;
@@ -56,6 +63,7 @@ interface RecordedQuestionResult {
   questionId: string;
   userAnswer: string;
   isCorrect: boolean;
+  basePoints?: number;
   totalPoints: number;
   speedBonus: number;
   feedbackText: string;
@@ -184,6 +192,7 @@ export function LiveStudentView({
         questionId: currentQuestion.id,
         userAnswer: myCurrentCloudSub.userAnswer,
         isCorrect: myCurrentCloudSub.isCorrect,
+        basePoints: myCurrentCloudSub.basePoints,
         totalPoints: myCurrentCloudSub.totalPoints,
         speedBonus: myCurrentCloudSub.speedBonus,
         feedbackText: myCurrentCloudSub.feedbackText,
@@ -299,6 +308,7 @@ export function LiveStudentView({
             questionId: currentQuestion.id,
             userAnswer: sub.userAnswer,
             isCorrect: sub.isCorrect,
+            basePoints: sub.basePoints,
             totalPoints: sub.totalPoints,
             speedBonus: sub.speedBonus,
             feedbackText: sub.feedbackText,
@@ -640,70 +650,133 @@ export function LiveStudentView({
       )}
 
       {/* PHASE 3: REVEAL (Team Result on Just-Finished Question) */}
-      {liveSession.phase === 'reveal' && (
-        <div
-          className={`rounded-3xl p-7 sm:p-9 text-center space-y-4 border-2 shadow-xs ${
-            myCurrentResult?.isCorrect
-              ? 'bg-emerald-50 border-emerald-300'
-              : myCurrentResult
-                ? 'bg-rose-50 border-rose-200'
-                : 'bg-slate-50 border-slate-200'
-          }`}
-        >
-          {myCurrentResult?.isCorrect ? (
-            <CheckCircle2 className="w-14 h-14 text-emerald-600 mx-auto" />
-          ) : myCurrentResult ? (
-            <XCircle className="w-14 h-14 text-rose-500 mx-auto" />
-          ) : (
-            <Clock className="w-12 h-12 text-slate-400 mx-auto" />
-          )}
+      {liveSession.phase === 'reveal' &&
+        (() => {
+          const correctKey = currentQuestion?.correctAnswer || '';
+          const isMultiShort =
+            Boolean(myCurrentResult) &&
+            (currentQuestion?.type === 'short_answer' ||
+              currentQuestion?.type === 'fill_blank') &&
+            Boolean(correctKey) &&
+            hasMultiFactorAndPattern(correctKey);
+          const multiGrade =
+            isMultiShort && myCurrentResult
+              ? gradeShortAnswer(myCurrentResult.userAnswer, correctKey, 100)
+              : null;
+          const isPartial =
+            multiGrade
+              ? multiGrade.status === 'partial'
+              : Boolean(
+                  myCurrentResult?.isCorrect &&
+                    ((typeof myCurrentResult.basePoints === 'number' &&
+                      myCurrentResult.basePoints > 0 &&
+                      myCurrentResult.basePoints < 100) ||
+                      (myCurrentResult.totalPoints > 0 && myCurrentResult.totalPoints < 100)),
+                );
 
-          <div className="space-y-1">
-            <p className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
-              {lang === 'vi'
-                ? `Kết quả Câu ${liveSession.currentQuestionIndex + 1} / ${liveSession.totalQuestions}`
-                : `Question ${liveSession.currentQuestionIndex + 1} Result`}
-            </p>
-            <h2 className="text-2xl sm:text-3xl font-black text-slate-900">
-              {myCurrentResult?.isCorrect
-                ? lang === 'vi'
-                  ? `Chính xác! +${myCurrentResult.totalPoints} điểm`
-                  : `Correct! +${myCurrentResult.totalPoints} pts`
-                : myCurrentResult
-                  ? lang === 'vi'
-                    ? 'Chưa chính xác · +0 điểm'
-                    : 'Not quite · +0 pts'
-                  : lang === 'vi'
-                    ? 'Nhóm em chưa kịp trả lời câu này'
-                    : 'No answer submitted in time'}
-            </h2>
-          </div>
+          return (
+            <div
+              className={`rounded-3xl p-7 sm:p-9 text-center space-y-4 border-2 shadow-xs ${
+                isPartial
+                  ? 'bg-amber-50 border-amber-300'
+                  : myCurrentResult?.isCorrect
+                    ? 'bg-emerald-50 border-emerald-300'
+                    : myCurrentResult
+                      ? 'bg-rose-50 border-rose-200'
+                      : 'bg-slate-50 border-slate-200'
+              }`}
+            >
+              {isPartial ? (
+                <AlertCircle className="w-14 h-14 text-amber-500 mx-auto" />
+              ) : myCurrentResult?.isCorrect ? (
+                <CheckCircle2 className="w-14 h-14 text-emerald-600 mx-auto" />
+              ) : myCurrentResult ? (
+                <XCircle className="w-14 h-14 text-rose-500 mx-auto" />
+              ) : (
+                <Clock className="w-12 h-12 text-slate-400 mx-auto" />
+              )}
 
-          {myCurrentResult?.explanation && (
-            <p className="text-sm sm:text-base text-slate-700 bg-white/80 border border-slate-200 rounded-2xl p-4 max-w-2xl mx-auto">
-              {myCurrentResult.explanation}
-            </p>
-          )}
+              <div className="space-y-1">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                  {lang === 'vi'
+                    ? `Kết quả Câu ${liveSession.currentQuestionIndex + 1} / ${liveSession.totalQuestions}`
+                    : `Question ${liveSession.currentQuestionIndex + 1} Result`}
+                </p>
+                <h2 className="text-2xl sm:text-3xl font-black text-slate-900">
+                  {isPartial && myCurrentResult
+                    ? multiGrade
+                      ? lang === 'vi'
+                        ? `Đúng một phần (${multiGrade.matchedCount}/${multiGrade.totalCount} ý) · +${myCurrentResult.totalPoints} điểm`
+                        : `Partial Match (${multiGrade.matchedCount}/${multiGrade.totalCount}) · +${myCurrentResult.totalPoints} pts`
+                      : lang === 'vi'
+                        ? `Đúng một phần · +${myCurrentResult.totalPoints} điểm`
+                        : `Partial Credit · +${myCurrentResult.totalPoints} pts`
+                    : myCurrentResult?.isCorrect
+                      ? multiGrade
+                        ? lang === 'vi'
+                          ? `Chính xác hoàn toàn (${multiGrade.matchedCount}/${multiGrade.totalCount} ý)! +${myCurrentResult.totalPoints} điểm`
+                          : `Complete Match (${multiGrade.matchedCount}/${multiGrade.totalCount})! +${myCurrentResult.totalPoints} pts`
+                        : lang === 'vi'
+                          ? `Chính xác hoàn toàn! +${myCurrentResult.totalPoints} điểm`
+                          : `Correct! +${myCurrentResult.totalPoints} pts`
+                      : myCurrentResult
+                        ? lang === 'vi'
+                          ? 'Chưa chính xác · +0 điểm'
+                          : 'Not quite · +0 pts'
+                        : lang === 'vi'
+                          ? 'Nhóm em chưa kịp trả lời câu này'
+                          : 'No answer submitted in time'}
+                </h2>
+              </div>
 
-          {myStanding && (
-            <div className="inline-flex items-center gap-3 px-5 py-2.5 rounded-2xl bg-white border border-slate-200 text-sm font-extrabold text-slate-900 tabular-nums">
-              <span>
-                {lang === 'vi' ? `Tổng điểm hiện tại: ${myStanding.totalScore.toLocaleString('vi-VN')}đ` : `Total: ${myStanding.totalScore} pts`}
-              </span>
-              <span>·</span>
-              <span className="text-sky-700">
-                {lang === 'vi' ? `Tạm xếp hạng #${myStanding.rank}` : `Current Rank #${myStanding.rank}`}
-              </span>
+              {myCurrentResult?.feedbackText && (
+                <p className="text-sm font-semibold text-slate-800 max-w-2xl mx-auto">
+                  {myCurrentResult.feedbackText}
+                </p>
+              )}
+
+              {multiGrade && (
+                <div className="max-w-2xl mx-auto bg-white/85 border border-slate-200 rounded-2xl p-4">
+                  <ShortAnswerBreakdownChips
+                    matchedKeywords={multiGrade.matchedKeywords}
+                    missingKeywords={multiGrade.missingKeywords}
+                    matchedCount={multiGrade.matchedCount}
+                    totalCount={multiGrade.totalCount}
+                    lang={lang}
+                  />
+                </div>
+              )}
+
+              {myCurrentResult?.explanation && (
+                <p className="text-sm sm:text-base text-slate-700 bg-white/80 border border-slate-200 rounded-2xl p-4 max-w-2xl mx-auto">
+                  {myCurrentResult.explanation}
+                </p>
+              )}
+
+              {myStanding && (
+                <div className="inline-flex items-center gap-3 px-5 py-2.5 rounded-2xl bg-white border border-slate-200 text-sm font-extrabold text-slate-900 tabular-nums">
+                  <span>
+                    {lang === 'vi'
+                      ? `Tổng điểm hiện tại: ${myStanding.totalScore.toLocaleString('vi-VN')}đ`
+                      : `Total: ${myStanding.totalScore} pts`}
+                  </span>
+                  <span>·</span>
+                  <span className="text-sky-700">
+                    {lang === 'vi'
+                      ? `Tạm xếp hạng #${myStanding.rank}`
+                      : `Current Rank #${myStanding.rank}`}
+                  </span>
+                </div>
+              )}
+
+              <p className="text-xs text-slate-500">
+                {lang === 'vi'
+                  ? 'Chờ Thầy/Cô mở Bảng Xếp Hạng hoặc chuyển sang câu tiếp theo...'
+                  : 'Waiting for teacher to show standings or next question...'}
+              </p>
             </div>
-          )}
-
-          <p className="text-xs text-slate-500">
-            {lang === 'vi'
-              ? 'Chờ Thầy/Cô mở Bảng Xếp Hạng hoặc chuyển sang câu tiếp theo...'
-              : 'Waiting for teacher to show standings or next question...'}
-          </p>
-        </div>
-      )}
+          );
+        })()}
 
       {/* PHASE 4: LEADERBOARD AFTER EACH QUESTION */}
       {liveSession.phase === 'leaderboard' && (

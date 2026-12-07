@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   Award,
@@ -21,7 +22,15 @@ import {
   XCircle,
 } from 'lucide-react';
 import { getCompetencyById, getDomainByCompetencyId } from '../shared/competencies';
-import { formatTrueFalseMultiAnswer } from '../shared/scoring';
+import {
+  formatTrueFalseMultiAnswer,
+  gradeShortAnswer,
+  hasMultiFactorAndPattern,
+} from '../shared/scoring';
+import {
+  ShortAnswerBreakdownChips,
+  ShortAnswerKeyPills,
+} from './ShortAnswerBreakdownView';
 import {
   buildTenGroupQuestionBreakdown,
   buildTenGroupStandings,
@@ -1067,41 +1076,88 @@ export function TenGroupArenaStudentView({
 
           {/* Group's personal result on this question */}
           {myCurrentSubmission ? (
-            <div
-              className={`rounded-2xl border-2 p-4 flex flex-wrap items-center justify-between gap-3 ${
-                myCurrentSubmission.isCorrect
-                  ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
-                  : 'border-rose-300 bg-rose-50 text-rose-900'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                {myCurrentSubmission.isCorrect ? (
-                  <CheckCircle2 className="h-8 w-8 text-emerald-600 shrink-0" />
-                ) : (
-                  <XCircle className="h-8 w-8 text-rose-600 shrink-0" />
-                )}
-                <div>
-                  <p className="font-extrabold text-base">
-                    {myCurrentSubmission.feedbackText}
-                  </p>
-                  <p className="text-xs font-semibold opacity-85">
-                    {lang === 'vi'
-                      ? `Nhóm chọn: "${myCurrentSubmission.userAnswer}" · Thời gian ${(myCurrentSubmission.elapsedMs / 1000).toFixed(1)}s`
-                      : `Your answer: "${myCurrentSubmission.userAnswer}" · Time ${(myCurrentSubmission.elapsedMs / 1000).toFixed(1)}s`}
-                  </p>
-                </div>
-              </div>
-              <div className="text-right">
-                <div className="text-2xl font-black">+{myCurrentSubmission.totalPoints}</div>
-                {myCurrentSubmission.speedBonus > 0 && (
-                  <div className="text-xs font-bold">
-                    {lang === 'vi'
-                      ? `Gồm +${myCurrentSubmission.speedBonus} thưởng tốc độ`
-                      : `Includes +${myCurrentSubmission.speedBonus} speed`}
+            (() => {
+              const revealedKey = effectiveRevealedAnswer?.correctAnswer || '';
+              const isMultiShort =
+                (currentQuestion?.type === 'short_answer' ||
+                  currentQuestion?.type === 'fill_blank') &&
+                Boolean(revealedKey) &&
+                hasMultiFactorAndPattern(revealedKey);
+              const multiGrade = isMultiShort
+                ? gradeShortAnswer(myCurrentSubmission.userAnswer, revealedKey, 100)
+                : null;
+              const isPartial =
+                multiGrade
+                  ? multiGrade.status === 'partial'
+                  : myCurrentSubmission.isCorrect &&
+                    myCurrentSubmission.basePoints > 0 &&
+                    myCurrentSubmission.basePoints < 100;
+
+              return (
+                <div
+                  className={`rounded-2xl border-2 p-4 space-y-3 ${
+                    isPartial
+                      ? 'border-amber-300 bg-amber-50 text-amber-950'
+                      : myCurrentSubmission.isCorrect
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                        : 'border-rose-300 bg-rose-50 text-rose-900'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      {isPartial ? (
+                        <AlertCircle className="h-8 w-8 text-amber-600 shrink-0" />
+                      ) : myCurrentSubmission.isCorrect ? (
+                        <CheckCircle2 className="h-8 w-8 text-emerald-600 shrink-0" />
+                      ) : (
+                        <XCircle className="h-8 w-8 text-rose-600 shrink-0" />
+                      )}
+                      <div>
+                        <p className="font-extrabold text-base">
+                          {multiGrade
+                            ? multiGrade.status === 'full'
+                              ? lang === 'vi'
+                                ? `Chính xác hoàn toàn (${multiGrade.matchedCount}/${multiGrade.totalCount} ý)!`
+                                : `Complete Match (${multiGrade.matchedCount}/${multiGrade.totalCount})!`
+                              : multiGrade.status === 'partial'
+                                ? lang === 'vi'
+                                  ? `Đúng một phần (${multiGrade.matchedCount}/${multiGrade.totalCount} ý)`
+                                  : `Partial Match (${multiGrade.matchedCount}/${multiGrade.totalCount})`
+                                : lang === 'vi'
+                                  ? `Chưa chính xác (0/${multiGrade.totalCount} ý)`
+                                  : `Not quite (0/${multiGrade.totalCount})`
+                            : myCurrentSubmission.feedbackText}
+                        </p>
+                        <p className="text-xs font-semibold opacity-85">
+                          {lang === 'vi'
+                            ? `Nhóm trả lời: "${myCurrentSubmission.userAnswer}" · Thời gian ${(myCurrentSubmission.elapsedMs / 1000).toFixed(1)}s`
+                            : `Your answer: "${myCurrentSubmission.userAnswer}" · Time ${(myCurrentSubmission.elapsedMs / 1000).toFixed(1)}s`}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-2xl font-black">+{myCurrentSubmission.totalPoints}</div>
+                      {myCurrentSubmission.speedBonus > 0 && (
+                        <div className="text-xs font-bold">
+                          {lang === 'vi'
+                            ? `Gồm +${myCurrentSubmission.speedBonus} thưởng tốc độ`
+                            : `Includes +${myCurrentSubmission.speedBonus} speed`}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                )}
-              </div>
-            </div>
+                  {multiGrade && (
+                    <ShortAnswerBreakdownChips
+                      matchedKeywords={multiGrade.matchedKeywords}
+                      missingKeywords={multiGrade.missingKeywords}
+                      matchedCount={multiGrade.matchedCount}
+                      totalCount={multiGrade.totalCount}
+                      lang={lang}
+                    />
+                  )}
+                </div>
+              );
+            })()
           ) : (
             <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm font-bold text-slate-700">
               {lang === 'vi'
@@ -1119,6 +1175,11 @@ export function TenGroupArenaStudentView({
               <div className="text-base sm:text-lg font-black text-teal-950">
                 {effectiveRevealedAnswer.correctAnswer}
               </div>
+              <ShortAnswerKeyPills
+                correctPattern={effectiveRevealedAnswer.correctAnswer}
+                lang={lang}
+                variant="projector"
+              />
               {effectiveRevealedAnswer.explanation && (
                 <p className="text-sm text-slate-700 leading-relaxed">
                   {effectiveRevealedAnswer.explanation}

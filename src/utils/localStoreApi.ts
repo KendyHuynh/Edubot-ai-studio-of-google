@@ -620,6 +620,7 @@ type LocalGradeResult =
       officialSubmission?: AnswerSubmission;
       alreadySubmitted?: boolean;
       evaluation?: AnswerEvaluation;
+      correctAnswer?: string;
     }
   | { status: 'forbidden' }
   | { status: 'not_found' };
@@ -830,7 +831,13 @@ function gradeOneLocally(
     timestamp: submission.submittedAt,
   });
 
-  return { status: 'ok', submission, officialSubmission: submission, evaluation };
+  return {
+    status: 'ok',
+    submission,
+    officialSubmission: submission,
+    evaluation,
+    correctAnswer: resolvedCorrectAnswer,
+  };
 }
 
 export interface LocalApiResult {
@@ -2286,6 +2293,7 @@ export async function handleLocalApi(
       }
     }
     const leaderboard = buildLeaderboard(item.classId, store.submissions, lang);
+    const isLiveResponse = Boolean(item.liveSessionId?.trim());
     return {
       ok: true,
       status: 200,
@@ -2293,6 +2301,8 @@ export async function handleLocalApi(
         submission,
         officialSubmission: officialSubmission ?? null,
         alreadySubmitted: Boolean(alreadySubmitted),
+        evaluation: isLiveResponse ? undefined : graded.evaluation,
+        correctAnswer: isLiveResponse ? undefined : graded.correctAnswer,
         leaderboard,
       },
     };

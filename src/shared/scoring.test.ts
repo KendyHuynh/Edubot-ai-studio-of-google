@@ -11,8 +11,10 @@ import {
   evaluateAnswerMatch,
   formatGroupId,
   formatTrueFalseMultiAnswer,
+  gradeShortAnswer,
   isAnswerMatch,
   normalizedFuzzySimilarity,
+  parseShortAnswerClauses,
   parseTrueFalseMultiAnswer,
   parseTrueFalseToken,
 } from './scoring';
@@ -377,4 +379,104 @@ test('true_false and true_false_multi parsing, proportional partial-credit gradi
   const msg4En = buildGradingFeedback('Blue Star', tfm4, calculatePoints(true, 20000, 'true_false_multi', 1), 'en');
   assert.match(msg4En, /4\/4 True\/False statements/);
 });
+
+test('gradeShortAnswer supports AND (+/&), OR (|), Vietnamese normalization, Levenshtein typos, and proportional partial scoring', () => {
+  const key = 'Rõ ràng + Lịch sự + Tôn trọng + An toàn';
+
+  // 1. Full 4/4 match
+  const full = gradeShortAnswer('Rõ ràng, lịch sự, tôn trọng, an toàn', key, 1000);
+  assert.equal(full.matchedCount, 4);
+  assert.equal(full.totalCount, 4);
+  assert.equal(full.score, 1000);
+  assert.equal(full.status, 'full');
+  assert.deepEqual(full.matchedKeywords, ['Rõ ràng', 'Lịch sự', 'Tôn trọng', 'An toàn']);
+  assert.deepEqual(full.missingKeywords, []);
+
+  // 2. Partial 3/4 match -> 750 / 1000 points with exact matched/missing lists
+  const partial3 = gradeShortAnswer('Rõ ràng; lịch sự - tôn trọng', key, 1000);
+  assert.equal(partial3.matchedCount, 3);
+  assert.equal(partial3.totalCount, 4);
+  assert.equal(partial3.score, 750);
+  assert.equal(partial3.status, 'partial');
+  assert.deepEqual(partial3.matchedKeywords, ['Rõ ràng', 'Lịch sự', 'Tôn trọng']);
+  assert.deepEqual(partial3.missingKeywords, ['An toàn']);
+
+  // 3. Accent-insensitive + Levenshtein <= 1 typo tolerance ("tôn trọg", "lịch sữ") + compact slash
+  const fuzzy4 = gradeShortAnswer('ro rang/lịch sữ/tôn trọg/an toan', key, 1000);
+  assert.equal(fuzzy4.matchedCount, 4);
+  assert.equal(fuzzy4.score, 1000);
+  assert.equal(fuzzy4.status, 'full');
+  assert.equal(fuzzy4.usedFuzzyMatch, true);
+
+  // 4. Missing space typo ("tontrong" vs "ton trong", distance = 1, length 9 >= 6)
+  const noSpace = gradeShortAnswer('ro rang, lich su, tontrong, an toan', key, 1000);
+  assert.equal(noSpace.matchedCount, 4);
+  assert.equal(noSpace.score, 1000);
+
+  // 5. Combined AND (+ or &) + OR (|) synonym mode
+  const combinedKey = 'Rõ ràng + Lịch sự + Tôn trọng + An toàn | Bảo mật';
+  assert.equal(parseShortAnswerClauses(combinedKey).length, 4);
+
+  const combinedMatch = gradeShortAnswer('Rõ ràng, lịch sự, tôn trọng và bảo mật', combinedKey, 1000);
+  assert.equal(combinedMatch.matchedCount, 4);
+  assert.equal(combinedMatch.score, 1000);
+  assert.ok(combinedMatch.matchedKeywords.includes('Bảo mật'));
+
+  const combinedAmp = gradeShortAnswer('Rõ ràng, lịch sự, tôn trọng, bảo mật', 'Rõ ràng & Lịch sự & Tôn trọng & An toàn | Bảo mật', 1000);
+  assert.equal(combinedAmp.matchedCount, 4);
+
+  const combinedMissing = gradeShortAnswer('Rõ ràng, lịch sự', combinedKey, 1000);
+  assert.equal(combinedMissing.matchedCount, 2);
+  assert.equal(combinedMissing.score, 500);
+  assert.deepEqual(combinedMissing.missingKeywords, ['Tôn trọng', 'An toàn / Bảo mật']);
+
+  // 6. Negation guard: "không tôn trọng" must NOT count as matching "Tôn trọng"
+  const negated = gradeShortAnswer('không rõ ràng, không tôn trọng', key, 1000);
+  assert.equal(negated.matchedCount, 0);
+  assert.equal(negated.score, 0);
+  assert.equal(negated.status, 'wrong');
+});
+
+test('evaluateAnswerMatch, calculatePoints, and buildGradingFeedback handle multi-factor short_answer end-to-end', () => {
+  const key = 'Rõ ràng + Lịch sự + Tôn trọng + An toàn | Bảo mật';
+
+  // Full 4/4 gets full 100 base + full +50 speed bonus = 150
+  const evFull = evaluateAnswerMatch('Rõ ràng, lịch sự, tôn trọg, bảo mật', key, 'short_answer');
+  assert.equal(evFull.isCorrect, true);
+  assert.equal(evFull.creditFactor, 1);
+  assert.equal(evFull.matchedCount, 4);
+  assert.equal(evFull.totalCount, 4);
+  assert.equal(evFull.isMultiFactor, true);
+  const ptsFull = calculatePoints(evFull.isCorrect, 15000, 'short_answer', evFull.creditFactor);
+  assert.equal(ptsFull.basePoints, 100);
+  assert.equal(ptsFull.speedBonus, 50);
+  assert.equal(ptsFull.totalPoints, 150);
+  const fbFull = buildGradingFeedback('Nhóm 1', evFull, ptsFull, 'vi');
+  assert.match(fbFull, /Chính xác hoàn toàn \(4\/4 ý\)/);
+
+  // Partial 3/4 gets proportional 75 base + 0 speed bonus = 75 (strictly below 4/4!)
+  const evPartial = evaluateAnswerMatch('Rõ ràng, lịch sự, tôn trọng', key, 'short_answer');
+  assert.equal(evPartial.isCorrect, true);
+  assert.equal(evPartial.creditFactor, 0.75);
+  assert.equal(evPartial.matchTier, 'fuzzy_partial');
+  assert.deepEqual(evPartial.matchedKeywords, ['Rõ ràng', 'Lịch sự', 'Tôn trọng']);
+  assert.deepEqual(evPartial.missingKeywords, ['An toàn / Bảo mật']);
+  const ptsPartial = calculatePoints(evPartial.isCorrect, 10000, 'short_answer', evPartial.creditFactor);
+  assert.equal(ptsPartial.basePoints, 75);
+  assert.equal(ptsPartial.speedBonus, 0);
+  assert.equal(ptsPartial.totalPoints, 75);
+  const fbPartial = buildGradingFeedback('Nhóm 2', evPartial, ptsPartial, 'vi');
+  assert.match(fbPartial, /Đúng một phần \(3\/4 ý\)/);
+  assert.match(fbPartial, /Còn thiếu: An toàn \/ Bảo mật/);
+
+  // Wrong 0/4 gets 0 points
+  const evWrong = evaluateAnswerMatch('nói nhanh và dài dòng', key, 'short_answer');
+  assert.equal(evWrong.isCorrect, false);
+  assert.equal(evWrong.creditFactor, 0);
+  const ptsWrong = calculatePoints(evWrong.isCorrect, 10000, 'short_answer', evWrong.creditFactor);
+  assert.equal(ptsWrong.totalPoints, 0);
+  const fbWrong = buildGradingFeedback('Nhóm 3', evWrong, ptsWrong, 'vi');
+  assert.match(fbWrong, /Chưa chính xác \(0\/4 ý\)/);
+});
+
 

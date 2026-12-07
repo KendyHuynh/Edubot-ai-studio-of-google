@@ -271,12 +271,17 @@ export type AnswerMatchTier =
 
 export interface AnswerEvaluation {
   isCorrect: boolean;
-  /** 1.0 = full credit, 0.7..0.85 = partial credit for near-match/typos, 0 = wrong */
+  /** 1.0 = full credit, 0.25..0.85 = partial credit for multi-factor/near-match/typos, 0 = wrong */
   creditFactor: number;
   /** 0..1 combined fuzzy similarity score */
   similarity: number;
   matchTier: AnswerMatchTier;
   matchedVariant?: string;
+  matchedKeywords?: string[];
+  missingKeywords?: string[];
+  matchedCount?: number;
+  totalCount?: number;
+  isMultiFactor?: boolean;
 }
 
 /**
@@ -783,9 +788,272 @@ export function formatTrueFalseMultiAnswer(values: Array<boolean | null>): strin
     .join(' | ');
 }
 
+export interface ShortAnswerClause {
+  /** Clean display label for the required idea (primary keyword or "A / B") */
+  label: string;
+  /** Accepted OR synonyms for this single required idea */
+  synonyms: string[];
+}
+
+export interface ShortAnswerGradeResult {
+  matchedCount: number;
+  totalCount: number;
+  score: number;
+  maxPoints: number;
+  creditFactor: number;
+  status: 'full' | 'partial' | 'wrong';
+  matchedKeywords: string[];
+  missingKeywords: string[];
+  isMultiFactor: boolean;
+  usedFuzzyMatch: boolean;
+}
+
 /**
- * Evaluates a student's answer against stored teacher/AI answer keys (supporting `|`-separated variants),
- * returning full credit (1.0), partial credit (for fuzzy fill_blank OR multi-statement true_false_multi), or 0.
+ * Normalizes free-text short answers for multi-factor keyword matching:
+ * replaces punctuation (`,`, `.`, `;`, `-`, `/`, `+`, `&`, etc.) with spaces so
+ * compact tablet lists like "Rõ ràng,lịch sự-tôn trọng/an toàn" split cleanly into words.
+ */
+function normalizeShortAnswerSpaceText(input: string): string {
+  return String(input || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFC')
+    .replace(/[.,!?;:"'()\[\]\/\\\-_–—•+&]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function foldShortAnswerSpaceText(input: string): string {
+  return normalizeShortAnswerSpaceText(input)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Parses a teacher's short-answer key supporting BOTH:
+ * - `+` or `&` for AND (required ideas that must all be present)
+ * - `|` for OR (accepted synonyms within an idea)
+ * Example: "Rõ ràng + Lịch sự + Tôn trọng + An toàn | Bảo mật"
+ * -> 4 required clauses; clause #4 accepts "An toàn" OR "Bảo mật".
+ */
+export function parseShortAnswerClauses(correctPattern: string): ShortAnswerClause[] {
+  const raw = String(correctPattern || '').trim();
+  if (!raw) return [];
+
+  const requiredParts = raw
+    .split(/[+&]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const clauses: ShortAnswerClause[] = [];
+  for (const part of requiredParts) {
+    const synonyms = part
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (synonyms.length === 0) continue;
+    clauses.push({
+      label: synonyms.length === 1 ? synonyms[0] : synonyms.join(' / '),
+      synonyms,
+    });
+  }
+  return clauses;
+}
+
+export function hasMultiFactorAndPattern(correctPattern: string): boolean {
+  return parseShortAnswerClauses(correctPattern).length >= 2;
+}
+
+function isPrecededByNegation(tokens: string[], startIndex: number): boolean {
+  if (startIndex <= 0) return false;
+  const prev = tokens[startIndex - 1];
+  return STRICT_NEGATION_TOKENS.has(prev);
+}
+
+function matchSingleClauseVariant(
+  normInput: string,
+  foldedInput: string,
+  numInput: string,
+  foldedInputTokens: string[],
+  variant: string,
+): { matched: boolean; fuzzy: boolean } {
+  const normKey = normalizeShortAnswerSpaceText(variant);
+  const foldedKey = foldShortAnswerSpaceText(variant);
+  const numKey = normalizeNumberWords(foldedKey);
+  if (!normKey || !foldedKey) return { matched: false, fuzzy: false };
+
+  const keyTokens = foldedKey.split(' ').filter(Boolean);
+  const keyHasNegation = keyTokens.some((t) => STRICT_NEGATION_TOKENS.has(t));
+
+  // 1. Exact word-boundary substring match on accented, accent-stripped, or number-word text
+  const paddedNorm = ` ${normInput} `;
+  const paddedFolded = ` ${foldedInput} `;
+  const paddedNum = ` ${numInput} `;
+
+  const exactPhraseHit =
+    paddedNorm.includes(` ${normKey} `) ||
+    paddedFolded.includes(` ${foldedKey} `) ||
+    paddedNum.includes(` ${numKey} `);
+
+  if (exactPhraseHit) {
+    if (!keyHasNegation && keyTokens.length > 0) {
+      // Ensure at least one occurrence is NOT immediately negated (e.g. "không tôn trọng")
+      const numTokens = numInput.split(' ').filter(Boolean);
+      const numKeyTokens = numKey.split(' ').filter(Boolean);
+      let foundNonNegated = false;
+      for (let i = 0; i <= numTokens.length - numKeyTokens.length; i += 1) {
+        let same = true;
+        for (let j = 0; j < numKeyTokens.length; j += 1) {
+          if (numTokens[i + j] !== numKeyTokens[j]) {
+            same = false;
+            break;
+          }
+        }
+        if (same && !isPrecededByNegation(numTokens, i)) {
+          foundNonNegated = true;
+          break;
+        }
+      }
+      if (!foundNonNegated) {
+        return { matched: false, fuzzy: false };
+      }
+    }
+    return { matched: true, fuzzy: false };
+  }
+
+  // 2. Sliding-window Levenshtein/Damerau-Levenshtein fuzzy match:
+  //    Allow up to 1 edit error for phrases >= 6 chars (e.g. "tôn trọg" -> "ton trog" vs "ton trong",
+  //    or missing space "tontrong" vs "ton trong").
+  if (foldedKey.length >= 6 && foldedInputTokens.length > 0) {
+    const k = keyTokens.length;
+    const windowSizes = k >= 2 ? [k, k - 1, k + 1] : [1];
+    for (const winLen of windowSizes) {
+      if (winLen <= 0 || winLen > foldedInputTokens.length) continue;
+      for (let i = 0; i <= foldedInputTokens.length - winLen; i += 1) {
+        if (!keyHasNegation && isPrecededByNegation(foldedInputTokens, i)) continue;
+        const windowText = foldedInputTokens.slice(i, i + winLen).join(' ');
+        if (Math.abs(windowText.length - foldedKey.length) > 1) continue;
+        const dist = damerauLevenshteinDistance(windowText, foldedKey);
+        if (dist <= 1) {
+          return { matched: true, fuzzy: dist > 0 };
+        }
+      }
+    }
+  }
+
+  return { matched: false, fuzzy: false };
+}
+
+/**
+ * Instant, deterministic (zero-AI) smart grading for Short Answer questions supporting:
+ * - AND (`+` or `&`) for required multi-factor lists (e.g. "Rõ ràng + Lịch sự + Tôn trọng + An toàn")
+ * - OR (`|`) for synonyms (including combined e.g. "Rõ ràng + Lịch sự + Tôn trọng + An toàn | Bảo mật")
+ * - Case/punctuation/Vietnamese accent normalization
+ * - Levenshtein fuzzy tolerance (<= 1 edit for phrases >= 6 chars) for tablet typos
+ * - Proportional partial scoring (`maxPoints / N` per matched factor)
+ */
+export function gradeShortAnswer(
+  studentInput: string,
+  correctPattern: string,
+  maxPoints = 100,
+): ShortAnswerGradeResult {
+  const clauses = parseShortAnswerClauses(correctPattern);
+  const totalCount = clauses.length;
+  const safeMax = Math.max(0, Number.isFinite(maxPoints) ? maxPoints : 100);
+
+  if (totalCount === 0) {
+    return {
+      matchedCount: 0,
+      totalCount: 0,
+      score: 0,
+      maxPoints: safeMax,
+      creditFactor: 0,
+      status: 'wrong',
+      matchedKeywords: [],
+      missingKeywords: [],
+      isMultiFactor: false,
+      usedFuzzyMatch: false,
+    };
+  }
+
+  const normInput = normalizeShortAnswerSpaceText(studentInput);
+  const foldedInput = foldShortAnswerSpaceText(studentInput);
+  const numInput = normalizeNumberWords(foldedInput);
+  const foldedInputTokens = foldedInput ? foldedInput.split(' ').filter(Boolean) : [];
+
+  const matchedKeywords: string[] = [];
+  const missingKeywords: string[] = [];
+  let usedFuzzyMatch = false;
+
+  if (!normInput) {
+    return {
+      matchedCount: 0,
+      totalCount,
+      score: 0,
+      maxPoints: safeMax,
+      creditFactor: 0,
+      status: 'wrong',
+      matchedKeywords: [],
+      missingKeywords: clauses.map((c) => c.label),
+      isMultiFactor: totalCount >= 2,
+      usedFuzzyMatch: false,
+    };
+  }
+
+  for (const clause of clauses) {
+    let matchedSynonym: string | null = null;
+    let clauseUsedFuzzy = false;
+
+    for (const syn of clause.synonyms) {
+      const check = matchSingleClauseVariant(
+        normInput,
+        foldedInput,
+        numInput,
+        foldedInputTokens,
+        syn,
+      );
+      if (check.matched) {
+        matchedSynonym = syn;
+        clauseUsedFuzzy = check.fuzzy;
+        // Prefer exact match over fuzzy if another synonym matches cleanly
+        if (!check.fuzzy) break;
+      }
+    }
+
+    if (matchedSynonym) {
+      matchedKeywords.push(matchedSynonym);
+      if (clauseUsedFuzzy) usedFuzzyMatch = true;
+    } else {
+      missingKeywords.push(clause.label);
+    }
+  }
+
+  const matchedCount = matchedKeywords.length;
+  const creditFactor = Number((matchedCount / totalCount).toFixed(4));
+  const score = Math.round((safeMax * matchedCount) / totalCount);
+  const status: 'full' | 'partial' | 'wrong' =
+    matchedCount === totalCount ? 'full' : matchedCount > 0 ? 'partial' : 'wrong';
+
+  return {
+    matchedCount,
+    totalCount,
+    score,
+    maxPoints: safeMax,
+    creditFactor,
+    status,
+    matchedKeywords,
+    missingKeywords,
+    isMultiFactor: totalCount >= 2,
+    usedFuzzyMatch,
+  };
+}
+
+/**
+ * Evaluates a student's answer against stored teacher/AI answer keys (supporting `|`-separated variants
+ * and `+`/`&`-separated multi-factor short answers), returning full credit (1.0), partial credit, or 0.
  */
 export function evaluateAnswerMatch(
   userAnswer: string,
@@ -855,6 +1123,32 @@ export function evaluateAnswerMatch(
   }
   if (type === 'multiple_choice') {
     return evaluateSingleKeyVariant(userAnswer, correctAnswer, type, options);
+  }
+  if (
+    (type === 'short_answer' || type === 'fill_blank') &&
+    hasMultiFactorAndPattern(correctAnswer)
+  ) {
+    const graded = gradeShortAnswer(userAnswer, correctAnswer, 100);
+    const fractionLabel = `${graded.matchedCount}/${graded.totalCount}`;
+    return {
+      isCorrect: graded.matchedCount > 0,
+      creditFactor: graded.creditFactor,
+      similarity: graded.creditFactor,
+      matchTier:
+        graded.status === 'full'
+          ? graded.usedFuzzyMatch
+            ? 'fuzzy_full'
+            : 'exact'
+          : graded.status === 'partial'
+            ? 'fuzzy_partial'
+            : 'none',
+      matchedVariant: fractionLabel,
+      matchedKeywords: graded.matchedKeywords,
+      missingKeywords: graded.missingKeywords,
+      matchedCount: graded.matchedCount,
+      totalCount: graded.totalCount,
+      isMultiFactor: true,
+    };
   }
   const variants = correctAnswer
     .split('|')
@@ -976,7 +1270,10 @@ export function calculatePoints(
     rawSpeedBonus = Math.max(5, Math.round(ratio * 45) + 5);
     rawSpeedBonus = Math.min(49, rawSpeedBonus);
   }
-  const speedBonus = Math.round(rawSpeedBonus * clampedCredit);
+  const speedBonus =
+    questionType === 'short_answer' && clampedCredit < 1
+      ? 0
+      : Math.round(rawSpeedBonus * clampedCredit);
   return {
     basePoints,
     speedBonus,
@@ -986,7 +1283,7 @@ export function calculatePoints(
 
 /**
  * Builds encouraging, transparent feedback messages distinguishing exact matches,
- * synonym / minor-typo full credit, and fuzzy partial credit.
+ * multi-factor short-answer full/partial/wrong matches, synonym/minor-typo full credit, and fuzzy partial credit.
  */
 export function buildGradingFeedback(
   groupName: string,
@@ -994,6 +1291,47 @@ export function buildGradingFeedback(
   breakdown: PointsBreakdown,
   lang: Language = 'vi',
 ): string {
+  const isMultiFactorShort = Boolean(
+    evaluation.isMultiFactor &&
+      typeof evaluation.matchedCount === 'number' &&
+      typeof evaluation.totalCount === 'number' &&
+      evaluation.totalCount >= 2,
+  );
+
+  if (isMultiFactorShort) {
+    const matched = evaluation.matchedCount ?? 0;
+    const total = evaluation.totalCount ?? 0;
+    const matchedList = (evaluation.matchedKeywords ?? []).join(', ');
+    const missingList = (evaluation.missingKeywords ?? []).join(', ');
+
+    if (matched === total && breakdown.totalPoints > 0) {
+      if (lang === 'en') {
+        return `Complete match (${matched}/${total} key points), ${groupName}! Full credit +${breakdown.totalPoints} pts${
+          breakdown.speedBonus > 0 ? ` (+${breakdown.speedBonus} speed bonus)` : ''
+        }!`;
+      }
+      return `Chính xác hoàn toàn (${matched}/${total} ý)! Nhóm ${groupName} ghi trọn +${breakdown.totalPoints} điểm${
+        breakdown.speedBonus > 0 ? ` (gồm +${breakdown.speedBonus} thưởng tốc độ)` : ''
+      }!`;
+    }
+
+    if (matched > 0 && breakdown.totalPoints > 0) {
+      if (lang === 'en') {
+        return `Partial match (${matched}/${total} key points) — +${breakdown.totalPoints} pts! Matched: ${matchedList}.${
+          missingList ? ` Missing: ${missingList}.` : ''
+        }`;
+      }
+      return `Đúng một phần (${matched}/${total} ý) — nhận +${breakdown.totalPoints} điểm! Đã đúng: ${matchedList}.${
+        missingList ? ` Còn thiếu: ${missingList}.` : ''
+      }`;
+    }
+
+    if (lang === 'en') {
+      return `Not quite (${matched}/${total} key points), ${groupName}. Check all ${total} required points below!`;
+    }
+    return `Chưa chính xác (0/${total} ý), ${groupName} ơi! Xem đầy đủ ${total} ý đáp án chuẩn bên dưới để rút kinh nghiệm nhé!`;
+  }
+
   const isMultiTfFraction = Boolean(
     evaluation.matchedVariant && /^\d+\/\d+$/.test(evaluation.matchedVariant),
   );

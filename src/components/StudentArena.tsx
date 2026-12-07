@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowRight,
   Award,
   BookOpen,
@@ -17,6 +18,7 @@ import {
 import { getCompetencyById, getDomainByCompetencyId } from '../shared/competencies';
 import { CopyDict } from '../shared/i18n';
 import {
+  AnswerEvaluation,
   calculatePoints,
   formatTrueFalseMultiAnswer,
   getTimingRuleForQuestionType,
@@ -34,6 +36,7 @@ import {
 } from '../shared/types';
 import { isLessonAssignedToClass } from '../utils/firestoreHelpers';
 import { LiveStudentView } from './LiveStudentView';
+import { ShortAnswerBreakdownChips } from './ShortAnswerBreakdownView';
 
 export interface GroupLessonProgress {
   answeredQuestionIds: string[];
@@ -75,6 +78,11 @@ interface LocalFeedbackState {
   speedBonus?: number;
   feedbackText: string;
   explanation?: string;
+  matchedKeywords?: string[];
+  missingKeywords?: string[];
+  matchedCount?: number;
+  totalCount?: number;
+  correctAnswer?: string;
 }
 
 const OPTION_LABELS = ['A', 'B', 'C', 'D', 'E', 'F'];
@@ -517,6 +525,8 @@ export function StudentArena({
       let res = await apiRequestJson<{
         submission?: AnswerSubmission;
         alreadySubmitted?: boolean;
+        evaluation?: AnswerEvaluation;
+        correctAnswer?: string;
         error?: string;
       }>(
         '/api/quiz/submit',
@@ -541,6 +551,8 @@ export function StudentArena({
           data: local.data as {
             submission?: AnswerSubmission;
             alreadySubmitted?: boolean;
+            evaluation?: AnswerEvaluation;
+            correctAnswer?: string;
             error?: string;
           },
           fromStaticFallback: true,
@@ -567,6 +579,7 @@ export function StudentArena({
       }
 
       const submission = res.data.submission;
+      const evaluation = res.data.evaluation;
       const alreadySubmitted = Boolean(res.data.alreadySubmitted);
       const isPartialCredit =
         submission.isCorrect &&
@@ -586,6 +599,11 @@ export function StudentArena({
         speedBonus: submission.speedBonus,
         feedbackText: submission.feedbackText,
         explanation: submission.explanation,
+        matchedKeywords: evaluation?.matchedKeywords,
+        missingKeywords: evaluation?.missingKeywords,
+        matchedCount: evaluation?.matchedCount,
+        totalCount: evaluation?.totalCount,
+        correctAnswer: res.data.correctAnswer || currentQuestion.correctAnswer,
       });
     } catch {
       // Automatic fallback to offline queue if request drops mid-flight!
@@ -1112,7 +1130,7 @@ export function StudentArena({
               feedback.isOfflineQueued || feedback.alreadySubmitted
                 ? 'bg-amber-50 border-amber-200'
                 : feedback.isPartialCredit
-                  ? 'bg-sky-50 border-sky-200'
+                  ? 'bg-amber-50 border-amber-300'
                   : feedback.isCorrect
                     ? 'bg-emerald-50 border-emerald-200'
                     : 'bg-rose-50 border-rose-200'
@@ -1140,25 +1158,45 @@ export function StudentArena({
                   </>
                 ) : feedback.isPartialCredit ? (
                   <>
-                    <CheckCircle2 className="w-5 h-5 text-sky-700" />
-                    <span className="text-sky-900">
-                      {lang === 'vi'
-                        ? `Gần đúng — Điểm khuyến khích (${feedback.creditPercent ?? 75}%)!`
-                        : `Close Match — Partial Credit (${feedback.creditPercent ?? 75}%)!`}
+                    <AlertCircle className="w-5 h-5 text-amber-600" />
+                    <span className="text-amber-950">
+                      {typeof feedback.matchedCount === 'number' &&
+                      typeof feedback.totalCount === 'number' &&
+                      feedback.totalCount >= 2
+                        ? lang === 'vi'
+                          ? `Đúng một phần (${feedback.matchedCount}/${feedback.totalCount} ý)`
+                          : `Partial Match (${feedback.matchedCount}/${feedback.totalCount} points)`
+                        : lang === 'vi'
+                          ? `Đúng một phần — Điểm thành phần (${feedback.creditPercent ?? 75}%)`
+                          : `Partial Credit (${feedback.creditPercent ?? 75}%)`}
                     </span>
                   </>
                 ) : feedback.isCorrect ? (
                   <>
                     <CheckCircle2 className="w-5 h-5 text-emerald-700" />
                     <span className="text-emerald-900">
-                      {lang === 'vi' ? 'Chính xác!' : 'Correct!'}
+                      {typeof feedback.matchedCount === 'number' &&
+                      typeof feedback.totalCount === 'number' &&
+                      feedback.totalCount >= 2
+                        ? lang === 'vi'
+                          ? `Chính xác hoàn toàn (${feedback.matchedCount}/${feedback.totalCount} ý)!`
+                          : `Complete Match (${feedback.matchedCount}/${feedback.totalCount})!`
+                        : lang === 'vi'
+                          ? 'Chính xác hoàn toàn!'
+                          : 'Correct!'}
                     </span>
                   </>
                 ) : (
                   <>
                     <XCircle className="w-5 h-5 text-rose-700" />
                     <span className="text-rose-900">
-                      {lang === 'vi' ? 'Chưa chính xác' : 'Not quite right'}
+                      {typeof feedback.totalCount === 'number' && feedback.totalCount >= 2
+                        ? lang === 'vi'
+                          ? `Chưa chính xác (0/${feedback.totalCount} ý)`
+                          : `Not quite (0/${feedback.totalCount} points)`
+                        : lang === 'vi'
+                          ? 'Chưa chính xác'
+                          : 'Not quite right'}
                     </span>
                   </>
                 )}
@@ -1182,6 +1220,25 @@ export function StudentArena({
             <p className="text-sm font-medium text-slate-800 leading-relaxed">
               {feedback.feedbackText}
             </p>
+
+            {typeof feedback.totalCount === 'number' && feedback.totalCount >= 2 && (
+              <ShortAnswerBreakdownChips
+                matchedKeywords={feedback.matchedKeywords ?? []}
+                missingKeywords={feedback.missingKeywords ?? []}
+                matchedCount={feedback.matchedCount ?? 0}
+                totalCount={feedback.totalCount}
+                lang={lang}
+              />
+            )}
+
+            {!feedback.isCorrect && !feedback.isOfflineQueued && !feedback.isError && feedback.correctAnswer && (
+              <div className="rounded-xl bg-white/80 border border-rose-200 px-3.5 py-2.5 text-xs sm:text-sm text-slate-800">
+                <strong className="font-bold text-rose-900">
+                  {lang === 'vi' ? 'Đáp án đầy đủ: ' : 'Full Correct Answer: '}
+                </strong>
+                <span className="font-semibold">{feedback.correctAnswer}</span>
+              </div>
+            )}
 
             {feedback.explanation && (
               <p className="text-xs sm:text-sm text-slate-700 pt-2 border-t border-black/10 leading-relaxed">

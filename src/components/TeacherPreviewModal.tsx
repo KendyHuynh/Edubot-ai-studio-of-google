@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowRight,
   CheckCircle2,
   Clock,
@@ -21,6 +22,7 @@ import {
   parseTrueFalseMultiAnswer,
 } from '../shared/scoring';
 import { Language, Lesson, Question } from '../shared/types';
+import { ShortAnswerBreakdownChips } from './ShortAnswerBreakdownView';
 
 interface TeacherPreviewModalProps {
   lesson: Lesson;
@@ -38,6 +40,10 @@ interface SandboxResult {
   totalPoints: number;
   speedBonus: number;
   elapsedMs: number;
+  matchedKeywords?: string[];
+  missingKeywords?: string[];
+  matchedCount?: number;
+  totalCount?: number;
 }
 
 const OPTION_LABELS = ['A', 'B', 'C', 'D', 'E', 'F'];
@@ -150,6 +156,10 @@ export function TeacherPreviewModal({
         totalPoints: breakdown.totalPoints,
         speedBonus: breakdown.speedBonus,
         elapsedMs: finalElapsed,
+        matchedKeywords: evaluation.matchedKeywords,
+        missingKeywords: evaluation.missingKeywords,
+        matchedCount: evaluation.matchedCount,
+        totalCount: evaluation.totalCount,
       },
     }));
   };
@@ -592,7 +602,7 @@ export function TeacherPreviewModal({
                 <div
                   className={`rounded-xl border p-4 space-y-3 ${
                     currentResult.matchTier === 'fuzzy_partial'
-                      ? 'bg-sky-50 border-sky-200'
+                      ? 'bg-amber-50 border-amber-300'
                       : currentResult.isCorrect
                         ? 'bg-emerald-50 border-emerald-200'
                         : 'bg-rose-50 border-rose-200'
@@ -602,37 +612,53 @@ export function TeacherPreviewModal({
                     <div className="flex flex-wrap items-center gap-2 font-bold text-sm">
                       {currentResult.matchTier === 'fuzzy_partial' ? (
                         <>
-                          <CheckCircle2 className="w-5 h-5 text-sky-700" />
-                          <span className="text-sky-900">
-                            {lang === 'vi'
-                              ? `Hệ thống chấm: GẦN ĐÚNG — Điểm khuyến khích ${Math.round(currentResult.creditFactor * 100)}% (Tương đồng ${Math.round(currentResult.similarity * 100)}%)`
-                              : `Grader Result: PARTIAL CREDIT ${Math.round(currentResult.creditFactor * 100)}% (${Math.round(currentResult.similarity * 100)}% match)`}
+                          <AlertCircle className="w-5 h-5 text-amber-600" />
+                          <span className="text-amber-950">
+                            {typeof currentResult.matchedCount === 'number' &&
+                            typeof currentResult.totalCount === 'number' &&
+                            currentResult.totalCount >= 2
+                              ? lang === 'vi'
+                                ? `Hệ thống chấm: ĐÚNG MỘT PHẦN (${currentResult.matchedCount}/${currentResult.totalCount} ý · ${Math.round(currentResult.creditFactor * 100)}% điểm)`
+                                : `Grader Result: PARTIAL MATCH (${currentResult.matchedCount}/${currentResult.totalCount} points · ${Math.round(currentResult.creditFactor * 100)}%)`
+                              : lang === 'vi'
+                                ? `Hệ thống chấm: ĐÚNG MỘT PHẦN — Điểm thành phần ${Math.round(currentResult.creditFactor * 100)}% (Tương đồng ${Math.round(currentResult.similarity * 100)}%)`
+                                : `Grader Result: PARTIAL CREDIT ${Math.round(currentResult.creditFactor * 100)}% (${Math.round(currentResult.similarity * 100)}% match)`}
                           </span>
                         </>
                       ) : currentResult.isCorrect ? (
                         <>
                           <CheckCircle2 className="w-5 h-5 text-emerald-700" />
                           <span className="text-emerald-900">
-                            {currentResult.matchTier === 'synonym'
+                            {typeof currentResult.matchedCount === 'number' &&
+                            typeof currentResult.totalCount === 'number' &&
+                            currentResult.totalCount >= 2
                               ? lang === 'vi'
-                                ? 'Hệ thống chấm: CHÍNH XÁC 100% (Nhận diện từ đồng nghĩa)'
-                                : 'Grader Result: 100% CORRECT (Synonym match)'
-                              : currentResult.matchTier === 'fuzzy_full'
+                                ? `Hệ thống chấm: CHÍNH XÁC HOÀN TOÀN (${currentResult.matchedCount}/${currentResult.totalCount} ý)`
+                                : `Grader Result: COMPLETE MATCH (${currentResult.matchedCount}/${currentResult.totalCount})`
+                              : currentResult.matchTier === 'synonym'
                                 ? lang === 'vi'
-                                  ? `Hệ thống chấm: CHÍNH XÁC 100% (Lỗi gõ nhẹ · Tương đồng ${Math.round(currentResult.similarity * 100)}%)`
-                                  : `Grader Result: 100% CORRECT (Minor typo accepted · ${Math.round(currentResult.similarity * 100)}%)`
-                                : lang === 'vi'
-                                  ? 'Hệ thống chấm: CHÍNH XÁC 100%'
-                                  : 'Grader Result: 100% CORRECT'}
+                                  ? 'Hệ thống chấm: CHÍNH XÁC 100% (Nhận diện từ đồng nghĩa)'
+                                  : 'Grader Result: 100% CORRECT (Synonym match)'
+                                : currentResult.matchTier === 'fuzzy_full'
+                                  ? lang === 'vi'
+                                    ? `Hệ thống chấm: CHÍNH XÁC 100% (Lỗi gõ nhẹ · Tương đồng ${Math.round(currentResult.similarity * 100)}%)`
+                                    : `Grader Result: 100% CORRECT (Minor typo accepted · ${Math.round(currentResult.similarity * 100)}%)`
+                                  : lang === 'vi'
+                                    ? 'Hệ thống chấm: CHÍNH XÁC 100%'
+                                    : 'Grader Result: 100% CORRECT'}
                           </span>
                         </>
                       ) : (
                         <>
                           <XCircle className="w-5 h-5 text-rose-700" />
                           <span className="text-rose-900">
-                            {lang === 'vi'
-                              ? `Hệ thống chấm: CHƯA KHỚP ĐÁP ÁN${currentResult.similarity > 0 ? ` (Tương đồng ${Math.round(currentResult.similarity * 100)}%)` : ''}`
-                              : `Grader Result: NOT MATCHED${currentResult.similarity > 0 ? ` (${Math.round(currentResult.similarity * 100)}%)` : ''}`}
+                            {typeof currentResult.totalCount === 'number' && currentResult.totalCount >= 2
+                              ? lang === 'vi'
+                                ? `Hệ thống chấm: CHƯA CHÍNH XÁC (0/${currentResult.totalCount} ý)`
+                                : `Grader Result: NOT MATCHED (0/${currentResult.totalCount})`
+                              : lang === 'vi'
+                                ? `Hệ thống chấm: CHƯA KHỚP ĐÁP ÁN${currentResult.similarity > 0 ? ` (Tương đồng ${Math.round(currentResult.similarity * 100)}%)` : ''}`
+                                : `Grader Result: NOT MATCHED${currentResult.similarity > 0 ? ` (${Math.round(currentResult.similarity * 100)}%)` : ''}`}
                           </span>
                         </>
                       )}
@@ -644,6 +670,16 @@ export function TeacherPreviewModal({
                         : ''}
                     </span>
                   </div>
+
+                  {typeof currentResult.totalCount === 'number' && currentResult.totalCount >= 2 && (
+                    <ShortAnswerBreakdownChips
+                      matchedKeywords={currentResult.matchedKeywords ?? []}
+                      missingKeywords={currentResult.missingKeywords ?? []}
+                      matchedCount={currentResult.matchedCount ?? 0}
+                      totalCount={currentResult.totalCount}
+                      lang={lang}
+                    />
+                  )}
 
                   {currentQuestion.explanation && (
                     <p className="text-xs text-slate-700 leading-relaxed">

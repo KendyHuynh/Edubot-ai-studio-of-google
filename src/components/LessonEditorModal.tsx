@@ -13,6 +13,7 @@ import {
   Question,
   QuestionType,
 } from '../shared/types';
+import { ShortAnswerKeyPills } from './ShortAnswerBreakdownView';
 
 interface LessonEditorModalProps {
   lesson: Lesson;
@@ -742,12 +743,44 @@ export function LessonEditorModal({
                         onChange={(e) =>
                           updateQuestion(qIdx, { correctAnswer: e.target.value })
                         }
+                        placeholder={
+                          q.type === 'short_answer'
+                            ? lang === 'vi'
+                              ? 'VD: Rõ ràng + Lịch sự + Tôn trọng + An toàn | Bảo mật'
+                              : 'e.g. Clear + Polite + Respectful + Safe | Secure'
+                            : lang === 'vi'
+                              ? 'VD: bản quyền | giấy phép sử dụng | copyright'
+                              : 'e.g. copyright | license'
+                        }
                         className="w-full px-3 py-2 text-sm border border-emerald-300 bg-emerald-50/40 rounded-xl"
                       />
-                      <p className="text-[11px] text-slate-500">
-                        {lang === 'vi'
-                          ? 'Mẹo: Có thể ghi nhiều đáp án/từ khóa đồng nghĩa cách nhau bằng dấu "|" (VD: giấy phép sử dụng | bản quyền | copyright). Không phân biệt hoa/thường và hỗ trợ gõ không dấu.'
-                          : 'Tip: Separate multiple accepted answer variants with "|" (e.g. copyright | license). Case-insensitive deterministic matching.'}
+                      <ShortAnswerKeyPills
+                        correctPattern={q.correctAnswer ?? ''}
+                        lang={lang}
+                        variant="editor"
+                      />
+                      <p className="text-[11px] text-slate-600 leading-relaxed">
+                        {lang === 'vi' ? (
+                          <>
+                            <strong>Mẹo chấm tự động tức thì:</strong> Dùng dấu{' '}
+                            <code className="px-1 py-0.5 rounded bg-slate-100 font-bold text-slate-800">|</code>{' '}
+                            cho <strong>Đồng nghĩa (OR)</strong> — chỉ cần đúng 1 từ (VD: <em>An toàn | Bảo mật</em>). Dùng dấu{' '}
+                            <code className="px-1 py-0.5 rounded bg-indigo-100 font-bold text-indigo-800">+</code>{' '}
+                            (hoặc <code className="px-1 py-0.5 rounded bg-indigo-100 font-bold text-indigo-800">&amp;</code>) cho{' '}
+                            <strong>Đủ ý (AND)</strong> — bắt buộc đủ các yếu tố &amp; tự tính điểm thành phần khi điền thiếu (VD:{' '}
+                            <em>Rõ ràng + Lịch sự + Tôn trọng + An toàn | Bảo mật</em>). Tự bỏ qua hoa/thường, dấu tiếng Việt và du di lỗi gõ nhẹ (sai 1 ký tự với cụm từ ≥ 6 ký tự).
+                          </>
+                        ) : (
+                          <>
+                            <strong>Instant grading tips:</strong> Use{' '}
+                            <code className="px-1 py-0.5 rounded bg-slate-100 font-bold text-slate-800">|</code>{' '}
+                            for <strong>OR (synonyms)</strong> and{' '}
+                            <code className="px-1 py-0.5 rounded bg-indigo-100 font-bold text-indigo-800">+</code>{' '}
+                            (or <code className="px-1 py-0.5 rounded bg-indigo-100 font-bold text-indigo-800">&amp;</code>) for{' '}
+                            <strong>AND (required multi-factor points with partial credit)</strong>. Combine both: e.g.{' '}
+                            <em>Clear + Polite + Respectful + Safe | Secure</em>.
+                          </>
+                        )}
                       </p>
                     </div>
                   )}

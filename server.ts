@@ -1575,6 +1575,7 @@ async function startServer() {
         officialSubmission?: AnswerSubmission;
         alreadySubmitted?: boolean;
         evaluation?: AnswerEvaluation;
+        correctAnswer?: string;
       }
     | { status: 'forbidden' }
     | { status: 'not_found' }
@@ -1780,6 +1781,7 @@ async function startServer() {
       officialSubmission: submission,
       alreadySubmitted: false,
       evaluation,
+      correctAnswer: question.correctAnswer,
     };
   }
 
@@ -1997,10 +1999,13 @@ async function startServer() {
       body.lang === 'en' ? 'en' : 'vi',
     );
 
+    const isLiveResponse = Boolean(body.liveSessionId?.trim());
     res.json({
       submission,
       officialSubmission: officialSubmission ?? null,
       alreadySubmitted: Boolean(alreadySubmitted),
+      evaluation: isLiveResponse ? undefined : graded.evaluation,
+      correctAnswer: isLiveResponse ? undefined : graded.correctAnswer,
       leaderboard,
     });
   });

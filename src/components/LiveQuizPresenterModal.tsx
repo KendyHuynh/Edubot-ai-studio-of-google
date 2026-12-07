@@ -30,6 +30,7 @@ import {
   filterSubmissionsForLiveSession,
   getLiveSessionDocId,
 } from '../shared/liveSession';
+import { gradeShortAnswer, hasMultiFactorAndPattern } from '../shared/scoring';
 import {
   AnswerSubmission,
   ClassRoom,
@@ -38,6 +39,7 @@ import {
   LiveQuizPhase,
   LiveQuizSession,
 } from '../shared/types';
+import { ShortAnswerKeyPills } from './ShortAnswerBreakdownView';
 import { apiRequestJson } from '../utils/apiClient';
 import {
   CLASSROOM_MUSIC_THEMES,
@@ -981,13 +983,20 @@ export function LiveQuizPresenterModal({
                         : 'Teams: type and submit your answer on your tablet!'}
                     </div>
                   ) : (
-                    <div className="p-5 rounded-2xl bg-emerald-50 border-2 border-emerald-400 space-y-1">
+                    <div className="p-5 rounded-2xl bg-emerald-50 border-2 border-emerald-400 space-y-2">
                       <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-700">
                         {lang === 'vi' ? 'Đáp án chuẩn' : 'Correct Answer'}
                       </p>
                       <p className="text-xl sm:text-2xl font-extrabold text-emerald-950">
                         {currentQuestion.correctAnswer || '—'}
                       </p>
+                      {currentQuestion.correctAnswer && (
+                        <ShortAnswerKeyPills
+                          correctPattern={currentQuestion.correctAnswer}
+                          lang={lang}
+                          variant="projector"
+                        />
+                      )}
                     </div>
                   )}
                 </div>
@@ -1010,23 +1019,47 @@ export function LiveQuizPresenterModal({
                 <span className="text-xs font-bold text-slate-400 mr-1">
                   {lang === 'vi' ? 'Đã nộp:' : 'Submitted:'}
                 </span>
-                {questionStats.teams.map((t) => (
-                  <span
-                    key={t.groupId}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold tabular-nums ${
-                      phase === 'reveal'
-                        ? t.isCorrect
-                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                          : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                        : 'bg-sky-500/20 text-sky-200 border border-sky-500/30'
-                    }`}
-                  >
-                    <span>{t.groupId}</span>
-                    {phase === 'reveal' && (
-                      <span>{t.isCorrect ? `+${t.totalPoints}đ` : '0đ'}</span>
-                    )}
-                  </span>
-                ))}
+                {questionStats.teams.map((t) => {
+                  const isMultiKey =
+                    (currentQuestion.type === 'short_answer' ||
+                      currentQuestion.type === 'fill_blank') &&
+                    Boolean(currentQuestion.correctAnswer) &&
+                    hasMultiFactorAndPattern(currentQuestion.correctAnswer ?? '');
+                  const multiGrade =
+                    phase === 'reveal' && isMultiKey && currentQuestion.correctAnswer
+                      ? gradeShortAnswer(t.userAnswer, currentQuestion.correctAnswer, 100)
+                      : null;
+                  const isPartial =
+                    multiGrade
+                      ? multiGrade.status === 'partial'
+                      : t.isCorrect && t.totalPoints > 0 && t.totalPoints < 100;
+
+                  return (
+                    <span
+                      key={t.groupId}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold tabular-nums ${
+                        phase === 'reveal'
+                          ? isPartial
+                            ? 'bg-amber-500/20 text-amber-200 border border-amber-400/50'
+                            : t.isCorrect
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                              : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                          : 'bg-sky-500/20 text-sky-200 border border-sky-500/30'
+                      }`}
+                    >
+                      <span>{t.groupId}</span>
+                      {phase === 'reveal' && (
+                        <span>
+                          {multiGrade
+                            ? `${multiGrade.matchedCount}/${multiGrade.totalCount} · +${t.totalPoints}đ`
+                            : t.isCorrect
+                              ? `+${t.totalPoints}đ`
+                              : '0đ'}
+                        </span>
+                      )}
+                    </span>
+                  );
+                })}
               </div>
             )}
 
