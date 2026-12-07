@@ -16,6 +16,7 @@ import {
   buildPublicLearnerHonorList,
   getLevelMeta,
 } from '../shared/assessmentEngine';
+import { canonicalizeLearnerClassName } from '../shared/classNameNormalizer';
 import { COMPETENCY_DOMAINS } from '../shared/competencies';
 import { CopyDict } from '../shared/i18n';
 import { DomainHonorAward } from '../shared/scoring';
@@ -120,7 +121,11 @@ export function HonorBoard({
           (row.totalXp === prev.totalXp && row.masteredCount > prev.masteredCount) ||
           (row.totalXp === prev.totalXp &&
             row.masteredCount === prev.masteredCount &&
-            row.awardsCount > prev.awardsCount)
+            row.awardsCount > prev.awardsCount) ||
+          (row.totalXp === prev.totalXp &&
+            row.masteredCount === prev.masteredCount &&
+            row.awardsCount === prev.awardsCount &&
+            (row.lastActiveAt || '') >= (prev.lastActiveAt || ''))
         ) {
           merged.set(row.uid, {
             ...prev,
@@ -180,16 +185,22 @@ export function HonorBoard({
   };
 
   const honorClasses = Array.from(
-    new Set(learnerHonor.map((e) => e.className).filter(Boolean)),
-  ).sort((a, b) => a.localeCompare(b));
+    new Set(
+      learnerHonor
+        .map((e) => canonicalizeLearnerClassName(e.className) || e.className.trim())
+        .filter(Boolean),
+    ),
+  ).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true }));
 
   const filteredLearnerHonor = learnerHonor.filter((row) => {
-    if (honorClassFilter !== 'ALL' && row.className !== honorClassFilter) return false;
+    const canonicalClass = canonicalizeLearnerClassName(row.className) || row.className.trim();
+    if (honorClassFilter !== 'ALL' && canonicalClass !== honorClassFilter) return false;
     const q = honorSearch.trim().toLowerCase();
     if (!q) return true;
     return (
       row.fullName.toLowerCase().includes(q) ||
       row.className.toLowerCase().includes(q) ||
+      canonicalClass.toLowerCase().includes(q) ||
       row.schoolName.toLowerCase().includes(q)
     );
   });
@@ -329,7 +340,7 @@ export function HonorBoard({
                         {entry.fullName}
                       </h2>
                       <p className="text-xs text-slate-600 truncate">
-                        {entry.className} · {entry.schoolName}
+                        {canonicalizeLearnerClassName(entry.className) || entry.className} · {entry.schoolName}
                       </p>
                       {entry.latestBadgeTitle && (
                         <p className="text-xs font-bold text-amber-700 mt-0.5 truncate">
@@ -416,7 +427,7 @@ export function HonorBoard({
                         <td className="py-3.5 px-4 text-xs text-slate-700">
                           <p className="font-semibold flex items-center gap-1">
                             <GraduationCap className="w-3.5 h-3.5 text-slate-400" />
-                            {row.className}
+                            {canonicalizeLearnerClassName(row.className) || row.className}
                           </p>
                           <p className="text-slate-500 flex items-center gap-1 mt-0.5">
                             <School className="w-3.5 h-3.5 text-slate-400" />

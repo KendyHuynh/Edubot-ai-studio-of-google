@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Award,
   BarChart3,
+  Building2,
   Check,
   Clock,
   Cloud,
@@ -13,6 +14,7 @@ import {
   Eye,
   Flame,
   Gift,
+  GitMerge,
   GraduationCap,
   History,
   Link2,
@@ -47,18 +49,26 @@ import {
   computeEarnedLevelBadges,
   resolveProfileAvatar3D,
 } from '../shared/avatar3dCatalog';
+import { buildDuplicateClassSuggestions } from '../shared/classNameNormalizer';
 import { COMPETENCIES_24, COMPETENCY_DOMAINS } from '../shared/competencies';
 import { Avatar3DRenderer } from './Avatar3DRenderer';
+import { LearnerDirectoryPlacementModal } from './LearnerDirectoryPlacementModal';
 import {
   AssessmentSessionAttempt,
   Language,
+  LearnerDirectoryConfig,
+  LearnerDirectorySchool,
   LearnerProfile,
   TeacherAward,
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
 import {
+  batchUpdateLearnerClassInFirestore,
+  batchUpdateLearnerSchoolClassInFirestore,
   deleteTeacherAwardFromFirestore,
   fetchAllLearnersFromFirestore,
+  fetchLearnerDirectoryFromFirestore,
+  saveLearnerDirectoryToFirestore,
   saveTeacherAwardToFirestore,
 } from '../utils/firestoreSync';
 import {
@@ -167,6 +177,16 @@ export function TeacherLearnersPanel({
   const [bonusXp, setBonusXp] = useState(TEACHER_AWARD_PRESETS[0].defaultBonusXp);
   const [sendingAward, setSendingAward] = useState(false);
 
+  // Admin Official School/Class Directory & Safe Existing Learner Placement Modal
+  const [directorySchools, setDirectorySchools] = useState<LearnerDirectorySchool[]>([]);
+  const [savingDirectory, setSavingDirectory] = useState(false);
+  const [assigningPlacement, setAssigningPlacement] = useState(false);
+  const [directoryModalOpen, setDirectoryModalOpen] = useState(false);
+  const [directoryModalTab, setDirectoryModalTab] = useState<'directory' | 'placement' | 'merge'>(
+    'directory',
+  );
+  const [mergingClasses, setMergingClasses] = useState(false);
+
   const shareBaseUrl =
     typeof window !== 'undefined'
       ? resolveShareableBaseUrl(
@@ -181,7 +201,7 @@ export function TeacherLearnersPanel({
     setLoading(true);
     setCloudError(null);
     try {
-      const [apiRes, cloudRes] = await Promise.all([
+      const [apiRes, cloudRes, dirApiRes, cloudDir] = await Promise.all([
         apiRequestJson<{
           learners?: LearnerProfile[];
           attempts?: AssessmentSessionAttempt[];
@@ -196,7 +216,25 @@ export function TeacherLearnersPanel({
               error: undefined as string | undefined,
               permissionDenied: false,
             }),
+        apiRequestJson<{ directory?: LearnerDirectoryConfig }>(
+          '/api/learners/directory',
+          {},
+          lang,
+        ).catch(() => null),
+        fetchLearnerDirectoryFromFirestore().catch(
+          (): LearnerDirectoryConfig => ({ schools: [], updatedAt: '' }),
+        ),
       ]);
+
+      const localDir = dirApiRes?.ok ? dirApiRes.data.directory : undefined;
+      const resolvedDirSchools =
+        cloudDir.schools.length > 0 &&
+        (!localDir ||
+          localDir.schools.length === 0 ||
+          (cloudDir.updatedAt || '') >= (localDir.updatedAt || ''))
+          ? cloudDir.schools
+          : localDir?.schools ?? [];
+      setDirectorySchools(resolvedDirSchools);
 
       if (cloudRes.error) {
         setCloudError(cloudRes.error);
@@ -258,14 +296,334 @@ export function TeacherLearnersPanel({
 
   const uniqueSchools = useMemo(
     () =>
-      Array.from(new Set(learners.map((l) => l.schoolName).filter(Boolean))).sort(),
+      Array.from(new Set(learners.map((l) => l.schoolName).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b, 'vi', { numeric: true }),
+      ),
     [learners],
   );
   const uniqueClasses = useMemo(
     () =>
-      Array.from(new Set(learners.map((l) => l.className).filter(Boolean))).sort(),
+      Array.from(new Set(learners.map((l) => l.className).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b, 'vi', { numeric: true }),
+      ),
     [learners],
   );
+
+  const duplicateClassSuggestions = useMemo(
+    () => buildDuplicateClassSuggestions(learners),
+    [learners],
+  );
+
+  const unmatchedDirectoryLearnersCount = useMemo(() => {
+    if (directorySchools.length === 0) return 0;
+    return learners.filter((l) => {
+      const sClean = String(l.schoolName || '').trim().normalize('NFC');
+      const cClean = String(l.className || '').trim().normalize('NFC');
+      const matchedSchool = directorySchools.find(
+        (s) => s.name.trim().normalize('NFC') === sClean,
+      );
+      if (!matchedSchool) return true;
+      return !matchedSchool.classes.some(
+        (c) => c.trim().normalize('NFC') === cClean,
+      );
+    }).length;
+  }, [directorySchools, learners]);
+
+  const handleSaveDirectory = async (nextSchools: LearnerDirectorySchool[]) => {
+    setSavingDirectory(true);
+    try {
+      const apiRes = await apiRequestJson<{ directory?: LearnerDirectoryConfig }>(
+        '/api/teacher/learners/directory',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ schools: nextSchools }),
+        },
+        lang,
+      ).catch(() => null);
+
+      let finalSchools = apiRes?.ok && apiRes.data.directory
+        ? apiRes.data.directory.schools
+        : nextSchools;
+
+      let cloudNote = '';
+      if (cloudSignedIn) {
+        const cloudRes = await saveLearnerDirectoryToFirestore(finalSchools);
+        if (cloudRes.ok && cloudRes.directory) {
+          finalSchools = cloudRes.directory.schools;
+          cloudNote =
+            lang === 'vi'
+              ? ' · Đã đồng bộ lên Cloud cho toàn bộ học sinh'
+              : ' · Synced to Cloud for all students';
+        } else if (cloudRes.error) {
+          cloudNote = ` · Cảnh báo Cloud: ${cloudRes.error}`;
+        }
+      }
+
+      setDirectorySchools(finalSchools);
+      setNotice(
+        lang === 'vi'
+          ? `Đã cập nhật Danh mục Trường & Lớp chuẩn (${finalSchools.length} trường)${cloudNote}!`
+          : `Saved official School & Class directory (${finalSchools.length} schools)${cloudNote}!`,
+      );
+    } finally {
+      setSavingDirectory(false);
+    }
+  };
+
+  const handleAssignPlacement = async (payload: {
+    learnerUids: string[];
+    targetSchoolName?: string;
+    targetClassName?: string;
+  }) => {
+    const uidSet = new Set(payload.learnerUids);
+    const affected = learners.filter((l) => uidSet.has(l.uid));
+    if (
+      affected.length === 0 ||
+      (!payload.targetSchoolName && !payload.targetClassName) ||
+      assigningPlacement
+    ) {
+      return;
+    }
+
+    setAssigningPlacement(true);
+    try {
+      await apiRequestJson(
+        '/api/teacher/learners/assign-placement',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            learnerUids: payload.learnerUids,
+            targetSchoolName: payload.targetSchoolName,
+            targetClassName: payload.targetClassName,
+            learnerSnapshots: affected,
+          }),
+        },
+        lang,
+      ).catch(() => null);
+
+      let cloudMsg = '';
+      if (cloudSignedIn) {
+        const cloudRes = await batchUpdateLearnerSchoolClassInFirestore(
+          affected,
+          {
+            targetSchoolName: payload.targetSchoolName,
+            targetClassName: payload.targetClassName,
+          },
+          awards,
+        );
+        if (cloudRes.ok) {
+          cloudMsg =
+            lang === 'vi'
+              ? ` · Đã đồng bộ Cloud & Bảng Vinh danh (${cloudRes.updatedCount} HS)`
+              : ` · Synced to Cloud (${cloudRes.updatedCount})`;
+        } else if (cloudRes.error) {
+          cloudMsg = ` · Cảnh báo Cloud: ${cloudRes.error}`;
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      setLearners((prev) =>
+        prev.map((l) =>
+          uidSet.has(l.uid)
+            ? {
+                ...l,
+                schoolName: payload.targetSchoolName ?? l.schoolName,
+                className: payload.targetClassName ?? l.className,
+                updatedAt: nowIso,
+              }
+            : l,
+        ),
+      );
+      setAttempts((prev) =>
+        prev.map((a) =>
+          uidSet.has(a.learnerUid)
+            ? {
+                ...a,
+                schoolName: payload.targetSchoolName ?? a.schoolName,
+                className: payload.targetClassName ?? a.className,
+              }
+            : a,
+        ),
+      );
+      setAwards((prev) =>
+        prev.map((aw) =>
+          uidSet.has(aw.learnerUid)
+            ? {
+                ...aw,
+                schoolName: payload.targetSchoolName ?? aw.schoolName,
+                className: payload.targetClassName ?? aw.className,
+              }
+            : aw,
+        ),
+      );
+
+      const targetParts = [
+        payload.targetSchoolName ? `Trường "${payload.targetSchoolName}"` : null,
+        payload.targetClassName ? `Lớp "${payload.targetClassName}"` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      setNotice(
+        lang === 'vi'
+          ? `Đã phân ${affected.length} học sinh vào ${targetParts} (giữ nguyên 100% điểm XP & hồ sơ)${cloudMsg}!`
+          : `Reassigned ${affected.length} learners to ${targetParts} (100% XP preserved)${cloudMsg}!`,
+      );
+    } finally {
+      setAssigningPlacement(false);
+    }
+  };
+
+  const executeClassMerge = async (sourceClassNames: string[], rawTarget: string) => {
+    const cleanTarget = String(rawTarget || '').trim().slice(0, 60);
+    const sourceSet = new Set(
+      sourceClassNames.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean),
+    );
+    if (!cleanTarget || sourceSet.size === 0 || mergingClasses) return;
+
+    const affected = learners.filter((l) =>
+      sourceSet.has(String(l.className || '').trim().toLowerCase()),
+    );
+    if (affected.length === 0) return;
+
+    setMergingClasses(true);
+    try {
+      // 1) Local / Express store bulk merge
+      await apiRequestJson(
+        '/api/teacher/learners/merge-classes',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sourceClassNames,
+            targetClassName: cleanTarget,
+            learnerSnapshots: affected,
+          }),
+        },
+        lang,
+      ).catch(() => null);
+
+      // 2) Permanent Cloud Firestore update (learnerProfiles + publicLearnerHonor) so students & Honor Board sync automatically!
+      let cloudMsg = '';
+      if (cloudSignedIn) {
+        const cloudRes = await batchUpdateLearnerClassInFirestore(affected, cleanTarget, awards);
+        if (cloudRes.ok) {
+          cloudMsg =
+            lang === 'vi'
+              ? ` · Đã đồng bộ Cloud & Bảng Vinh danh (${cloudRes.updatedCount} HS)`
+              : ` · Synced to Cloud & Honor Board (${cloudRes.updatedCount})`;
+        } else if (cloudRes.error) {
+          cloudMsg = ` · Cảnh báo Cloud: ${cloudRes.error}`;
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const affectedUids = new Set(affected.map((l) => l.uid));
+      setLearners((prev) =>
+        prev.map((l) =>
+          affectedUids.has(l.uid)
+            ? { ...l, className: cleanTarget, updatedAt: nowIso }
+            : l,
+        ),
+      );
+      setAttempts((prev) =>
+        prev.map((a) =>
+          affectedUids.has(a.learnerUid) ||
+          sourceSet.has(String(a.className || '').trim().toLowerCase())
+            ? { ...a, className: cleanTarget }
+            : a,
+        ),
+      );
+      setAwards((prev) =>
+        prev.map((aw) =>
+          affectedUids.has(aw.learnerUid) ||
+          sourceSet.has(String(aw.className || '').trim().toLowerCase())
+            ? { ...aw, className: cleanTarget }
+            : aw,
+        ),
+      );
+      if (classFilter && sourceSet.has(classFilter.trim().toLowerCase())) {
+        setClassFilter(cleanTarget);
+      }
+      setNotice(
+        lang === 'vi'
+          ? `Đã gộp ${affected.length} học sinh từ [${sourceClassNames.join(', ')}] thành "Lớp ${cleanTarget}"${cloudMsg}!`
+          : `Merged ${affected.length} students into "Class ${cleanTarget}"${cloudMsg}!`,
+      );
+    } finally {
+      setMergingClasses(false);
+    }
+  };
+
+  const executeAutoMergeAll = async () => {
+    if (duplicateClassSuggestions.length === 0 || mergingClasses) return;
+    setMergingClasses(true);
+    try {
+      let totalMerged = 0;
+      const nowIso = new Date().toISOString();
+      let workingLearners = [...learners];
+      let workingAttempts = [...attempts];
+      let workingAwards = [...awards];
+
+      for (const sug of duplicateClassSuggestions) {
+        const sourceSet = new Set(sug.rawClassNames.map((s) => s.trim().toLowerCase()));
+        const affected = workingLearners.filter((l) =>
+          sourceSet.has(String(l.className || '').trim().toLowerCase()),
+        );
+        if (affected.length === 0) continue;
+
+        await apiRequestJson(
+          '/api/teacher/learners/merge-classes',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sourceClassNames: sug.rawClassNames,
+              targetClassName: sug.suggestedTarget,
+              learnerSnapshots: affected,
+            }),
+          },
+          lang,
+        ).catch(() => null);
+
+        if (cloudSignedIn) {
+          await batchUpdateLearnerClassInFirestore(affected, sug.suggestedTarget, workingAwards);
+        }
+
+        const affectedUids = new Set(affected.map((l) => l.uid));
+        workingLearners = workingLearners.map((l) =>
+          affectedUids.has(l.uid)
+            ? { ...l, className: sug.suggestedTarget, updatedAt: nowIso }
+            : l,
+        );
+        workingAttempts = workingAttempts.map((a) =>
+          affectedUids.has(a.learnerUid) || sourceSet.has(String(a.className || '').trim().toLowerCase())
+            ? { ...a, className: sug.suggestedTarget }
+            : a,
+        );
+        workingAwards = workingAwards.map((aw) =>
+          affectedUids.has(aw.learnerUid) || sourceSet.has(String(aw.className || '').trim().toLowerCase())
+            ? { ...aw, className: sug.suggestedTarget }
+            : aw,
+        );
+        totalMerged += affected.length;
+      }
+
+      setLearners(workingLearners);
+      setAttempts(workingAttempts);
+      setAwards(workingAwards);
+      setClassFilter('');
+      setNotice(
+        lang === 'vi'
+          ? `Đã tự động chuẩn hóa & gộp xong ${duplicateClassSuggestions.length} nhóm lớp trùng (${totalMerged} học sinh) lên Cloud & Bảng Vinh danh!`
+          : `Auto-normalized ${duplicateClassSuggestions.length} duplicate class groups (${totalMerged} students)!`,
+      );
+    } finally {
+      setMergingClasses(false);
+    }
+  };
 
   const filteredLearners = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -773,15 +1131,53 @@ export function TeacherLearnersPanel({
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={filteredLearners.length === 0}
-            onClick={handleExportCsv}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-xl cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>{lang === 'vi' ? 'Xuất báo cáo Excel (CSV)' : 'Export CSV Report'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setDirectoryModalTab('directory');
+                setDirectoryModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-extrabold rounded-xl border bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border-indigo-200 cursor-pointer"
+            >
+              <Building2 className="w-3.5 h-3.5" />
+              <span>
+                {lang === 'vi'
+                  ? `Danh mục Trường/Lớp (${directorySchools.length})`
+                  : `School/Class Directory (${directorySchools.length})`}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={learners.length === 0}
+              onClick={() => {
+                setDirectoryModalTab('placement');
+                setDirectoryModalOpen(true);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-extrabold rounded-xl border cursor-pointer disabled:opacity-40 ${
+                unmatchedDirectoryLearnersCount > 0 || duplicateClassSuggestions.length > 0
+                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
+                  : 'bg-sky-50 hover:bg-sky-100 text-sky-800 border-sky-200'
+              }`}
+            >
+              <GitMerge className="w-3.5 h-3.5" />
+              <span>{lang === 'vi' ? 'Phân Trường/Lớp HS' : 'Assign Learners'}</span>
+              {(unmatchedDirectoryLearnersCount > 0 || duplicateClassSuggestions.length > 0) && (
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-black tabular-nums">
+                  {unmatchedDirectoryLearnersCount || duplicateClassSuggestions.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              disabled={filteredLearners.length === 0}
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-xl cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{lang === 'vi' ? 'Xuất báo cáo Excel (CSV)' : 'Export CSV Report'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Filter Bar (applies across all 3 teacher views) */}
@@ -2002,6 +2398,27 @@ export function TeacherLearnersPanel({
           </div>
         </div>
       )}
+
+      {/* ================================================================= */}
+      {/* ADMIN DIRECTORY + SAFE LEARNER PLACEMENT + CLASS MERGE MODAL      */}
+      {/* ================================================================= */}
+      <LearnerDirectoryPlacementModal
+        key={directoryModalOpen ? directoryModalTab : 'closed'}
+        open={directoryModalOpen}
+        initialTab={directoryModalTab}
+        lang={lang}
+        cloudSignedIn={cloudSignedIn}
+        learners={learners}
+        directorySchools={directorySchools}
+        savingDirectory={savingDirectory}
+        assigningPlacement={assigningPlacement}
+        mergingClasses={mergingClasses}
+        onClose={() => setDirectoryModalOpen(false)}
+        onSaveDirectory={handleSaveDirectory}
+        onAssignPlacement={handleAssignPlacement}
+        onMergeClasses={executeClassMerge}
+        onAutoMergeAllClasses={executeAutoMergeAll}
+      />
     </div>
   );
 }

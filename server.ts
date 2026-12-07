@@ -75,14 +75,19 @@ import {
   Question,
   QuestionType,
   TeacherAward,
+  LearnerDirectorySchool,
 } from './src/shared/types';
 import {
+  assignLearnersSchoolClassInStore,
   createTeacherAwardInStore,
   deleteTeacherAwardInStore,
   ensureLearnerCollections,
+  getLearnerDirectoryFromStore,
   getPublicHonorFromStore,
   hydrateLearnerProfileInStore,
+  mergeLearnerClassesInStore,
   recordAssessmentAttemptInStore,
+  saveLearnerDirectoryInStore,
   upsertLearnerProfileInStore,
 } from './src/shared/learnerStoreOps';
 import { generateLessonQuestions, QuestionStylePreset } from './server/gemini';
@@ -2325,6 +2330,73 @@ async function startServer() {
       attempts: assessmentAttempts.slice(0, 200),
       awards: teacherAwards,
     });
+  });
+
+  // POST /api/teacher/learners/merge-classes — Teacher/Admin bulk merges duplicate learner class names
+  app.post('/api/teacher/learners/merge-classes', requireTeacherAuth, (req, res) => {
+    const body = req.body as {
+      sourceClassNames?: string[];
+      targetClassName?: string;
+      learnerSnapshots?: LearnerProfile[];
+    };
+    const sources = Array.isArray(body.sourceClassNames) ? body.sourceClassNames : [];
+    const target = String(body.targetClassName || '').trim();
+    if (sources.length === 0 || !target) {
+      res.status(400).json({ error: 'Vui lòng chọn ít nhất 1 lớp cần gộp và nhập Tên lớp chuẩn.' });
+      return;
+    }
+    const store = loadStore();
+    const result = mergeLearnerClassesInStore(store, {
+      sourceClassNames: sources,
+      targetClassName: target,
+      learnerSnapshots: Array.isArray(body.learnerSnapshots) ? body.learnerSnapshots : undefined,
+    });
+    saveStore(store);
+    res.json(result);
+  });
+
+  // GET /api/learners/directory — Public Admin-managed School & Class options for student dropdowns
+  app.get('/api/learners/directory', (_req, res) => {
+    const store = loadStore();
+    res.json({ directory: getLearnerDirectoryFromStore(store) });
+  });
+
+  // PUT /api/teacher/learners/directory — Teacher/Admin saves official Schools & Classes directory
+  app.put('/api/teacher/learners/directory', requireTeacherAuth, (req, res) => {
+    const body = req.body as { schools?: LearnerDirectorySchool[] };
+    const store = loadStore();
+    const directory = saveLearnerDirectoryInStore(
+      store,
+      Array.isArray(body.schools) ? body.schools : [],
+    );
+    saveStore(store);
+    res.json({ directory });
+  });
+
+  // POST /api/teacher/learners/assign-placement — Teacher/Admin safely reassigns existing learners to official school/class
+  app.post('/api/teacher/learners/assign-placement', requireTeacherAuth, (req, res) => {
+    const body = req.body as {
+      learnerUids?: string[];
+      targetSchoolName?: string;
+      targetClassName?: string;
+      learnerSnapshots?: LearnerProfile[];
+    };
+    const learnerUids = Array.isArray(body.learnerUids) ? body.learnerUids : [];
+    const targetSchoolName = body.targetSchoolName ? String(body.targetSchoolName).trim() : undefined;
+    const targetClassName = body.targetClassName ? String(body.targetClassName).trim() : undefined;
+    if (learnerUids.length === 0 || (!targetSchoolName && !targetClassName)) {
+      res.status(400).json({ error: 'Vui lòng chọn ít nhất 1 học sinh và chọn Trường hoặc Lớp đích.' });
+      return;
+    }
+    const store = loadStore();
+    const result = assignLearnersSchoolClassInStore(store, {
+      learnerUids,
+      targetSchoolName,
+      targetClassName,
+      learnerSnapshots: Array.isArray(body.learnerSnapshots) ? body.learnerSnapshots : undefined,
+    });
+    saveStore(store);
+    res.json(result);
   });
 
   // POST /api/teacher/awards — Teacher issues a reward badge, bonus XP & praise message to a learner

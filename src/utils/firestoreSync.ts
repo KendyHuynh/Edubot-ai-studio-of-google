@@ -21,6 +21,8 @@ import {
   AnswerSubmission,
   AssessmentSessionAttempt,
   ClassRoom,
+  LearnerDirectoryConfig,
+  LearnerDirectorySchool,
   LearnerProfile,
   Lesson,
   LiveQuizSession,
@@ -29,6 +31,7 @@ import {
   Question,
   TeacherAward,
 } from '../shared/types';
+import { sanitizeLearnerDirectorySchools } from '../shared/learnerStoreOps';
 import {
   decodeLiveSessionFromPublicDoc,
   encodeLiveSessionForPublicDoc,
@@ -1299,6 +1302,219 @@ export async function saveLearnerProfileToFirestore(
       error: permissionDenied
         ? 'Quyền ghi Cloud Firestore cho learnerProfiles bị từ chối. Vui lòng Publish file firestore.rules mới trên Firebase Console.'
         : rawMsg,
+    };
+  }
+}
+
+/**
+ * Admin/Teacher batch utility to unify messy student-entered class names directly on
+ * Cloud Firestore (`learnerProfiles/{uid}` AND `publicLearnerHonor/{uid}`) without requiring
+ * students to edit their profiles manually.
+ */
+export async function batchUpdateLearnerClassInFirestore(
+  learners: LearnerProfile[],
+  targetClassName: string,
+  awards: TeacherAward[] = [],
+): Promise<{
+  ok: boolean;
+  updatedCount: number;
+  failedCount: number;
+  error?: string;
+}> {
+  const cleanTarget = String(targetClassName || '').trim().slice(0, 60);
+  if (!cleanTarget || learners.length === 0) {
+    return { ok: true, updatedCount: 0, failedCount: 0 };
+  }
+  const now = new Date().toISOString();
+  let updatedCount = 0;
+  let failedCount = 0;
+  let firstError: string | undefined;
+
+  for (const learner of learners) {
+    if (!learner?.uid) continue;
+    const learnerAwards = awards
+      .filter((a) => a.learnerUid === learner.uid)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const res = await saveLearnerProfileToFirestore(
+      {
+        ...learner,
+        className: cleanTarget,
+        updatedAt: now,
+      },
+      {
+        allowAdminWrite: true,
+        awardsCount: learnerAwards.length,
+        latestBadgeTitle: learnerAwards[0]?.badgeTitle,
+      },
+    );
+    if (res.ok) {
+      updatedCount += 1;
+    } else {
+      failedCount += 1;
+      if (!firstError && res.error) firstError = res.error;
+    }
+  }
+
+  return {
+    ok: failedCount === 0,
+    updatedCount,
+    failedCount,
+    error: firstError,
+  };
+}
+
+/**
+ * Safely updates `schoolName` and/or `className` for selected learners on Cloud Firestore
+ * (`learnerProfiles/{uid}` AND `publicLearnerHonor/{uid}`), leaving 100% of XP, mastery,
+ * exercises, badges, and 3D avatar untouched!
+ */
+export async function batchUpdateLearnerSchoolClassInFirestore(
+  learners: LearnerProfile[],
+  placement: {
+    targetSchoolName?: string;
+    targetClassName?: string;
+  },
+  awards: TeacherAward[] = [],
+): Promise<{
+  ok: boolean;
+  updatedCount: number;
+  failedCount: number;
+  error?: string;
+}> {
+  const cleanSchool = placement.targetSchoolName
+    ? String(placement.targetSchoolName).trim().slice(0, 160)
+    : undefined;
+  const cleanClass = placement.targetClassName
+    ? String(placement.targetClassName).trim().slice(0, 60)
+    : undefined;
+  if ((!cleanSchool && !cleanClass) || learners.length === 0) {
+    return { ok: true, updatedCount: 0, failedCount: 0 };
+  }
+  const now = new Date().toISOString();
+  let updatedCount = 0;
+  let failedCount = 0;
+  let firstError: string | undefined;
+
+  for (const learner of learners) {
+    if (!learner?.uid) continue;
+    const learnerAwards = awards
+      .filter((a) => a.learnerUid === learner.uid)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const res = await saveLearnerProfileToFirestore(
+      {
+        ...learner,
+        schoolName: cleanSchool ?? learner.schoolName,
+        className: cleanClass ?? learner.className,
+        updatedAt: now,
+      },
+      {
+        allowAdminWrite: true,
+        awardsCount: learnerAwards.length,
+        latestBadgeTitle: learnerAwards[0]?.badgeTitle,
+      },
+    );
+    if (res.ok) {
+      updatedCount += 1;
+    } else {
+      failedCount += 1;
+      if (!firstError && res.error) firstError = res.error;
+    }
+  }
+
+  return {
+    ok: failedCount === 0,
+    updatedCount,
+    failedCount,
+    error: firstError,
+  };
+}
+
+const LEARNER_DIRECTORY_DOC_ID = 'learner-directory';
+
+/**
+ * Publicly readable Admin-managed School & Class directory stored in
+ * `publicWorkspaces/learner-directory` (100% compatible with existing firestore.rules).
+ */
+export async function fetchLearnerDirectoryFromFirestore(): Promise<LearnerDirectoryConfig> {
+  try {
+    const ref = doc(db, 'publicWorkspaces', LEARNER_DIRECTORY_DOC_ID);
+    const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
+    if (!snap.exists()) {
+      return { schools: [], updatedAt: '' };
+    }
+    const data = snap.data();
+    const schools = sanitizeLearnerDirectorySchools(data?.classes);
+    const updatedAt = normalizeTimestampToIso(data?.updatedAt);
+    return { schools, updatedAt };
+  } catch {
+    return { schools: [], updatedAt: '' };
+  }
+}
+
+/**
+ * Saves Admin-managed School & Class directory to `publicWorkspaces/learner-directory`.
+ * Preserves `createdAt` and `ownerUid` on update to satisfy strict Firestore security rules.
+ */
+export async function saveLearnerDirectoryToFirestore(
+  schools: LearnerDirectorySchool[],
+): Promise<{
+  ok: boolean;
+  directory?: LearnerDirectoryConfig;
+  error?: string;
+}> {
+  const current = auth.currentUser;
+  if (!current || !current.emailVerified) {
+    return { ok: false, error: 'Chưa đăng nhập tài khoản Quản trị viên (Google Cloud).' };
+  }
+  const cleanSchools = sanitizeLearnerDirectorySchools(schools);
+  const nowIso = new Date().toISOString();
+  try {
+    const ref = doc(db, 'publicWorkspaces', LEARNER_DIRECTORY_DOC_ID);
+    const existingSnap = await getDoc(ref).catch(() => null);
+    const existingData = existingSnap?.exists() ? existingSnap.data() : null;
+    if (existingData) {
+      await updateDoc(ref, {
+        id: LEARNER_DIRECTORY_DOC_ID,
+        ownerUid: existingData.ownerUid || current.uid,
+        classes: cleanSchools.map((s) => ({
+          id: s.id,
+          name: s.name,
+          ...(s.gradeBand ? { gradeBand: s.gradeBand } : {}),
+          classes: s.classes,
+          createdAt: s.createdAt,
+          updatedAt: s.updatedAt,
+        })),
+        lessons: [],
+        notifications: [],
+        createdAt: existingData.createdAt,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id: LEARNER_DIRECTORY_DOC_ID,
+        ownerUid: current.uid,
+        classes: cleanSchools.map((s) => ({
+          id: s.id,
+          name: s.name,
+          ...(s.gradeBand ? { gradeBand: s.gradeBand } : {}),
+          classes: s.classes,
+          createdAt: s.createdAt,
+          updatedAt: s.updatedAt,
+        })),
+        lessons: [],
+        notifications: [],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return {
+      ok: true,
+      directory: { schools: cleanSchools, updatedAt: nowIso },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
     };
   }
 }

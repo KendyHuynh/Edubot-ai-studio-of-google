@@ -333,6 +333,20 @@ export interface PublicLearnerHonorEntry {
   lastActiveAt: string;
 }
 
+export interface LearnerDirectorySchool {
+  id: string;
+  name: string;
+  gradeBand?: LearnerGradeBand;
+  classes: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LearnerDirectoryConfig {
+  schools: LearnerDirectorySchool[];
+  updatedAt: string;
+}
+
 // --- Teacher-Paced Live Classroom Presentation (Kahoot / Quizizz Mode) ---
 
 export type LiveQuizPhase =

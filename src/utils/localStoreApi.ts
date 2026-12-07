@@ -42,15 +42,20 @@ import {
   PushNotification,
   Question,
   QuestionType,
+  LearnerDirectorySchool,
   TeacherAward,
 } from '../shared/types';
 import {
+  assignLearnersSchoolClassInStore,
   createTeacherAwardInStore,
   deleteTeacherAwardInStore,
   ensureLearnerCollections,
+  getLearnerDirectoryFromStore,
   getPublicHonorFromStore,
   hydrateLearnerProfileInStore,
+  mergeLearnerClassesInStore,
   recordAssessmentAttemptInStore,
+  saveLearnerDirectoryInStore,
   upsertLearnerProfileInStore,
 } from '../shared/learnerStoreOps';
 import {
@@ -2643,6 +2648,116 @@ export async function handleLocalApi(
         attempts: assessmentAttempts.slice(0, 200),
         awards: teacherAwards,
       },
+    };
+  }
+
+  // POST /api/teacher/learners/merge-classes
+  if (pathname === '/api/teacher/learners/merge-classes' && method === 'POST') {
+    const store = loadLocalStore(storage);
+    if (!getLocalAuth(store)) {
+      return {
+        ok: false,
+        status: 401,
+        data: { error: 'Phiên Giáo viên / Admin đã hết hạn hoặc chưa xác thực.' },
+      };
+    }
+    const mBody = body as {
+      sourceClassNames?: string[];
+      targetClassName?: string;
+      learnerSnapshots?: LearnerProfile[];
+    };
+    const sources = Array.isArray(mBody.sourceClassNames) ? mBody.sourceClassNames : [];
+    const target = String(mBody.targetClassName || '').trim();
+    if (sources.length === 0 || !target) {
+      return {
+        ok: false,
+        status: 400,
+        data: { error: 'Vui lòng chọn ít nhất 1 lớp cần gộp và nhập Tên lớp chuẩn.' },
+      };
+    }
+    const result = mergeLearnerClassesInStore(store, {
+      sourceClassNames: sources,
+      targetClassName: target,
+      learnerSnapshots: Array.isArray(mBody.learnerSnapshots) ? mBody.learnerSnapshots : undefined,
+    });
+    saveLocalStore(store, storage);
+    return {
+      ok: true,
+      status: 200,
+      data: result,
+    };
+  }
+
+  // GET /api/learners/directory — Public Admin-managed School & Class options
+  if (pathname === '/api/learners/directory' && method === 'GET') {
+    const store = loadLocalStore(storage);
+    return {
+      ok: true,
+      status: 200,
+      data: { directory: getLearnerDirectoryFromStore(store) },
+    };
+  }
+
+  // PUT /api/teacher/learners/directory — Admin saves official Schools & Classes directory
+  if (pathname === '/api/teacher/learners/directory' && method === 'PUT') {
+    const store = loadLocalStore(storage);
+    if (!getLocalAuth(store)) {
+      return {
+        ok: false,
+        status: 401,
+        data: { error: 'Phiên Giáo viên / Admin đã hết hạn hoặc chưa xác thực.' },
+      };
+    }
+    const dBody = body as { schools?: LearnerDirectorySchool[] };
+    const directory = saveLearnerDirectoryInStore(
+      store,
+      Array.isArray(dBody.schools) ? dBody.schools : [],
+    );
+    saveLocalStore(store, storage);
+    return {
+      ok: true,
+      status: 200,
+      data: { directory },
+    };
+  }
+
+  // POST /api/teacher/learners/assign-placement — Admin safely reassigns learners to official school/class
+  if (pathname === '/api/teacher/learners/assign-placement' && method === 'POST') {
+    const store = loadLocalStore(storage);
+    if (!getLocalAuth(store)) {
+      return {
+        ok: false,
+        status: 401,
+        data: { error: 'Phiên Giáo viên / Admin đã hết hạn hoặc chưa xác thực.' },
+      };
+    }
+    const pBody = body as {
+      learnerUids?: string[];
+      targetSchoolName?: string;
+      targetClassName?: string;
+      learnerSnapshots?: LearnerProfile[];
+    };
+    const learnerUids = Array.isArray(pBody.learnerUids) ? pBody.learnerUids : [];
+    const targetSchoolName = pBody.targetSchoolName ? String(pBody.targetSchoolName).trim() : undefined;
+    const targetClassName = pBody.targetClassName ? String(pBody.targetClassName).trim() : undefined;
+    if (learnerUids.length === 0 || (!targetSchoolName && !targetClassName)) {
+      return {
+        ok: false,
+        status: 400,
+        data: { error: 'Vui lòng chọn ít nhất 1 học sinh và chọn Trường hoặc Lớp đích.' },
+      };
+    }
+    const result = assignLearnersSchoolClassInStore(store, {
+      learnerUids,
+      targetSchoolName,
+      targetClassName,
+      learnerSnapshots: Array.isArray(pBody.learnerSnapshots) ? pBody.learnerSnapshots : undefined,
+    });
+    saveLocalStore(store, storage);
+    return {
+      ok: true,
+      status: 200,
+      data: result,
     };
   }
 

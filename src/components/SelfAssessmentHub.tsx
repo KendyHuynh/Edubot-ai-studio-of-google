@@ -43,6 +43,7 @@ import {
   mergeLearnerProfiles,
 } from '../shared/assessmentEngine';
 import { AssessmentMasteryDashboard } from './AssessmentMasteryDashboard';
+import { canonicalizeLearnerClassName } from '../shared/classNameNormalizer';
 import { COMPETENCIES_24, COMPETENCY_DOMAINS, getCompetencyById } from '../shared/competencies';
 import {
   AssessmentExercise,
@@ -52,6 +53,8 @@ import {
   AssessmentSessionMode,
   ClassRoom,
   Language,
+  LearnerDirectoryConfig,
+  LearnerDirectorySchool,
   LearnerGradeBand,
   LearnerProfile,
   TeacherAward,
@@ -61,6 +64,7 @@ import { apiRequestJson } from '../utils/apiClient';
 import { formatFirebaseAuthError } from '../utils/authErrors';
 import {
   fetchLearnerCloudBundle,
+  fetchLearnerDirectoryFromFirestore,
   saveAssessmentAttemptToFirestore,
   saveLearnerProfileToFirestore,
 } from '../utils/firestoreSync';
@@ -125,10 +129,14 @@ export function SelfAssessmentHub({
   const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>({ status: 'idle' });
 
   // Onboarding / Edit profile modal state
+  const OTHER_DIRECTORY_VALUE = '__OTHER__';
+  const [directorySchools, setDirectorySchools] = useState<LearnerDirectorySchool[]>([]);
   const [editingProfile, setEditingProfile] = useState(false);
   const [formFullName, setFormFullName] = useState('');
   const [formClassName, setFormClassName] = useState('');
   const [formSchoolName, setFormSchoolName] = useState('');
+  const [selectedSchoolOption, setSelectedSchoolOption] = useState<string>('');
+  const [selectedClassOption, setSelectedClassOption] = useState<string>('');
   const [formGradeBand, setFormGradeBand] = useState<LearnerGradeBand>('primary');
   const [savingProfile, setSavingProfile] = useState(false);
   const [formError, setFormError] = useState('');
@@ -138,6 +146,81 @@ export function SelfAssessmentHub({
 
   // Active exercise runner state
   const [activeRun, setActiveRun] = useState<ActiveSessionConfig | null>(null);
+
+  const applyDirectoryToFormFields = useCallback(
+    (
+      rawSchool: string,
+      rawClass: string,
+      schoolsList: LearnerDirectorySchool[],
+    ) => {
+      const cleanSchool = String(rawSchool || '').trim();
+      const cleanClass = String(rawClass || '').trim();
+      setFormSchoolName(cleanSchool);
+      setFormClassName(cleanClass);
+
+      if (schoolsList.length === 0) {
+        setSelectedSchoolOption(OTHER_DIRECTORY_VALUE);
+        setSelectedClassOption(OTHER_DIRECTORY_VALUE);
+        return;
+      }
+
+      if (!cleanSchool) {
+        setSelectedSchoolOption('');
+        setSelectedClassOption('');
+        return;
+      }
+
+      const matchedSchool = schoolsList.find(
+        (s) => s.name.trim().normalize('NFC') === cleanSchool.normalize('NFC'),
+      );
+      if (matchedSchool) {
+        setSelectedSchoolOption(matchedSchool.name);
+        if (!cleanClass) {
+          setSelectedClassOption(matchedSchool.classes.length > 0 ? '' : OTHER_DIRECTORY_VALUE);
+        } else {
+          const matchedClass = matchedSchool.classes.find(
+            (c) => c.trim().normalize('NFC') === cleanClass.normalize('NFC'),
+          );
+          setSelectedClassOption(matchedClass ?? OTHER_DIRECTORY_VALUE);
+        }
+      } else {
+        setSelectedSchoolOption(OTHER_DIRECTORY_VALUE);
+        setSelectedClassOption(OTHER_DIRECTORY_VALUE);
+      }
+    },
+    [],
+  );
+
+  // Load Admin-managed School & Class directory from Cloud Firestore + local/server API
+  useEffect(() => {
+    let active = true;
+    const loadDirectory = async () => {
+      const [apiRes, cloudDir] = await Promise.all([
+        apiRequestJson<{ directory?: LearnerDirectoryConfig }>(
+          '/api/learners/directory',
+          {},
+          lang,
+        ).catch(() => null),
+        fetchLearnerDirectoryFromFirestore().catch(
+          (): LearnerDirectoryConfig => ({ schools: [], updatedAt: '' }),
+        ),
+      ]);
+      if (!active) return;
+      const localDir = apiRes?.ok ? apiRes.data.directory : undefined;
+      const resolvedSchools =
+        cloudDir.schools.length > 0 &&
+        (!localDir ||
+          localDir.schools.length === 0 ||
+          (cloudDir.updatedAt || '') >= (localDir.updatedAt || ''))
+          ? cloudDir.schools
+          : localDir?.schools ?? [];
+      setDirectorySchools(resolvedSchools);
+    };
+    void loadDirectory();
+    return () => {
+      active = false;
+    };
+  }, [lang]);
 
   // Sync Firebase auth state cleanly without flashing login gate on reload
   useEffect(() => {
@@ -285,8 +368,11 @@ export function SelfAssessmentHub({
 
         if (!resolved || !resolved.profileCompleted) {
           setFormFullName(resolved?.fullName || user.displayName || '');
-          setFormClassName(resolved?.className || '');
-          setFormSchoolName(resolved?.schoolName || '');
+          applyDirectoryToFormFields(
+            resolved?.schoolName || '',
+            resolved?.className || '',
+            directorySchools,
+          );
           setFormGradeBand(resolved?.gradeBand || 'primary');
           setEditingProfile(true);
         } else {
@@ -296,13 +382,22 @@ export function SelfAssessmentHub({
         setLoading(false);
       }
     },
-    [lang],
+    [applyDirectoryToFormFields, directorySchools, lang],
   );
 
   useEffect(() => {
     if (!authReady) return;
     void hydrateLearnerData(googleUser);
   }, [authReady, googleUser, hydrateLearnerData]);
+
+  // If Admin directory arrives from Cloud after the form opened, keep options in sync cleanly
+  useEffect(() => {
+    if (!editingProfile || directorySchools.length === 0) return;
+    if (selectedSchoolOption === OTHER_DIRECTORY_VALUE && !formSchoolName.trim()) {
+      setSelectedSchoolOption('');
+      setSelectedClassOption('');
+    }
+  }, [directorySchools, editingProfile, formSchoolName, selectedSchoolOption]);
 
   const handleGoogleLogin = async () => {
     if (signingIn) return;
@@ -357,17 +452,37 @@ export function SelfAssessmentHub({
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = formFullName.trim();
-    const cleanClass = formClassName.trim();
-    const cleanSchool = formSchoolName.trim();
+    const isOfficialSchool =
+      Boolean(selectedSchoolOption) &&
+      selectedSchoolOption !== OTHER_DIRECTORY_VALUE &&
+      directorySchools.some((s) => s.name === selectedSchoolOption);
+    const activeDirSchool = isOfficialSchool
+      ? directorySchools.find((s) => s.name === selectedSchoolOption)
+      : undefined;
+    const isOfficialClass =
+      Boolean(activeDirSchool) &&
+      Boolean(selectedClassOption) &&
+      selectedClassOption !== OTHER_DIRECTORY_VALUE &&
+      activeDirSchool!.classes.includes(selectedClassOption);
+
+    const cleanSchool = isOfficialSchool
+      ? selectedSchoolOption.trim()
+      : formSchoolName.trim();
+    const cleanClass = isOfficialClass
+      ? selectedClassOption.trim()
+      : canonicalizeLearnerClassName(formClassName) || formClassName.trim();
 
     if (!cleanName || !cleanClass || !cleanSchool) {
       setFormError(
         lang === 'vi'
-          ? 'Vui lòng nhập đầy đủ Họ và tên, Lớp học và Trường học để lưu thành tích công khai và Thầy/Cô vinh danh.'
-          : 'Please enter Full Name, Class, and School so your achievements publish and your teacher can honor you.',
+          ? 'Vui lòng chọn hoặc nhập đầy đủ Họ và tên, Trường học và Lớp học để lưu thành tích công khai và Thầy/Cô vinh danh.'
+          : 'Please select or enter Full Name, School, and Class so your achievements publish and your teacher can honor you.',
       );
       return;
     }
+
+    setFormSchoolName(cleanSchool);
+    setFormClassName(cleanClass);
 
     if (!googleUser || !googleUser.emailVerified) {
       setFormError(
@@ -885,86 +1000,200 @@ export function SelfAssessmentHub({
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="learner-class"
-                  className="block text-sm font-semibold text-slate-900"
-                >
-                  {lang === 'vi' ? 'Lớp học *' : 'Class *'}
-                </label>
-                <input
-                  id="learner-class"
-                  type="text"
-                  required
-                  value={formClassName}
-                  onChange={(e) => setFormClassName(e.target.value)}
-                  placeholder={lang === 'vi' ? 'Ví dụ: 5A, 6B, 8A1' : 'e.g. 5A, 6B'}
-                  className="w-full px-4 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-                {classes.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {classes.slice(0, 5).map((c) => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => setFormClassName(c.id)}
-                        className="px-2 py-0.5 text-[11px] font-semibold bg-slate-100 hover:bg-sky-50 hover:text-sky-700 text-slate-600 rounded-md cursor-pointer"
+            {(() => {
+              const hasDirectorySchools = directorySchools.length > 0;
+              const matchedSchool = directorySchools.find(
+                (s) => s.name === selectedSchoolOption,
+              );
+              const schoolClassOptions = matchedSchool?.classes ?? [];
+              const showCustomSchoolInput =
+                !hasDirectorySchools || selectedSchoolOption === OTHER_DIRECTORY_VALUE;
+              const showCustomClassInput =
+                showCustomSchoolInput ||
+                schoolClassOptions.length === 0 ||
+                selectedClassOption === OTHER_DIRECTORY_VALUE;
+
+              return (
+                <>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="learner-school-select"
+                      className="block text-sm font-semibold text-slate-900"
+                    >
+                      {lang === 'vi' ? 'Trường học *' : 'School Name *'}
+                    </label>
+                    {hasDirectorySchools && (
+                      <select
+                        id="learner-school-select"
+                        required={!showCustomSchoolInput}
+                        value={selectedSchoolOption}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setSelectedSchoolOption(nextVal);
+                          if (nextVal === OTHER_DIRECTORY_VALUE) {
+                            setSelectedClassOption(OTHER_DIRECTORY_VALUE);
+                            if (directorySchools.some((s) => s.name === formSchoolName)) {
+                              setFormSchoolName('');
+                            }
+                          } else if (nextVal) {
+                            setFormSchoolName(nextVal);
+                            const found = directorySchools.find((s) => s.name === nextVal);
+                            if (found?.gradeBand) {
+                              setFormGradeBand(found.gradeBand);
+                            }
+                            if (found && found.classes.length > 0) {
+                              const keepExisting = found.classes.includes(formClassName)
+                                ? formClassName
+                                : '';
+                              setSelectedClassOption(keepExisting);
+                              if (!keepExisting) setFormClassName('');
+                            } else {
+                              setSelectedClassOption(OTHER_DIRECTORY_VALUE);
+                            }
+                          } else {
+                            setFormSchoolName('');
+                            setSelectedClassOption('');
+                            setFormClassName('');
+                          }
+                        }}
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
                       >
-                        {c.id}
-                      </button>
-                    ))}
+                        <option value="">
+                          {lang === 'vi' ? '-- Chọn trường học --' : '-- Select school --'}
+                        </option>
+                        {directorySchools.map((school) => (
+                          <option key={school.id} value={school.name}>
+                            {school.name}
+                          </option>
+                        ))}
+                        <option value={OTHER_DIRECTORY_VALUE}>
+                          {lang === 'vi'
+                            ? 'Khác (Tự nhập tên trường...)'
+                            : 'Other (Enter school manually...)'}
+                        </option>
+                      </select>
+                    )}
+
+                    {showCustomSchoolInput && (
+                      <input
+                        id="learner-school"
+                        type="text"
+                        required
+                        value={formSchoolName}
+                        onChange={(e) => setFormSchoolName(e.target.value)}
+                        placeholder={
+                          lang === 'vi'
+                            ? 'Nhập tên trường của em (VD: THCS Nguyễn Thái Bình)'
+                            : 'Enter your school name'
+                        }
+                        className="w-full px-4 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-sky-500"
+                      />
+                    )}
                   </div>
-                )}
-              </div>
 
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="learner-gradeband"
-                  className="block text-sm font-semibold text-slate-900"
-                >
-                  {lang === 'vi' ? 'Cấp học (Gợi ý cấp độ)' : 'School Level'}
-                </label>
-                <select
-                  id="learner-gradeband"
-                  value={formGradeBand}
-                  onChange={(e) => setFormGradeBand(e.target.value as LearnerGradeBand)}
-                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-                >
-                  <option value="primary">
-                    {lang === 'vi' ? 'Tiểu học (Gợi ý Cấp 1–2)' : 'Primary School (L1–L2)'}
-                  </option>
-                  <option value="middle">
-                    {lang === 'vi' ? 'THCS (Gợi ý Cấp 2–3)' : 'Middle School (L2–L3)'}
-                  </option>
-                  <option value="high">
-                    {lang === 'vi' ? 'THPT (Gợi ý Cấp 3–4)' : 'High School (L3–L4)'}
-                  </option>
-                </select>
-              </div>
-            </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="learner-class-select"
+                        className="block text-sm font-semibold text-slate-900"
+                      >
+                        {lang === 'vi' ? 'Lớp học *' : 'Class *'}
+                      </label>
+                      {!showCustomSchoolInput && schoolClassOptions.length > 0 && (
+                        <select
+                          id="learner-class-select"
+                          required={!showCustomClassInput}
+                          value={selectedClassOption}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            setSelectedClassOption(nextVal);
+                            if (nextVal === OTHER_DIRECTORY_VALUE) {
+                              if (schoolClassOptions.includes(formClassName)) {
+                                setFormClassName('');
+                              }
+                            } else {
+                              setFormClassName(nextVal);
+                            }
+                          }}
+                          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                        >
+                          <option value="">
+                            {lang === 'vi' ? '-- Chọn lớp học --' : '-- Select class --'}
+                          </option>
+                          {schoolClassOptions.map((cls) => (
+                            <option key={cls} value={cls}>
+                              {cls}
+                            </option>
+                          ))}
+                          <option value={OTHER_DIRECTORY_VALUE}>
+                            {lang === 'vi'
+                              ? 'Khác (Tự nhập tên lớp...)'
+                              : 'Other (Enter class manually...)'}
+                          </option>
+                        </select>
+                      )}
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="learner-school"
-                className="block text-sm font-semibold text-slate-900"
-              >
-                {lang === 'vi' ? 'Trường học *' : 'School Name *'}
-              </label>
-              <input
-                id="learner-school"
-                type="text"
-                required
-                value={formSchoolName}
-                onChange={(e) => setFormSchoolName(e.target.value)}
-                placeholder={
-                  lang === 'vi'
-                    ? 'Ví dụ: Trường Tiểu học Nguyễn Du'
-                    : 'e.g. Nguyen Du Primary School'
-                }
-                className="w-full px-4 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </div>
+                      {showCustomClassInput && (
+                        <>
+                          <input
+                            id="learner-class"
+                            type="text"
+                            required
+                            value={formClassName}
+                            onChange={(e) => setFormClassName(e.target.value)}
+                            placeholder={
+                              lang === 'vi'
+                                ? 'Nhập lớp của em (VD: 9/6, 7B, 8A1)'
+                                : 'e.g. 9/6, 7B, 8A1'
+                            }
+                            className="w-full px-4 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-sky-500"
+                          />
+                          {!hasDirectorySchools && classes.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-1">
+                              {classes.slice(0, 5).map((c) => (
+                                <button
+                                  key={c.id}
+                                  type="button"
+                                  onClick={() => setFormClassName(c.id)}
+                                  className="px-2 py-0.5 text-[11px] font-semibold bg-slate-100 hover:bg-sky-50 hover:text-sky-700 text-slate-600 rounded-md cursor-pointer"
+                                >
+                                  {c.id}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="learner-gradeband"
+                        className="block text-sm font-semibold text-slate-900"
+                      >
+                        {lang === 'vi' ? 'Cấp học (Gợi ý cấp độ)' : 'School Level'}
+                      </label>
+                      <select
+                        id="learner-gradeband"
+                        value={formGradeBand}
+                        onChange={(e) => setFormGradeBand(e.target.value as LearnerGradeBand)}
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                      >
+                        <option value="primary">
+                          {lang === 'vi' ? 'Tiểu học (Gợi ý Cấp 1–2)' : 'Primary School (L1–L2)'}
+                        </option>
+                        <option value="middle">
+                          {lang === 'vi' ? 'THCS (Gợi ý Cấp 2–3)' : 'Middle School (L2–L3)'}
+                        </option>
+                        <option value="high">
+                          {lang === 'vi' ? 'THPT (Gợi ý Cấp 3–4)' : 'High School (L3–L4)'}
+                        </option>
+                      </select>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
 
             {formError && (
               <p role="alert" className="text-xs sm:text-sm font-semibold text-rose-700">
@@ -1157,8 +1386,11 @@ export function SelfAssessmentHub({
               type="button"
               onClick={() => {
                 setFormFullName(profile.fullName);
-                setFormClassName(profile.className);
-                setFormSchoolName(profile.schoolName);
+                applyDirectoryToFormFields(
+                  profile.schoolName,
+                  profile.className,
+                  directorySchools,
+                );
                 setFormGradeBand(profile.gradeBand);
                 setEditingProfile(true);
               }}

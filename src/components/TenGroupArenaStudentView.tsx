@@ -550,6 +550,16 @@ export function TenGroupArenaStudentView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {activeArena && myStanding && (
+            <div className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3 py-2 text-xs font-black text-white shadow-xs tabular-nums">
+              <Trophy className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+              <span>
+                {lang === 'vi'
+                  ? `Hạng #${myStanding.rank} · ${myStanding.totalScore}đ`
+                  : `Rank #${myStanding.rank} · ${myStanding.totalScore} pts`}
+              </span>
+            </div>
+          )}
           {classOfflineItems.length > 0 && (
             <button
               type="button"
@@ -1113,6 +1123,58 @@ export function TenGroupArenaStudentView({
                 <p className="text-sm text-slate-700 leading-relaxed">
                   {effectiveRevealedAnswer.explanation}
                 </p>
+              )}
+            </div>
+          )}
+
+          {/* Instant Team Total Score & Live Rank Summary right on Reveal screen! */}
+          {(myStanding || standings.length > 0) && (
+            <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-2 text-sm font-extrabold text-amber-950">
+                  <Trophy className="h-4 w-4 text-amber-600 shrink-0" />
+                  <span>
+                    {myStanding
+                      ? lang === 'vi'
+                        ? `Tổng điểm nhóm: ${myStanding.totalScore}đ · Tạm xếp hạng #${myStanding.rank}/${standings.length}`
+                        : `Team Total: ${myStanding.totalScore} pts · Rank #${myStanding.rank}/${standings.length}`
+                      : lang === 'vi'
+                        ? 'Tạm xếp hạng Top 3 hiện tại'
+                        : 'Current Top 3 Standings'}
+                  </span>
+                </div>
+                {myStanding && (
+                  <span className="rounded-full bg-white border border-amber-200 px-2.5 py-0.5 text-[11px] font-bold text-amber-900 tabular-nums">
+                    {lang === 'vi'
+                      ? `Đúng ${myStanding.correctCount}/${myStanding.answeredCount} câu`
+                      : `${myStanding.correctCount}/${myStanding.answeredCount} correct`}
+                  </span>
+                )}
+              </div>
+
+              {standings.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {standings.slice(0, 3).map((row) => {
+                    const isMe = row.tabletNumber === session.tabletNumber;
+                    return (
+                      <div
+                        key={row.tabletNumber}
+                        className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                          isMe
+                            ? 'border-teal-400 bg-teal-50 font-black text-teal-950'
+                            : 'border-amber-200/80 bg-white font-bold text-slate-800'
+                        }`}
+                      >
+                        <span className="truncate">
+                          #{row.rank} Máy {String(row.tabletNumber).padStart(2, '0')} · {row.groupName}
+                        </span>
+                        <span className="shrink-0 font-mono text-teal-700">
+                          {row.totalScore}đ
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           )}

@@ -3,6 +3,7 @@ import {
   AnswerSubmission,
   AssessmentSessionAttempt,
   ClassRoom,
+  LearnerDirectoryConfig,
   LearnerProfile,
   Lesson,
   LiveQuizSession,
@@ -54,6 +55,7 @@ export interface StoreData {
   learnerProfiles?: LearnerProfile[];
   assessmentAttempts?: AssessmentSessionAttempt[];
   teacherAwards?: TeacherAward[];
+  learnerDirectory?: LearnerDirectoryConfig;
   liveSessions?: Record<string, LiveQuizSession>;
   liveSessionSubmissions?: Record<string, AnswerSubmission[]>;
   tenGroupArenas?: Record<string, TenGroupArenaStoreRecord>;

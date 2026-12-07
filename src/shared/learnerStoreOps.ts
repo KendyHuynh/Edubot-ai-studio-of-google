@@ -11,6 +11,8 @@ import {
   AssessmentLevel,
   AssessmentSessionAttempt,
   AssessmentSessionMode,
+  LearnerDirectoryConfig,
+  LearnerDirectorySchool,
   LearnerGradeBand,
   LearnerProfile,
   PublicLearnerHonorEntry,
@@ -354,4 +356,265 @@ export function getPublicHonorFromStore(
 ): PublicLearnerHonorEntry[] {
   const { learnerProfiles, teacherAwards } = ensureLearnerCollections(store);
   return buildPublicLearnerHonorList(learnerProfiles, teacherAwards, filters);
+}
+
+/**
+ * Bulk-merges multiple messy student-entered `className` spellings (e.g. "LOP_9/6", "LOP-9-6",
+ * "LỚP-9A6") into ONE canonical target class name across learnerProfiles, assessmentAttempts,
+ * and teacherAwards — without requiring any student to manually edit their profile!
+ */
+export function mergeLearnerClassesInStore(
+  store: StoreData,
+  input: {
+    sourceClassNames: string[];
+    targetClassName: string;
+    learnerSnapshots?: LearnerProfile[];
+  },
+): {
+  targetClassName: string;
+  updatedLearners: LearnerProfile[];
+  updatedCount: number;
+} {
+  const { learnerProfiles, assessmentAttempts, teacherAwards } =
+    ensureLearnerCollections(store);
+  const cleanTarget = String(input.targetClassName || '').trim().slice(0, 60);
+  const sourceSet = new Set(
+    (input.sourceClassNames ?? [])
+      .map((s) => String(s || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  if (!cleanTarget || sourceSet.size === 0) {
+    return { targetClassName: cleanTarget, updatedLearners: [], updatedCount: 0 };
+  }
+
+  // Hydrate any Cloud-only learner snapshots into local store first so merge is complete
+  for (const snap of input.learnerSnapshots ?? []) {
+    if (!snap?.uid) continue;
+    if (!learnerProfiles.some((p) => p.uid === snap.uid)) {
+      hydrateLearnerProfileInStore(store, snap);
+    }
+  }
+
+  const now = new Date().toISOString();
+  const updatedUids = new Set<string>();
+  const updatedLearners: LearnerProfile[] = [];
+
+  for (let i = 0; i < learnerProfiles.length; i += 1) {
+    const p = learnerProfiles[i];
+    const rawLower = String(p.className || '').trim().toLowerCase();
+    if (sourceSet.has(rawLower)) {
+      if (p.className !== cleanTarget) {
+        const next: LearnerProfile = {
+          ...p,
+          className: cleanTarget,
+          updatedAt: now,
+        };
+        learnerProfiles[i] = next;
+        updatedUids.add(next.uid);
+        updatedLearners.push(next);
+      } else {
+        updatedUids.add(p.uid);
+      }
+    }
+  }
+
+  for (let i = 0; i < assessmentAttempts.length; i += 1) {
+    const att = assessmentAttempts[i];
+    const rawLower = String(att.className || '').trim().toLowerCase();
+    if ((updatedUids.has(att.learnerUid) || sourceSet.has(rawLower)) && att.className !== cleanTarget) {
+      assessmentAttempts[i] = { ...att, className: cleanTarget };
+    }
+  }
+
+  for (let i = 0; i < teacherAwards.length; i += 1) {
+    const aw = teacherAwards[i];
+    const rawLower = String(aw.className || '').trim().toLowerCase();
+    if ((updatedUids.has(aw.learnerUid) || sourceSet.has(rawLower)) && aw.className !== cleanTarget) {
+      teacherAwards[i] = { ...aw, className: cleanTarget };
+    }
+  }
+
+  return {
+    targetClassName: cleanTarget,
+    updatedLearners,
+    updatedCount: updatedLearners.length,
+  };
+}
+
+export function sanitizeLearnerDirectorySchools(
+  rawSchools: unknown,
+): LearnerDirectorySchool[] {
+  if (!Array.isArray(rawSchools)) return [];
+  const now = new Date().toISOString();
+  const seenSchoolNames = new Set<string>();
+  const result: LearnerDirectorySchool[] = [];
+
+  for (let i = 0; i < rawSchools.length && result.length < 100; i += 1) {
+    const item = rawSchools[i] as Record<string, unknown> | null;
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name || '').trim().replace(/\s+/g, ' ').slice(0, 160);
+    if (!name) continue;
+    const key = name.normalize('NFC').toLowerCase();
+    if (seenSchoolNames.has(key)) continue;
+    seenSchoolNames.add(key);
+
+    const rawClasses = Array.isArray(item.classes) ? item.classes : [];
+    const seenClasses = new Set<string>();
+    const classes: string[] = [];
+    for (const cls of rawClasses) {
+      const cleanCls = String(cls || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+      if (!cleanCls) continue;
+      const clsKey = cleanCls.normalize('NFC').toLowerCase();
+      if (seenClasses.has(clsKey)) continue;
+      seenClasses.add(clsKey);
+      classes.push(cleanCls);
+      if (classes.length >= 120) break;
+    }
+    classes.sort((a, b) => a.localeCompare(b, 'vi', { numeric: true }));
+
+    const gradeBandRaw = item.gradeBand;
+    const gradeBand: LearnerGradeBand | undefined =
+      gradeBandRaw === 'primary' || gradeBandRaw === 'middle' || gradeBandRaw === 'high'
+        ? gradeBandRaw
+        : undefined;
+
+    const rawId = String(item.id || '').trim().replace(/[^A-Za-z0-9_-]/g, '');
+    const id = rawId && rawId.length <= 64 ? rawId : `school-${Date.now()}-${i}`;
+
+    result.push({
+      id,
+      name,
+      ...(gradeBand ? { gradeBand } : {}),
+      classes,
+      createdAt:
+        typeof item.createdAt === 'string' && item.createdAt ? item.createdAt : now,
+      updatedAt:
+        typeof item.updatedAt === 'string' && item.updatedAt ? item.updatedAt : now,
+    });
+  }
+
+  return result.sort((a, b) => a.name.localeCompare(b.name, 'vi', { numeric: true }));
+}
+
+export function getLearnerDirectoryFromStore(store: StoreData): LearnerDirectoryConfig {
+  const existing = store.learnerDirectory;
+  if (!existing || !Array.isArray(existing.schools)) {
+    return { schools: [], updatedAt: '' };
+  }
+  return {
+    schools: sanitizeLearnerDirectorySchools(existing.schools),
+    updatedAt: existing.updatedAt || '',
+  };
+}
+
+export function saveLearnerDirectoryInStore(
+  store: StoreData,
+  schools: LearnerDirectorySchool[],
+): LearnerDirectoryConfig {
+  const now = new Date().toISOString();
+  const next: LearnerDirectoryConfig = {
+    schools: sanitizeLearnerDirectorySchools(schools),
+    updatedAt: now,
+  };
+  store.learnerDirectory = next;
+  return next;
+}
+
+/**
+ * Safely reassigns selected learners (by uid) to an Admin-configured school and/or class
+ * WITHOUT modifying any XP, level, 24-competency mastery, exercises, badges, or 3D avatar.
+ */
+export function assignLearnersSchoolClassInStore(
+  store: StoreData,
+  input: {
+    learnerUids: string[];
+    targetSchoolName?: string;
+    targetClassName?: string;
+    learnerSnapshots?: LearnerProfile[];
+  },
+): {
+  targetSchoolName?: string;
+  targetClassName?: string;
+  updatedLearners: LearnerProfile[];
+  updatedCount: number;
+} {
+  const { learnerProfiles, assessmentAttempts, teacherAwards } =
+    ensureLearnerCollections(store);
+  const cleanSchool = input.targetSchoolName
+    ? String(input.targetSchoolName).trim().slice(0, 160)
+    : undefined;
+  const cleanClass = input.targetClassName
+    ? String(input.targetClassName).trim().slice(0, 60)
+    : undefined;
+  const uidSet = new Set(
+    (input.learnerUids ?? []).map((u) => String(u || '').trim()).filter(Boolean),
+  );
+
+  if (uidSet.size === 0 || (!cleanSchool && !cleanClass)) {
+    return {
+      targetSchoolName: cleanSchool,
+      targetClassName: cleanClass,
+      updatedLearners: [],
+      updatedCount: 0,
+    };
+  }
+
+  // Hydrate any Cloud-only learner snapshots into local store first so placement is complete
+  for (const snap of input.learnerSnapshots ?? []) {
+    if (!snap?.uid || !uidSet.has(snap.uid)) continue;
+    if (!learnerProfiles.some((p) => p.uid === snap.uid)) {
+      hydrateLearnerProfileInStore(store, snap);
+    }
+  }
+
+  const now = new Date().toISOString();
+  const updatedUids = new Set<string>();
+  const updatedLearners: LearnerProfile[] = [];
+
+  for (let i = 0; i < learnerProfiles.length; i += 1) {
+    const p = learnerProfiles[i];
+    if (!uidSet.has(p.uid)) continue;
+    const nextSchool = cleanSchool ?? p.schoolName;
+    const nextClass = cleanClass ?? p.className;
+    if (nextSchool !== p.schoolName || nextClass !== p.className) {
+      const next: LearnerProfile = {
+        ...p,
+        schoolName: nextSchool,
+        className: nextClass,
+        updatedAt: now,
+      };
+      learnerProfiles[i] = next;
+      updatedUids.add(next.uid);
+      updatedLearners.push(next);
+    } else {
+      updatedUids.add(p.uid);
+    }
+  }
+
+  for (let i = 0; i < assessmentAttempts.length; i += 1) {
+    const att = assessmentAttempts[i];
+    if (!updatedUids.has(att.learnerUid)) continue;
+    const nextSchool = cleanSchool ?? att.schoolName;
+    const nextClass = cleanClass ?? att.className;
+    if (nextSchool !== att.schoolName || nextClass !== att.className) {
+      assessmentAttempts[i] = { ...att, schoolName: nextSchool, className: nextClass };
+    }
+  }
+
+  for (let i = 0; i < teacherAwards.length; i += 1) {
+    const aw = teacherAwards[i];
+    if (!updatedUids.has(aw.learnerUid)) continue;
+    const nextSchool = cleanSchool ?? aw.schoolName;
+    const nextClass = cleanClass ?? aw.className;
+    if (nextSchool !== aw.schoolName || nextClass !== aw.className) {
+      teacherAwards[i] = { ...aw, schoolName: nextSchool, className: nextClass };
+    }
+  }
+
+  return {
+    targetSchoolName: cleanSchool,
+    targetClassName: cleanClass,
+    updatedLearners,
+    updatedCount: updatedLearners.length,
+  };
 }

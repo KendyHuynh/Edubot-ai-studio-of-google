@@ -194,8 +194,8 @@ export function TenGroupArenaHostModal({
             resolvedArena = res.data.arena;
             const nextSubs = Array.isArray(res.data.submissions) ? res.data.submissions : [];
             // CRITICAL: NEVER wipe Cloud-synced student submissions with an empty local-store array!
-            // Only clear when explicitly starting a brand-new arena round (`reset_arena` or new `arenaId`).
-            if (actionName === 'reset_arena' || (arena?.arenaId && resolvedArena.arenaId !== arena.arenaId)) {
+            // Only clear when teacher explicitly clicks "Đặt lại lượt chơi" (`reset_arena`).
+            if (actionName === 'reset_arena') {
               setSubmissions(nextSubs);
             } else if (nextSubs.length > 0) {
               setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, nextSubs));
@@ -314,7 +314,27 @@ export function TenGroupArenaHostModal({
     void closeLiveQuizSessionOnCloud(selectedClassId, ownerUid);
   }, [ownerUid, selectedClassId]);
 
-  // Real-time zero-login Firestore subscription + 2.5s server polling for 10 tablets' answers
+  const pollArenaSubmissions = useCallback(async () => {
+    if (!selectedClassId) return;
+    try {
+      const res = await apiRequestJson<{
+        submissions?: TenGroupArenaRoundSubmission[];
+      }>(
+        `/api/ten-group-arena?classId=${encodeURIComponent(selectedClassId)}`,
+        { method: 'GET' },
+        lang,
+      );
+      if (!res.ok) return;
+      const data = res.data ?? {};
+      if (Array.isArray(data.submissions) && data.submissions.length > 0) {
+        setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, data.submissions ?? []));
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [lang, selectedClassId]);
+
+  // Keep real-time Firestore subscription permanently connected (NEVER tear down on phase change!)
   useEffect(() => {
     if (!selectedClassId) return;
     const unsub = subscribeTenGroupArenaSubmissions(selectedClassId, (cloudSubs) => {
@@ -322,31 +342,24 @@ export function TenGroupArenaHostModal({
         setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, cloudSubs));
       }
     });
-    const poll = async () => {
-      try {
-        const res = await apiRequestJson<{
-          submissions?: TenGroupArenaRoundSubmission[];
-        }>(
-          `/api/ten-group-arena?classId=${encodeURIComponent(selectedClassId)}`,
-          { method: 'GET' },
-          lang,
-        );
-        if (!res.ok) return;
-        const data = res.data ?? {};
-        if (Array.isArray(data.submissions) && data.submissions.length > 0) {
-          setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, data.submissions ?? []));
-        }
-      } catch {
-        // Non-fatal
-      }
-    };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 2500);
+    void pollArenaSubmissions();
+    const timer = window.setInterval(() => void pollArenaSubmissions(), 2500);
     return () => {
       unsub();
       window.clearInterval(timer);
     };
-  }, [arena?.phase, lang, selectedClassId]);
+  }, [pollArenaSubmissions, selectedClassId]);
+
+  // Extra instant sync whenever Teacher enters reveal / leaderboard / podium
+  useEffect(() => {
+    if (
+      arena?.phase === 'round_reveal' ||
+      arena?.phase === 'round_leaderboard' ||
+      arena?.phase === 'podium'
+    ) {
+      void pollArenaSubmissions();
+    }
+  }, [arena?.phase, pollArenaSubmissions]);
 
   // Royalty-free focus background music & question-appear crystal chime
   useEffect(() => {
@@ -968,6 +981,56 @@ export function TenGroupArenaHostModal({
                             </div>
                           </div>
                         ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Per-group answer results (visible for ALL question types: fill_blank, short_answer, MC, TF!) */}
+                  {breakdown && breakdown.totalAnswered > 0 && (
+                    <div className="space-y-2 pt-1">
+                      <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                        {lang === 'vi'
+                          ? `Kết quả các nhóm ở câu này (${breakdown.correctCount}/${breakdown.totalAnswered} đúng)`
+                          : `Group Results for This Question (${breakdown.correctCount}/${breakdown.totalAnswered} correct)`}
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {breakdown.tabletSlots
+                          .filter((slot) => slot.answered)
+                          .sort((a, b) => {
+                            if (b.totalPoints !== a.totalPoints) return b.totalPoints - a.totalPoints;
+                            return a.elapsedMs - b.elapsedMs;
+                          })
+                          .map((slot) => (
+                            <div
+                              key={slot.tabletNumber}
+                              className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                                slot.isCorrect
+                                  ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+                                  : 'border-rose-200 bg-rose-50/70 text-rose-950'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="font-extrabold truncate">
+                                  {lang === 'vi'
+                                    ? `Máy ${String(slot.tabletNumber).padStart(2, '0')}`
+                                    : `Tab ${String(slot.tabletNumber).padStart(2, '0')}`}
+                                  {slot.groupName ? ` · ${slot.groupName}` : ''}
+                                </p>
+                                <p className="text-[11px] opacity-85 truncate">
+                                  “{slot.userAnswer}” · {(slot.elapsedMs / 1000).toFixed(1)}s
+                                </p>
+                              </div>
+                              <span
+                                className={`shrink-0 font-mono font-black px-2 py-0.5 rounded-lg ${
+                                  slot.isCorrect
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-rose-600 text-white'
+                                }`}
+                              >
+                                {slot.isCorrect ? `+${slot.totalPoints}đ` : '0đ'}
+                              </span>
+                            </div>
+                          ))}
                       </div>
                     </div>
                   )}
