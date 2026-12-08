@@ -78,7 +78,10 @@ import {
 } from './firestoreQuotaGuard';
 import { app, auth } from './googleDrive';
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db =
+  firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
+    ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
+    : getFirestore(app);
 
 function isActiveOwner(ownerUid: string): boolean {
   const current = auth.currentUser;

@@ -70,6 +70,7 @@ import {
   fetchAllLearnersFromFirestore,
   fetchLearnerDirectoryFromFirestore,
   saveLearnerDirectoryToFirestore,
+  saveLearnerProfileToFirestore,
   saveTeacherAwardToFirestore,
 } from '../utils/firestoreSync';
 import {
@@ -290,6 +291,50 @@ export function TeacherLearnersPanel({
       setLoading(false);
     }
   }, [cloudSignedIn, lang, onLearnersCountChange]);
+
+  const [pushingToCloud, setPushingToCloud] = useState(false);
+
+  const handlePushLearnersToCloud = useCallback(async () => {
+    if (!cloudSignedIn || learners.length === 0 || pushingToCloud) return;
+    clearFirestoreQuotaCooldown();
+    setPushingToCloud(true);
+    setNotice(null);
+    setCloudError(null);
+    try {
+      let okCount = 0;
+      let failCount = 0;
+      let lastErr = '';
+      for (const learner of learners) {
+        const lAwards = awards
+          .filter((a) => a.learnerUid === learner.uid)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        const res = await saveLearnerProfileToFirestore(learner, {
+          allowAdminWrite: true,
+          awardsCount: lAwards.length,
+          latestBadgeTitle: lAwards[0]?.badgeTitle,
+        });
+        if (res.ok || res.honorSynced) {
+          okCount += 1;
+        } else {
+          failCount += 1;
+          if (res.error) lastErr = res.error;
+        }
+      }
+      if (okCount > 0) {
+        setNotice(
+          lang === 'vi'
+            ? `Đã đẩy ${okCount}/${learners.length} học sinh Tự học 24 năng lực lên Đám mây & Bảng Vinh danh Công khai!`
+            : `Synced ${okCount}/${learners.length} self-study learners to Cloud & Public Honor Board!`,
+        );
+      }
+      if (failCount > 0 && lastErr) {
+        setCloudError(lastErr);
+      }
+      await loadData();
+    } finally {
+      setPushingToCloud(false);
+    }
+  }, [awards, cloudSignedIn, lang, learners, loadData, pushingToCloud]);
 
   useEffect(() => {
     void loadData();
@@ -989,6 +1034,25 @@ export function TeacherLearnersPanel({
             <Presentation className="w-4 h-4 text-amber-700" />
             <span>{lang === 'vi' ? 'Trình chiếu Vinh danh' : 'Honor Projector'}</span>
           </button>
+          {cloudSignedIn && learners.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void handlePushLearnersToCloud()}
+              disabled={pushingToCloud || loading}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-sky-900 bg-sky-50 border border-sky-200 hover:bg-sky-100 disabled:opacity-50 rounded-xl cursor-pointer"
+            >
+              <Cloud className={`w-4 h-4 ${pushingToCloud ? 'animate-pulse' : ''}`} />
+              <span>
+                {pushingToCloud
+                  ? lang === 'vi'
+                    ? 'Đang đẩy Cloud...'
+                    : 'Syncing Cloud...'
+                  : lang === 'vi'
+                    ? 'Đẩy DS lên Cloud'
+                    : 'Push to Cloud'}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

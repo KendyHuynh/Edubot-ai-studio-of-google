@@ -418,7 +418,7 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidId(userId)
         && isVerifiedUser()
-        && isOwner(userId)
+        && (isOwner(userId) || isAdmin())
         && isValidLearnerProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;

@@ -621,28 +621,36 @@ export function TeacherStudio({
           ...localVaultMissing,
         ]);
 
-        // ALWAYS authoritatively overwrite & deduplicate local store from Firebase (including empty real state)
-        // so virtual demo classes (LOP-5A/5B/6A) or duplicate records NEVER linger or get re-created!
+        const cloudIsEmptyNewProject =
+          cloudData.classes.length === 0 &&
+          cloudData.lessons.length === 0 &&
+          cloudData.submissions.length === 0;
+
+        // ALWAYS authoritatively overwrite & deduplicate local store from Firebase when Cloud already
+        // contains workspace data — but if migrating to a brand-new empty Firebase project, keep the
+        // teacher's existing real local classes, lessons, and submissions so they upload cleanly!
         const wsCode = defaultShareCodeForUid(user.uid);
-        await apiRequestJson(
-          '/api/sync/cloud-hydrate',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              ...cloudData,
-              lessons: mergedCloudLessons,
-              authoritativeCloud: true,
-              workspaceId: wsCode,
-              ownerUid: user.uid,
-              ownerEmail: user.email ?? undefined,
-              source: 'firestore_teacher',
-            }),
-          },
-          lang,
-        );
-        await onRefreshData();
-        if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
+        if (!cloudIsEmptyNewProject) {
+          await apiRequestJson(
+            '/api/sync/cloud-hydrate',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ...cloudData,
+                lessons: mergedCloudLessons,
+                authoritativeCloud: true,
+                workspaceId: wsCode,
+                ownerUid: user.uid,
+                ownerEmail: user.email ?? undefined,
+                source: 'firestore_teacher',
+              }),
+            },
+            lang,
+          );
+          await onRefreshData();
+          if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
+        }
 
         // Always read freshly hydrated teacher store directly via /api/workspace/export (never stripped)
         let freshClasses: ClassRoom[] = cloudData.classes;

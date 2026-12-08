@@ -2541,16 +2541,42 @@ export async function handleLocalApi(
     const store = loadLocalStore(storage);
     const { learnerProfiles, assessmentAttempts, teacherAwards } =
       ensureLearnerCollections(store);
-    const profile = learnerProfiles.find((p) => p.uid === verified.uid) ?? null;
+    let profile = learnerProfiles.find((p) => p.uid === verified.uid) ?? null;
+    let matchedOldUid: string | null = null;
+    if (!profile && verified.email) {
+      const targetEmail = verified.email.trim().toLowerCase();
+      const byEmail = learnerProfiles
+        .filter((p) => (p.email || '').trim().toLowerCase() === targetEmail)
+        .sort((a, b) => (b.totalXp || 0) - (a.totalXp || 0))[0];
+      if (byEmail) {
+        matchedOldUid = byEmail.uid;
+        profile = {
+          ...byEmail,
+          uid: verified.uid,
+          email: verified.email,
+        };
+        const idx = learnerProfiles.findIndex((p) => p.uid === byEmail.uid);
+        if (idx >= 0) {
+          learnerProfiles[idx] = profile;
+        }
+        for (const att of assessmentAttempts) {
+          if (att.learnerUid === matchedOldUid) att.learnerUid = verified.uid;
+        }
+        for (const aw of teacherAwards) {
+          if (aw.learnerUid === matchedOldUid) aw.learnerUid = verified.uid;
+        }
+        saveLocalStore(store, storage);
+      }
+    }
     return {
       ok: true,
       status: 200,
       data: {
         profile,
         attempts: profile
-          ? assessmentAttempts.filter((a) => a.learnerUid === profile.uid).slice(0, 30)
+          ? assessmentAttempts.filter((a) => a.learnerUid === profile!.uid).slice(0, 30)
           : [],
-        awards: profile ? teacherAwards.filter((a) => a.learnerUid === profile.uid) : [],
+        awards: profile ? teacherAwards.filter((a) => a.learnerUid === profile!.uid) : [],
       },
     };
   }
