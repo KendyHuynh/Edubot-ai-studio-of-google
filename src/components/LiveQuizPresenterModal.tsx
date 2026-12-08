@@ -42,6 +42,11 @@ import {
   LiveQuizPhase,
   LiveQuizSession,
 } from '../shared/types';
+import {
+  extractTabletNumberFromGroupId,
+  resolveClassroomGroupAvatar,
+} from '../shared/classroomAvatar';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
 import { ShortAnswerKeyPills } from './ShortAnswerBreakdownView';
 import { apiRequestJson } from '../utils/apiClient';
 import {
@@ -1596,6 +1601,16 @@ export function LiveQuizPresenterModal({
                         #{row.rank}
                       </div>
 
+                      <Avatar3DRenderer
+                        config={resolveClassroomGroupAvatar(
+                          selectedClassId || 'DEFAULT',
+                          extractTabletNumberFromGroupId(row.groupId, row.tabletNumber),
+                        )}
+                        size="sm"
+                        className="shrink-0"
+                        label={row.groupId}
+                      />
+
                       <div className="flex-1 min-w-0 space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0">
@@ -1712,12 +1727,23 @@ export function LiveQuizPresenterModal({
                 {/* #2 Silver */}
                 <div className="order-2 md:order-1">
                   {standings[1] ? (
-                    <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 text-center space-y-2">
-                      <span className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-slate-200 text-slate-900 text-xl font-black mx-auto">
-                        #2
+                    <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 text-center space-y-2.5 flex flex-col items-center">
+                      <span className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-slate-200 text-slate-900 text-xs font-black uppercase">
+                        #2 · Á Quân
                       </span>
-                      <p className="text-xs font-bold uppercase text-slate-300">Á Quân</p>
-                      <p className="text-lg font-extrabold text-white truncate">
+                      <Avatar3DRenderer
+                        config={resolveClassroomGroupAvatar(
+                          selectedClassId || 'DEFAULT',
+                          extractTabletNumberFromGroupId(
+                            standings[1].groupId,
+                            standings[1].tabletNumber,
+                          ),
+                        )}
+                        size="md"
+                        interactive
+                        label={standings[1].groupId}
+                      />
+                      <p className="text-lg font-extrabold text-white truncate max-w-full">
                         {standings[1].groupId}
                       </p>
                       <p className="text-3xl font-black text-sky-300 tabular-nums">
@@ -1734,12 +1760,24 @@ export function LiveQuizPresenterModal({
                 {/* #1 Gold */}
                 <div className="order-1 md:order-2">
                   {standings[0] ? (
-                    <div className="bg-gradient-to-b from-amber-400/25 to-slate-900 border-2 border-amber-400 rounded-3xl p-7 text-center space-y-2.5 shadow-2xl shadow-amber-500/15">
-                      <Crown className="w-10 h-10 text-amber-300 mx-auto" />
+                    <div className="bg-gradient-to-b from-amber-400/25 to-slate-900 border-2 border-amber-400 rounded-3xl p-7 text-center space-y-2.5 shadow-2xl shadow-amber-500/15 flex flex-col items-center">
+                      <Crown className="w-9 h-9 text-amber-300" />
                       <span className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-amber-400 text-slate-950 text-xs font-black uppercase">
                         Quán Quân · Hạng 1
                       </span>
-                      <p className="text-xl sm:text-2xl font-black text-white truncate">
+                      <Avatar3DRenderer
+                        config={resolveClassroomGroupAvatar(
+                          selectedClassId || 'DEFAULT',
+                          extractTabletNumberFromGroupId(
+                            standings[0].groupId,
+                            standings[0].tabletNumber,
+                          ),
+                        )}
+                        size="lg"
+                        interactive
+                        label={standings[0].groupId}
+                      />
+                      <p className="text-xl sm:text-2xl font-black text-white truncate max-w-full">
                         {standings[0].groupId}
                       </p>
                       <p className="text-4xl font-black text-amber-300 tabular-nums">
@@ -1756,12 +1794,23 @@ export function LiveQuizPresenterModal({
                 {/* #3 Bronze */}
                 <div className="order-3">
                   {standings[2] ? (
-                    <div className="bg-slate-900 border border-orange-500/40 rounded-3xl p-6 text-center space-y-2">
-                      <span className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-orange-400 text-slate-950 text-xl font-black mx-auto">
-                        #3
+                    <div className="bg-slate-900 border border-orange-500/40 rounded-3xl p-6 text-center space-y-2.5 flex flex-col items-center">
+                      <span className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-orange-400 text-slate-950 text-xs font-black uppercase">
+                        #3 · Hạng Ba
                       </span>
-                      <p className="text-xs font-bold uppercase text-orange-300">Hạng Ba</p>
-                      <p className="text-lg font-extrabold text-white truncate">
+                      <Avatar3DRenderer
+                        config={resolveClassroomGroupAvatar(
+                          selectedClassId || 'DEFAULT',
+                          extractTabletNumberFromGroupId(
+                            standings[2].groupId,
+                            standings[2].tabletNumber,
+                          ),
+                        )}
+                        size="md"
+                        interactive
+                        label={standings[2].groupId}
+                      />
+                      <p className="text-lg font-extrabold text-white truncate max-w-full">
                         {standings[2].groupId}
                       </p>
                       <p className="text-3xl font-black text-orange-300 tabular-nums">
@@ -1800,6 +1849,15 @@ export function LiveQuizPresenterModal({
                         <span className="w-8 text-center font-black text-slate-300 tabular-nums">
                           #{row.rank}
                         </span>
+                        <Avatar3DRenderer
+                          config={resolveClassroomGroupAvatar(
+                            selectedClassId || 'DEFAULT',
+                            extractTabletNumberFromGroupId(row.groupId, row.tabletNumber),
+                          )}
+                          size="xs"
+                          className="shrink-0"
+                          label={row.groupId}
+                        />
                         <span className="font-bold text-white truncate">{row.groupId}</span>
                       </div>
                       <div className="flex items-center gap-5 shrink-0 tabular-nums">

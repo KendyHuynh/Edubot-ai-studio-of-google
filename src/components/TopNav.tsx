@@ -1,6 +1,8 @@
+import { resolveClassroomGroupAvatar } from '../shared/classroomAvatar';
 import { CopyDict } from '../shared/i18n';
 import { Language, SessionIdentity } from '../shared/types';
 import { AppPortal } from '../utils/routing';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
 
 export type ActiveTab = 'identity' | 'play' | 'arena10' | 'self_assess' | 'honor' | 'teacher';
 
@@ -80,6 +82,11 @@ export function TopNav({
           ? `${session.classId} · Máy ${String(session.tabletNumber).padStart(2, '0')}`
           : copy.navIdentity;
 
+  const sessionAvatar =
+    portal === 'student' && session && activeTab !== 'self_assess'
+      ? resolveClassroomGroupAvatar(session.classId, session.tabletNumber, session.avatar3d)
+      : null;
+
   const handlePrimaryAction =
     portal === 'teacher' ? onSwitchToStudentPortal : onQuickSwitchShift;
 
@@ -124,9 +131,18 @@ export function TopNav({
           <button
             type="button"
             onClick={handlePrimaryAction}
-            className="px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+            className={`inline-flex items-center gap-2 text-xs sm:text-sm font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums ${
+              sessionAvatar ? 'pl-1.5 pr-3.5 py-1' : 'px-4 py-2'
+            }`}
           >
-            {primaryActionLabel}
+            {sessionAvatar && (
+              <Avatar3DRenderer
+                config={sessionAvatar}
+                size="xs"
+                className="border-white/50 shrink-0"
+              />
+            )}
+            <span>{primaryActionLabel}</span>
           </button>
         </div>
       </div>

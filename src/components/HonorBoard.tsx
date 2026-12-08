@@ -17,6 +17,10 @@ import {
   getLevelMeta,
 } from '../shared/assessmentEngine';
 import { canonicalizeLearnerClassName } from '../shared/classNameNormalizer';
+import {
+  extractTabletNumberFromGroupId,
+  resolveClassroomGroupAvatar,
+} from '../shared/classroomAvatar';
 import { COMPETENCY_DOMAINS } from '../shared/competencies';
 import { CopyDict } from '../shared/i18n';
 import { DomainHonorAward } from '../shared/scoring';
@@ -588,6 +592,10 @@ export function HonorBoard({
                 : entry.Rank === 2
                   ? 'border-slate-300 bg-slate-50/70'
                   : 'border-orange-200 bg-orange-50/30';
+            const slotAvatar = resolveClassroomGroupAvatar(
+              effectiveClassId || 'DEFAULT',
+              extractTabletNumberFromGroupId(entry.GroupID),
+            );
 
             return (
               <div
@@ -610,13 +618,22 @@ export function HonorBoard({
                   </span>
                 </div>
 
-                <div>
-                  <h2 className="text-lg font-bold text-slate-900 truncate">
-                    {entry.GroupID}
-                  </h2>
-                  <p className={`text-sm font-semibold mt-1 ${domain.textClass}`}>
-                    {entry.SkillLevel}
-                  </p>
+                <div className="flex items-center gap-3.5">
+                  <Avatar3DRenderer
+                    config={slotAvatar}
+                    size="md"
+                    interactive
+                    className="shrink-0"
+                    label={`${effectiveClassId} - ${entry.GroupID}`}
+                  />
+                  <div className="min-w-0">
+                    <h2 className="text-lg font-bold text-slate-900 truncate">
+                      {entry.GroupID}
+                    </h2>
+                    <p className={`text-sm font-semibold mt-1 ${domain.textClass}`}>
+                      {entry.SkillLevel}
+                    </p>
+                  </div>
                 </div>
 
                 <div className="pt-3 border-t border-slate-200/80 flex items-center justify-between text-xs text-slate-600 tabular-nums">
@@ -674,13 +691,25 @@ export function HonorBoard({
                   const domain =
                     COMPETENCY_DOMAINS.find((d) => d.id === row.topDomainId) ??
                     COMPETENCY_DOMAINS[0];
+                  const rowAvatar = resolveClassroomGroupAvatar(
+                    effectiveClassId || 'DEFAULT',
+                    extractTabletNumberFromGroupId(row.GroupID),
+                  );
                   return (
                     <tr key={row.GroupID} className="hover:bg-slate-50/70">
                       <td className="py-3.5 px-6 font-mono-num font-bold text-slate-900">
                         #{row.Rank}
                       </td>
                       <td className="py-3.5 px-4 font-semibold text-slate-900">
-                        {row.GroupID}
+                        <div className="inline-flex items-center gap-2.5">
+                          <Avatar3DRenderer
+                            config={rowAvatar}
+                            size="xs"
+                            className="shrink-0"
+                            label={`${effectiveClassId} - ${row.GroupID}`}
+                          />
+                          <span>{row.GroupID}</span>
+                        </div>
                       </td>
                       <td className={`py-3.5 px-4 font-semibold ${domain.textClass}`}>
                         <span className="inline-flex items-center gap-1.5">

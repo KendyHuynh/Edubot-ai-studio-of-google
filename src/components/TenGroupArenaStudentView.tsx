@@ -45,8 +45,14 @@ import {
 } from '../shared/tenGroupArena';
 import type { TenGroupArenaRevealedAnswer } from '../shared/tenGroupArenaEngine';
 import {
+  resetClassroomGroupAvatar,
+  resolveClassroomGroupAvatar,
+  saveClassroomGroupAvatar,
+} from '../shared/classroomAvatar';
+import {
   ClassRoom,
   Language,
+  LearnerAvatar3DConfig,
   Lesson,
   SessionIdentity,
   UiMode,
@@ -54,6 +60,8 @@ import {
 import { apiRequestJson } from '../utils/apiClient';
 import { classroomMusic } from '../utils/classroomMusicEngine';
 import { resolveAntiCheatQuestionStartMs } from '../utils/livePresenterRecovery';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
+import { ClassroomAvatarPickerModal } from './ClassroomAvatarPickerModal';
 import {
   enqueueArenaOfflineAnswer,
   loadArenaOfflineQueue,
@@ -71,7 +79,9 @@ interface TenGroupArenaStudentViewProps {
   lang: Language;
   uiMode: UiMode;
   isOfflineEffective: boolean;
+  groupEarnedPoints?: number;
   onBackToSelfPaced: () => void;
+  onUpdateSessionAvatar?: (avatar3d: LearnerAvatar3DConfig) => void;
 }
 
 const OPTION_THEMES = [
@@ -97,7 +107,9 @@ export function TenGroupArenaStudentView({
   lang,
   uiMode,
   isOfflineEffective,
+  groupEarnedPoints = 0,
   onBackToSelfPaced,
+  onUpdateSessionAvatar,
 }: TenGroupArenaStudentViewProps) {
   const [arena, setArena] = useState<TenGroupArenaState | null>(() => {
     const cached = loadCachedTenGroupArena(session.classId);
@@ -540,6 +552,12 @@ export function TenGroupArenaStudentView({
     : 1;
   const currentComp = currentQuestion ? getCompetencyById(currentQuestion.competencyId) : null;
   const currentDomain = currentQuestion ? getDomainByCompetencyId(currentQuestion.competencyId) : null;
+  const myTeamAvatar = resolveClassroomGroupAvatar(
+    session.classId,
+    session.tabletNumber,
+    session.avatar3d,
+  );
+  const [showAvatarPicker, setShowAvatarPicker] = useState(false);
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-5 space-y-5">
@@ -548,9 +566,13 @@ export function TenGroupArenaStudentView({
         className={`${cardRadius} border-2 border-teal-200 bg-white p-4 shadow-sm flex flex-wrap items-center justify-between gap-3`}
       >
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-600 text-white shadow-sm">
-            <Tablet className="h-6 w-6" />
-          </div>
+          <Avatar3DRenderer
+            config={myTeamAvatar}
+            size="sm"
+            interactive
+            className="shrink-0"
+            label={`${session.classId} - Máy ${tabletPad} - ${session.groupName}`}
+          />
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1 rounded-full bg-teal-50 px-2.5 py-0.5 text-xs font-extrabold text-teal-800 border border-teal-200">
@@ -573,6 +595,14 @@ export function TenGroupArenaStudentView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowAvatarPicker(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-extrabold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+            <span>{lang === 'vi' ? 'Đổi Avatar 3D' : '3D Avatar'}</span>
+          </button>
           {activeArena && myStanding && (
             <div className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3 py-2 text-xs font-black text-white shadow-xs tabular-nums">
               <Trophy className="h-3.5 w-3.5 text-amber-300 shrink-0" />
@@ -1311,6 +1341,15 @@ export function TenGroupArenaStudentView({
                     >
                       #{row.rank}
                     </span>
+                    <Avatar3DRenderer
+                      config={
+                        isMe
+                          ? myTeamAvatar
+                          : resolveClassroomGroupAvatar(session.classId, row.tabletNumber)
+                      }
+                      size="sm"
+                      className="shrink-0"
+                    />
                     <div className="min-w-0">
                       <div className="truncate font-extrabold text-sm sm:text-base text-slate-900">
                         {lang === 'vi'
@@ -1388,10 +1427,11 @@ export function TenGroupArenaStudentView({
               if (!entry) return <div key={visualIdx} className="hidden sm:block" />;
               const isGold = entry.rank === 1;
               const isSilver = entry.rank === 2;
+              const isMePodium = entry.tabletNumber === session.tabletNumber;
               return (
                 <div
                   key={entry.tabletNumber}
-                  className={`rounded-3xl border-2 p-5 text-center shadow-sm ${
+                  className={`rounded-3xl border-2 p-5 text-center shadow-sm flex flex-col items-center ${
                     isGold
                       ? 'border-amber-400 bg-amber-50 sm:order-2 sm:-translate-y-2'
                       : isSilver
@@ -1399,10 +1439,20 @@ export function TenGroupArenaStudentView({
                       : 'border-orange-300 bg-orange-50 sm:order-3'
                   }`}
                 >
-                  <div className="inline-flex h-11 w-11 items-center justify-center rounded-2xl bg-white shadow-sm text-lg font-black text-slate-900">
+                  <div className="inline-flex h-10 w-10 items-center justify-center rounded-2xl bg-white shadow-sm text-lg font-black text-slate-900">
                     {isGold ? '🥇' : isSilver ? '🥈' : '🥉'}
                   </div>
-                  <div className="mt-2 text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                  <Avatar3DRenderer
+                    config={
+                      isMePodium
+                        ? myTeamAvatar
+                        : resolveClassroomGroupAvatar(session.classId, entry.tabletNumber)
+                    }
+                    size={isGold ? 'lg' : 'md'}
+                    interactive
+                    className="my-2"
+                  />
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
                     {lang === 'vi'
                       ? `Hạng #${entry.rank} · Máy ${String(entry.tabletNumber).padStart(2, '0')}`
                       : `Rank #${entry.rank} · Tab ${String(entry.tabletNumber).padStart(2, '0')}`}
@@ -1448,6 +1498,29 @@ export function TenGroupArenaStudentView({
             </div>
           )}
         </div>
+      )}
+
+      {showAvatarPicker && (
+        <ClassroomAvatarPickerModal
+          classId={session.classId}
+          tabletNumber={session.tabletNumber}
+          groupName={session.groupName}
+          observedEarnedPoints={Math.max(groupEarnedPoints, myStanding?.totalScore ?? 0)}
+          initialConfig={myTeamAvatar}
+          lang={lang}
+          onSave={(nextCfg) => {
+            const saved = saveClassroomGroupAvatar(
+              session.classId,
+              session.tabletNumber,
+              nextCfg,
+            );
+            onUpdateSessionAvatar?.(saved);
+          }}
+          onResetDefault={() =>
+            resetClassroomGroupAvatar(session.classId, session.tabletNumber)
+          }
+          onClose={() => setShowAvatarPicker(false)}
+        />
       )}
     </div>
   );

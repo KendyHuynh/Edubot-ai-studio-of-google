@@ -109,8 +109,13 @@ import {
   saveStudentPublicMemory,
   StudentMemoryMeta,
 } from '../utils/studentPublicMemory';
+import {
+  extractTabletNumberFromGroupId,
+  loadClassroomGroupWallet,
+} from '../shared/classroomAvatar';
 import { AdminSecurityPanel } from './AdminSecurityPanel';
 import { AuthErrorBanner } from './AuthErrorBanner';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
 import { GoogleDrivePanel } from './GoogleDrivePanel';
 import { LessonEditorModal } from './LessonEditorModal';
 import {
@@ -3298,7 +3303,14 @@ export function TeacherStudio({
                         : lang === 'vi'
                           ? 'tất cả bài đang hiển thị'
                           : 'all shown lessons';
-                      return (
+                        const groupTabNum = extractTabletNumberFromGroupId(gs.groupId);
+                        const groupClassKey = reviewClassId || classes[0]?.id || 'DEFAULT';
+                        const groupWallet = loadClassroomGroupWallet(
+                          groupClassKey,
+                          groupTabNum,
+                          gs.score,
+                        );
+                        return (
                         <div
                           key={gs.groupId}
                           className={`p-3 rounded-xl border transition-colors flex flex-col justify-between gap-2 ${
@@ -3312,21 +3324,29 @@ export function TeacherStudio({
                             onClick={() =>
                               setReviewGroupId((prev) => (prev === gs.groupId ? '' : gs.groupId))
                             }
-                            className="text-left cursor-pointer w-full"
+                            className="text-left cursor-pointer w-full flex items-center gap-2.5"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-bold text-slate-900 truncate">
-                                {gs.groupId}
-                              </span>
-                              <span className="font-mono-num text-xs font-bold text-sky-700 shrink-0">
-                                {gs.score}đ
-                              </span>
+                            <Avatar3DRenderer
+                              config={groupWallet.equipped}
+                              size="sm"
+                              className="shrink-0"
+                              label={`${groupClassKey} - ${gs.groupId}`}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-slate-900 truncate">
+                                  {gs.groupId}
+                                </span>
+                                <span className="font-mono-num text-xs font-bold text-sky-700 shrink-0">
+                                  {gs.score}đ
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
+                                {lang === 'vi'
+                                  ? `Đúng ${gs.rightQ}/${gs.totalQ} câu · ${gs.lessonsDone.size} bài`
+                                  : `${gs.rightQ}/${gs.totalQ} correct · ${gs.lessonsDone.size} lesson(s)`}
+                              </p>
                             </div>
-                            <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
-                              {lang === 'vi'
-                                ? `Đúng ${gs.rightQ}/${gs.totalQ} câu · ${gs.lessonsDone.size} bài`
-                                : `${gs.rightQ}/${gs.totalQ} correct · ${gs.lessonsDone.size} lesson(s)`}
-                            </p>
                           </button>
 
                           <div className="pt-2 border-t border-slate-200/70 flex items-center justify-between gap-2">

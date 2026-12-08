@@ -40,6 +40,8 @@ import {
   TenGroupArenaState,
 } from '../shared/tenGroupArena';
 import { ClassRoom, Language, Lesson } from '../shared/types';
+import { resolveClassroomGroupAvatar } from '../shared/classroomAvatar';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
 import {
   ShortAnswerBreakdownChips,
   ShortAnswerKeyPills,
@@ -1183,6 +1185,15 @@ export function TenGroupArenaHostModal({
                       >
                         #{row.rank}
                       </span>
+                      <Avatar3DRenderer
+                        config={resolveClassroomGroupAvatar(
+                          arena.classId || selectedClassId || 'DEFAULT',
+                          row.tabletNumber,
+                        )}
+                        size="sm"
+                        className="shrink-0"
+                        label={`Máy ${row.tabletNumber} · ${row.groupName}`}
+                      />
                       <div className="min-w-0">
                         <div className="truncate font-extrabold text-base text-slate-900">
                           {lang === 'vi'
@@ -1257,7 +1268,7 @@ export function TenGroupArenaHostModal({
                   return (
                     <div
                       key={entry.tabletNumber}
-                      className={`rounded-3xl border-2 p-5 text-center shadow-sm ${
+                      className={`rounded-3xl border-2 p-5 text-center shadow-sm flex flex-col items-center ${
                         isGold
                           ? 'border-amber-400 bg-amber-50 sm:order-2 sm:-translate-y-2'
                           : isSilver
@@ -1265,13 +1276,23 @@ export function TenGroupArenaHostModal({
                           : 'border-orange-300 bg-orange-50 sm:order-3'
                       }`}
                     >
-                      <div className="text-3xl">{isGold ? '🥇' : isSilver ? '🥈' : '🥉'}</div>
-                      <div className="mt-1 text-xs font-extrabold uppercase text-slate-500">
+                      <div className="text-2xl">{isGold ? '🥇' : isSilver ? '🥈' : '🥉'}</div>
+                      <Avatar3DRenderer
+                        config={resolveClassroomGroupAvatar(
+                          arena.classId || selectedClassId || 'DEFAULT',
+                          entry.tabletNumber,
+                        )}
+                        size={isGold ? 'lg' : 'md'}
+                        interactive
+                        className="my-2"
+                        label={`Máy ${entry.tabletNumber} · ${entry.groupName}`}
+                      />
+                      <div className="text-xs font-extrabold uppercase text-slate-500">
                         {lang === 'vi'
                           ? `Hạng #${entry.rank} · Máy ${String(entry.tabletNumber).padStart(2, '0')}`
                           : `Rank #${entry.rank} · Tab ${String(entry.tabletNumber).padStart(2, '0')}`}
                       </div>
-                      <div className="mt-1 truncate text-lg font-black text-slate-900">
+                      <div className="mt-1 truncate text-lg font-black text-slate-900 max-w-full">
                         {entry.groupName}
                       </div>
                       <div className="mt-2 text-2xl font-black text-teal-700 tabular-nums">
@@ -1353,9 +1374,19 @@ export function TenGroupArenaHostModal({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1">
-                      <span className="text-xs font-black text-slate-800">
-                        {lang === 'vi' ? `MÁY ${String(tNum).padStart(2, '0')}` : `TAB ${String(tNum).padStart(2, '0')}`}
-                      </span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Avatar3DRenderer
+                          config={resolveClassroomGroupAvatar(
+                            arena?.classId || selectedClassId || 'DEFAULT',
+                            tNum,
+                          )}
+                          size="xs"
+                          className="shrink-0"
+                        />
+                        <span className="text-xs font-black text-slate-800 truncate">
+                          {lang === 'vi' ? `MÁY ${String(tNum).padStart(2, '0')}` : `TAB ${String(tNum).padStart(2, '0')}`}
+                        </span>
+                      </div>
                       <button
                         type="button"
                         disabled={busyAction || !arena}

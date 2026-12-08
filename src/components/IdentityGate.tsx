@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Check,
+  Coins,
   Compass,
   Focus,
   Link2,
@@ -11,13 +12,31 @@ import {
   Tablet,
   Users,
 } from 'lucide-react';
+import {
+  getClassroomGroupAvailablePoints,
+  getClassroomGroupAvatarKey,
+  getUnlockedClassroomAvatarSummary,
+  loadClassroomGroupWallet,
+  resetClassroomGroupAvatar,
+  resolveClassroomGroupAvatar,
+  saveClassroomGroupAvatar,
+} from '../shared/classroomAvatar';
 import { CopyDict } from '../shared/i18n';
 import { formatGroupId } from '../shared/scoring';
-import { ClassRoom, Language, SessionIdentity, UiMode } from '../shared/types';
+import {
+  ClassRoom,
+  Language,
+  LearnerAvatar3DConfig,
+  SessionIdentity,
+  UiMode,
+} from '../shared/types';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
+import { ClassroomAvatarPickerModal } from './ClassroomAvatarPickerModal';
 
 interface IdentityGateProps {
   classes: ClassRoom[];
   activeSession: SessionIdentity | null;
+  classroomGroupScores?: Record<string, number>;
   initialClassId?: string | null;
   initialTabletNumber?: number | null;
   isLockedStudentLink?: boolean;
@@ -47,6 +66,7 @@ const DEFAULT_TEAM_NAMES = [
 export function IdentityGate({
   classes,
   activeSession,
+  classroomGroupScores = {},
   initialClassId,
   initialTabletNumber,
   isLockedStudentLink = false,
@@ -70,6 +90,26 @@ export function IdentityGate({
       DEFAULT_TEAM_NAMES[2],
   );
   const [errorMsg, setErrorMsg] = useState('');
+  const [avatarConfig, setAvatarConfig] = useState<LearnerAvatar3DConfig>(() =>
+    resolveClassroomGroupAvatar(
+      activeSession?.classId || initialClassId || classes[0]?.id || 'DEFAULT',
+      defaultTablet,
+      activeSession?.avatar3d,
+    ),
+  );
+  const [showAvatarPicker, setShowAvatarPicker] = useState(false);
+
+  // Sync displayed 3D avatar whenever student changes Class or Tablet number
+  useEffect(() => {
+    const cls = selectedClassId.trim().toUpperCase() || 'DEFAULT';
+    const override =
+      activeSession &&
+      activeSession.classId.trim().toUpperCase() === cls &&
+      activeSession.tabletNumber === tabletNumber
+        ? activeSession.avatar3d
+        : undefined;
+    setAvatarConfig(resolveClassroomGroupAvatar(cls, tabletNumber, override));
+  }, [activeSession, selectedClassId, tabletNumber]);
 
   useEffect(() => {
     if (initialClassId && !activeSession) {
@@ -108,6 +148,12 @@ export function IdentityGate({
     }
   };
 
+  const handleSaveCustomAvatar = (nextCfg: LearnerAvatar3DConfig) => {
+    const cls = selectedClassId.trim().toUpperCase() || 'DEFAULT';
+    const saved = saveClassroomGroupAvatar(cls, tabletNumber, nextCfg);
+    setAvatarConfig(saved);
+  };
+
   const buildValidatedSession = (): SessionIdentity | null => {
     const cleanClass = selectedClassId.trim().toUpperCase();
     const cleanGroup = groupName.trim();
@@ -128,11 +174,13 @@ export function IdentityGate({
       return null;
     }
     setErrorMsg('');
+    const savedAvatar = saveClassroomGroupAvatar(cleanClass, tabletNumber, avatarConfig);
     return {
       classId: cleanClass,
       tabletNumber,
       groupName: cleanGroup,
       groupId: formatGroupId(tabletNumber, cleanGroup),
+      avatar3d: savedAvatar,
     };
   };
 
@@ -395,28 +443,138 @@ export function IdentityGate({
               {Array.from({ length: 10 }, (_, i) => i + 1).map((num) => {
                 const selected = tabletNumber === num;
                 const pad = String(num).padStart(2, '0');
+                const activeCls = selectedClassId.trim().toUpperCase() || 'DEFAULT';
+                const slotKey = getClassroomGroupAvatarKey(activeCls, num);
+                const slotWallet = loadClassroomGroupWallet(
+                  activeCls,
+                  num,
+                  classroomGroupScores[slotKey] ?? 0,
+                );
+                const slotAvatar = selected ? avatarConfig : slotWallet.equipped;
                 return (
                   <button
                     key={num}
                     type="button"
                     onClick={() => handleTabletPick(num)}
-                    className={`flex items-center justify-center gap-2 rounded-xl border transition-colors cursor-pointer font-semibold tabular-nums ${
-                      uiMode === 'kid' ? 'py-3 px-3 text-sm sm:text-base' : 'py-2.5 px-3 text-sm'
+                    className={`flex items-center gap-2 rounded-xl border transition-all cursor-pointer font-semibold tabular-nums ${
+                      uiMode === 'kid' ? 'py-2 px-2.5 text-sm sm:text-base' : 'py-2 px-2.5 text-sm'
                     } ${
                       selected
-                        ? 'bg-sky-600 border-sky-600 text-white'
-                        : 'bg-slate-50 border-slate-200 text-slate-800 hover:bg-slate-100'
+                        ? 'bg-sky-600 border-sky-600 text-white shadow-sm ring-2 ring-sky-200'
+                        : 'bg-slate-50 border-slate-200 text-slate-800 hover:bg-sky-50/50 hover:border-sky-300'
                     }`}
                   >
-                    <Tablet className="w-4 h-4 shrink-0" />
-                    <span>
-                      {lang === 'vi' ? `Máy ${pad}` : `Tab ${pad}`}
-                    </span>
+                    <Avatar3DRenderer
+                      config={slotAvatar}
+                      size="xs"
+                      className={`shrink-0 ${selected ? 'border-white/60' : ''}`}
+                    />
+                    <div className="min-w-0 text-left leading-tight">
+                      <div className="truncate">
+                        {lang === 'vi' ? `Máy ${pad}` : `Tab ${pad}`}
+                      </div>
+                      {slotWallet.totalEarnedPoints > 0 && (
+                        <div
+                          className={`text-[10px] font-extrabold truncate ${
+                            selected ? 'text-amber-200' : 'text-amber-700'
+                          }`}
+                        >
+                          {slotWallet.totalEarnedPoints.toLocaleString('vi-VN')}đ
+                        </div>
+                      )}
+                    </div>
                   </button>
                 );
               })}
             </div>
           </div>
+
+          {/* Interactive Team 3D Avatar & Point-Redemption Wallet Card */}
+          {(() => {
+            const activeCls = selectedClassId.trim().toUpperCase() || 'DEFAULT';
+            const slotKey = getClassroomGroupAvatarKey(activeCls, tabletNumber);
+            const observedPts = classroomGroupScores[slotKey] ?? 0;
+            const activeWallet = loadClassroomGroupWallet(activeCls, tabletNumber, observedPts);
+            const availPts = getClassroomGroupAvailablePoints(activeWallet);
+            const summary = getUnlockedClassroomAvatarSummary(activeWallet);
+            const canBuyNow = Boolean(summary.nextTarget && summary.nextTarget.canUnlock);
+            return (
+              <div className="rounded-2xl border-2 border-indigo-200/80 bg-gradient-to-r from-sky-50 via-indigo-50/70 to-violet-50/60 p-4 flex flex-col sm:flex-row items-center gap-4">
+                <Avatar3DRenderer
+                  config={avatarConfig}
+                  size="md"
+                  interactive
+                  className="shrink-0"
+                  label={`${activeCls} - Máy ${String(tabletNumber).padStart(2, '0')}`}
+                />
+                <div className="flex-1 min-w-0 text-center sm:text-left space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-600 text-white text-[10px] font-extrabold uppercase tracking-wide">
+                      <Sparkles className="w-3 h-3" />
+                      <span>{lang === 'vi' ? 'Tủ Đồ Avatar 3D Nhóm' : 'Team 3D Wardrobe'}</span>
+                    </span>
+                    <span className="text-xs font-bold text-indigo-800 font-mono-num">
+                      {activeCls} ·{' '}
+                      {lang === 'vi'
+                        ? `Máy ${String(tabletNumber).padStart(2, '0')}`
+                        : `Tab ${String(tabletNumber).padStart(2, '0')}`}
+                    </span>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-extrabold tabular-nums">
+                      <Coins className="w-3 h-3 text-amber-600" />
+                      <span>
+                        {lang === 'vi'
+                          ? `Điểm đổi đồ: ${availPts.toLocaleString('vi-VN')}đ`
+                          : `Redeem: ${availPts} pts`}
+                      </span>
+                    </span>
+                  </div>
+                  <p className="text-sm font-extrabold text-slate-900 truncate">
+                    {groupName.trim() || `Nhóm ${tabletNumber}`}{' '}
+                    <span className="text-xs font-semibold text-slate-500">
+                      · {lang === 'vi'
+                        ? `Đã mở ${summary.unlockedCount}/${summary.totalCount} món · Tổng tích lũy ${activeWallet.totalEarnedPoints.toLocaleString('vi-VN')}đ`
+                        : `${summary.unlockedCount}/${summary.totalCount} unlocked · ${activeWallet.totalEarnedPoints} earned`}
+                    </span>
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    {canBuyNow && summary.nextTarget
+                      ? lang === 'vi'
+                        ? `🎉 Nhóm đã đủ điểm đổi "${summary.nextTarget.item.nameVi}" (${summary.nextTarget.cost.toLocaleString('vi-VN')}đ)! Không cần chuỗi ngày học.`
+                        : `🎉 Enough points to unlock "${summary.nextTarget.item.nameEn}" (${summary.nextTarget.cost} pts)! No streak needed.`
+                      : summary.nextTarget
+                        ? lang === 'vi'
+                          ? `Mục tiêu tiếp theo: "${summary.nextTarget.item.nameVi}" (${summary.nextTarget.cost.toLocaleString('vi-VN')}đ — thiếu ${summary.nextTarget.missingPoints.toLocaleString('vi-VN')}đ). Đổi đồ không trừ điểm BXH lớp!`
+                          : `Next goal: "${summary.nextTarget.item.nameEn}" (${summary.nextTarget.cost} pts — need +${summary.nextTarget.missingPoints}).`
+                        : lang === 'vi'
+                          ? '🏆 Tuyệt vời! Nhóm em đã sưu tập trọn bộ 22 vật phẩm 3D Công dân Số!'
+                          : '🏆 Amazing! Your team collected all 22 3D items!'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowAvatarPicker(true)}
+                    className={`inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-extrabold text-white shadow-xs cursor-pointer ${
+                      canBuyNow
+                        ? 'bg-amber-500 hover:bg-amber-600 animate-pulse'
+                        : 'bg-indigo-600 hover:bg-indigo-700'
+                    }`}
+                  >
+                    <Coins className="w-4 h-4" />
+                    <span>
+                      {canBuyNow
+                        ? lang === 'vi'
+                          ? 'Đổi trang phục 3D ngay!'
+                          : 'Redeem 3D Outfit!'
+                        : lang === 'vi'
+                          ? 'Tủ đồ & Đổi 3D'
+                          : '3D Wardrobe'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Group Name */}
           <div className="space-y-2">
@@ -504,6 +662,32 @@ export function IdentityGate({
           </div>
         </form>
       </div>
+
+      {showAvatarPicker && (
+        <ClassroomAvatarPickerModal
+          classId={selectedClassId.trim().toUpperCase() || 'DEFAULT'}
+          tabletNumber={tabletNumber}
+          groupName={groupName.trim() || `Nhóm ${tabletNumber}`}
+          observedEarnedPoints={
+            classroomGroupScores[
+              getClassroomGroupAvatarKey(
+                selectedClassId.trim().toUpperCase() || 'DEFAULT',
+                tabletNumber,
+              )
+            ] ?? 0
+          }
+          initialConfig={avatarConfig}
+          lang={lang}
+          onSave={handleSaveCustomAvatar}
+          onResetDefault={() =>
+            resetClassroomGroupAvatar(
+              selectedClassId.trim().toUpperCase() || 'DEFAULT',
+              tabletNumber,
+            )
+          }
+          onClose={() => setShowAvatarPicker(false)}
+        />
+      )}
     </section>
   );
 }

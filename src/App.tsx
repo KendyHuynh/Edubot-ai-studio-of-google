@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   Focus,
@@ -35,11 +35,19 @@ import {
 } from './shared/scoring';
 import type { SyncLedgerMeta } from './shared/seedData';
 import {
+  extractTabletNumberFromGroupId,
+  getClassroomGroupAvatarKey,
+  loadClassroomGroupWallet,
+  saveClassroomGroupAvatar,
+  syncClassroomGroupWalletsFromSubmissions,
+} from './shared/classroomAvatar';
+import {
   ActivityLog,
   AnswerSubmission,
   ClassRoom,
   Language,
   LeaderboardEntry,
+  LearnerAvatar3DConfig,
   Lesson,
   LiveQuizSession,
   OfflineQueueItem,
@@ -789,6 +797,63 @@ export default function App() {
     setActiveTab('identity');
   };
 
+  // Persist & aggregate accumulated classroom group points per (Class + Tablet) across all submissions, leaderboard, and active progress
+  const classroomGroupScores = useMemo<Record<string, number>>(() => {
+    const merged = syncClassroomGroupWalletsFromSubmissions([
+      ...submissions,
+      ...liveSubmissions,
+    ]);
+    const lbClass = (honorClassId || session?.classId || classes[0]?.id || '').trim();
+    if (lbClass && !honorLessonId && leaderboard.length > 0) {
+      for (const row of leaderboard) {
+        const tabNum = extractTabletNumberFromGroupId(row.GroupID);
+        const key = getClassroomGroupAvatarKey(lbClass, tabNum);
+        const pts = Math.max(0, Math.round(Number(row.Score) || 0));
+        if (pts > (merged[key] ?? 0)) {
+          const synced = loadClassroomGroupWallet(lbClass, tabNum, pts);
+          merged[key] = synced.totalEarnedPoints;
+        }
+      }
+    }
+    if (session?.classId && session?.tabletNumber) {
+      const progTotal = Object.values(groupProgress).reduce(
+        (acc, g) => acc + Math.max(0, Math.round(Number(g?.totalPoints) || 0)),
+        0,
+      );
+      const key = getClassroomGroupAvatarKey(session.classId, session.tabletNumber);
+      const best = Math.max(merged[key] ?? 0, progTotal);
+      const synced = loadClassroomGroupWallet(session.classId, session.tabletNumber, best);
+      merged[key] = synced.totalEarnedPoints;
+    }
+    return merged;
+  }, [
+    classes,
+    groupProgress,
+    honorClassId,
+    honorLessonId,
+    leaderboard,
+    liveSubmissions,
+    session?.classId,
+    session?.tabletNumber,
+    submissions,
+  ]);
+
+  const activeGroupEarnedPoints = session
+    ? classroomGroupScores[
+        getClassroomGroupAvatarKey(session.classId, session.tabletNumber)
+      ] ?? 0
+    : 0;
+
+  const handleUpdateSessionAvatar = (avatar3d: LearnerAvatar3DConfig) => {
+    setSession((prev) => {
+      if (!prev) return prev;
+      const saved = saveClassroomGroupAvatar(prev.classId, prev.tabletNumber, avatar3d);
+      const next: SessionIdentity = { ...prev, avatar3d: saved };
+      saveSession(next);
+      return next;
+    });
+  };
+
   const handleQueueOffline = (item: OfflineQueueItem) => {
     const next = enqueueOfflineAnswer(item);
     setOfflineQueue(next);
@@ -1083,6 +1148,7 @@ export default function App() {
               <IdentityGate
                 classes={classes}
                 activeSession={session}
+                classroomGroupScores={classroomGroupScores}
                 initialClassId={entryParams.classId}
                 initialTabletNumber={entryParams.tabletNumber}
                 isLockedStudentLink={isLockedStudentLink}
@@ -1123,6 +1189,7 @@ export default function App() {
                 selectedLessonId={selectedLessonId}
                 onSelectLesson={setSelectedLessonId}
                 groupProgress={groupProgress}
+                groupEarnedPoints={activeGroupEarnedPoints}
                 notifications={notifications}
                 onGoToIdentity={() => setActiveTab('identity')}
                 onGoToHonorBoard={() => {
@@ -1132,6 +1199,7 @@ export default function App() {
                   setActiveTab('honor');
                 }}
                 onRefreshLessons={() => fetchBootstrap(true)}
+                onUpdateSessionAvatar={handleUpdateSessionAvatar}
                 isOfflineEffective={isOfflineEffective}
                 onOnlineSubmission={(sub) => {
                   if (isLiveSessionScopedSubmission(sub)) {
@@ -1173,6 +1241,8 @@ export default function App() {
                   lang={lang}
                   uiMode={uiMode}
                   isOfflineEffective={isOfflineEffective}
+                  groupEarnedPoints={activeGroupEarnedPoints}
+                  onUpdateSessionAvatar={handleUpdateSessionAvatar}
                   onBackToSelfPaced={() => {
                     if (liveSession?.sessionId) {
                       setDismissedLiveSessionId(liveSession.sessionId);
@@ -1184,6 +1254,7 @@ export default function App() {
                 <IdentityGate
                   classes={classes}
                   activeSession={session}
+                  classroomGroupScores={classroomGroupScores}
                   initialClassId={entryParams.classId}
                   initialTabletNumber={entryParams.tabletNumber}
                   isLockedStudentLink={isLockedStudentLink}

@@ -41,6 +41,7 @@ export interface SessionIdentity {
   tabletNumber: number; // 1..10
   groupName: string; // e.g., "Nhóm Sao Xanh"
   groupId: string; // e.g., "May-01 · Nhóm Sao Xanh"
+  avatar3d?: LearnerAvatar3DConfig;
 }
 
 export interface Question {

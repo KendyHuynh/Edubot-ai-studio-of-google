@@ -12,9 +12,17 @@ import {
   RefreshCw,
   Search,
   Send,
+  Sparkles,
   WifiOff,
   XCircle,
 } from 'lucide-react';
+import {
+  getClassroomGroupAvailablePoints,
+  loadClassroomGroupWallet,
+  resetClassroomGroupAvatar,
+  resolveClassroomGroupAvatar,
+  saveClassroomGroupAvatar,
+} from '../shared/classroomAvatar';
 import { getCompetencyById, getDomainByCompetencyId } from '../shared/competencies';
 import { CopyDict } from '../shared/i18n';
 import {
@@ -26,6 +34,7 @@ import {
 import {
   AnswerSubmission,
   Language,
+  LearnerAvatar3DConfig,
   Lesson,
   LiveQuizSession,
   OfflineQueueItem,
@@ -35,6 +44,8 @@ import {
   UiMode,
 } from '../shared/types';
 import { isLessonAssignedToClass } from '../utils/firestoreHelpers';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
+import { ClassroomAvatarPickerModal } from './ClassroomAvatarPickerModal';
 import { LiveStudentView } from './LiveStudentView';
 import { ShortAnswerBreakdownChips } from './ShortAnswerBreakdownView';
 
@@ -55,10 +66,12 @@ interface StudentArenaProps {
   selectedLessonId: string | null;
   onSelectLesson: (lessonId: string | null) => void;
   groupProgress?: Record<string, GroupLessonProgress>;
+  groupEarnedPoints?: number;
   notifications: PushNotification[];
   onGoToIdentity: () => void;
   onGoToHonorBoard: () => void;
   onRefreshLessons?: () => Promise<void> | void;
+  onUpdateSessionAvatar?: (avatar3d: LearnerAvatar3DConfig) => void;
   isOfflineEffective: boolean;
   onOnlineSubmission: (submission: AnswerSubmission) => void;
   onQueueOffline: (item: OfflineQueueItem) => void;
@@ -98,10 +111,12 @@ export function StudentArena({
   selectedLessonId,
   onSelectLesson,
   groupProgress = {},
+  groupEarnedPoints = 0,
   notifications,
   onGoToIdentity,
   onGoToHonorBoard,
   onRefreshLessons,
+  onUpdateSessionAvatar,
   isOfflineEffective,
   onOnlineSubmission,
   onQueueOffline,
@@ -119,6 +134,7 @@ export function StudentArena({
   const [feedback, setFeedback] = useState<LocalFeedbackState | null>(null);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [sessionScore, setSessionScore] = useState(0);
+  const [showAvatarPicker, setShowAvatarPicker] = useState(false);
   const startTimeRef = useRef<number>(Date.now());
 
   const classLessons = session
@@ -184,6 +200,23 @@ export function StudentArena({
     );
   }
 
+  const progressSumPoints = Object.values(groupProgress).reduce(
+    (acc, g) => acc + Math.max(0, Math.round(Number(g?.totalPoints) || 0)),
+    0,
+  );
+  const resolvedEarnedPoints = Math.max(groupEarnedPoints, progressSumPoints);
+  const teamWallet = loadClassroomGroupWallet(
+    session.classId,
+    session.tabletNumber,
+    resolvedEarnedPoints,
+  );
+  const teamAvailablePoints = getClassroomGroupAvailablePoints(teamWallet);
+  const teamAvatar = resolveClassroomGroupAvatar(
+    session.classId,
+    session.tabletNumber,
+    session.avatar3d,
+  );
+
   // Teacher-Paced Live Classroom Mode (Kahoot / Quizizz) — takes over tablet while active unless student chose to return to Self-Paced mode
   if (liveSession && liveSession.active && !liveSessionDismissed) {
     const liveLesson =
@@ -194,11 +227,13 @@ export function StudentArena({
         lesson={liveLesson}
         session={session}
         liveSubmissions={liveSubmissions}
+        groupEarnedPoints={resolvedEarnedPoints}
         isOfflineEffective={isOfflineEffective}
         onOnlineSubmission={onOnlineSubmission}
         onQueueOffline={onQueueOffline}
         onGoToHonorBoard={onGoToHonorBoard}
         onExitToSelfPaced={onDismissLiveSession}
+        onUpdateSessionAvatar={onUpdateSessionAvatar}
         lang={lang}
       />
     );
@@ -232,17 +267,43 @@ export function StudentArena({
           </div>
         )}
         <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <p className="text-xs font-medium text-slate-500">
-              {session.classId} · {session.groupId}
-            </p>
-            <h1 className="text-2xl font-bold text-slate-900 mt-1">
-              {lang === 'vi'
-                ? 'Nhiệm Vụ Công Dân Số Của Lớp'
-                : 'Class Digital Citizen Missions'}
-            </h1>
+          <div className="flex items-center gap-4 min-w-0">
+            <Avatar3DRenderer
+              config={teamAvatar}
+              size="md"
+              interactive
+              className="shrink-0"
+              label={`${session.classId} - ${session.groupId}`}
+            />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-sky-700 truncate">
+                {session.classId} · {session.groupId}
+              </p>
+              <h1 className="text-xl sm:text-2xl font-bold text-slate-900 mt-0.5">
+                {lang === 'vi'
+                  ? 'Nhiệm Vụ Công Dân Số Của Lớp'
+                  : 'Class Digital Citizen Missions'}
+              </h1>
+              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                {lang === 'vi'
+                  ? `Điểm tích lũy nhóm: ${teamWallet.totalEarnedPoints.toLocaleString('vi-VN')}đ · Khả dụng đổi đồ 3D: ${teamAvailablePoints.toLocaleString('vi-VN')}đ`
+                  : `Team Points: ${teamWallet.totalEarnedPoints} · Redeemable: ${teamAvailablePoints}`}
+              </p>
+            </div>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowAvatarPicker(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-bold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl cursor-pointer tabular-nums"
+            >
+              <Sparkles className="w-4 h-4 text-indigo-600" />
+              <span>
+                {lang === 'vi'
+                  ? `Đổi Avatar 3D (${teamAvailablePoints.toLocaleString('vi-VN')}đ)`
+                  : `3D Shop (${teamAvailablePoints} pts)`}
+              </span>
+            </button>
             <button
               type="button"
               onClick={onGoToHonorBoard}
@@ -253,6 +314,28 @@ export function StudentArena({
             </button>
           </div>
         </div>
+        {showAvatarPicker && (
+          <ClassroomAvatarPickerModal
+            classId={session.classId}
+            tabletNumber={session.tabletNumber}
+            groupName={session.groupName}
+            observedEarnedPoints={resolvedEarnedPoints}
+            initialConfig={teamAvatar}
+            lang={lang}
+            onSave={(nextCfg) => {
+              const saved = saveClassroomGroupAvatar(
+                session.classId,
+                session.tabletNumber,
+                nextCfg,
+              );
+              onUpdateSessionAvatar?.(saved);
+            }}
+            onResetDefault={() =>
+              resetClassroomGroupAvatar(session.classId, session.tabletNumber)
+            }
+            onClose={() => setShowAvatarPicker(false)}
+          />
+        )}
 
         {unreadNotifs.length > 0 && (
           <div className="bg-sky-50 border border-sky-200 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">

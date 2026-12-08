@@ -10,10 +10,17 @@ import {
   Crown,
   Radio,
   Send,
+  Sparkles,
   Trophy,
   WifiOff,
   XCircle,
 } from 'lucide-react';
+import {
+  extractTabletNumberFromGroupId,
+  resetClassroomGroupAvatar,
+  resolveClassroomGroupAvatar,
+  saveClassroomGroupAvatar,
+} from '../shared/classroomAvatar';
 import { getCompetencyById } from '../shared/competencies';
 import {
   buildLiveCumulativeStandings,
@@ -29,6 +36,7 @@ import {
 import {
   AnswerSubmission,
   Language,
+  LearnerAvatar3DConfig,
   Lesson,
   LiveQuizSession,
   OfflineQueueItem,
@@ -37,6 +45,8 @@ import {
 import { apiRequestJson } from '../utils/apiClient';
 import { classroomMusic } from '../utils/classroomMusicEngine';
 import { resolveAntiCheatQuestionStartMs } from '../utils/livePresenterRecovery';
+import { Avatar3DRenderer } from './Avatar3DRenderer';
+import { ClassroomAvatarPickerModal } from './ClassroomAvatarPickerModal';
 import { ShortAnswerBreakdownChips } from './ShortAnswerBreakdownView';
 
 interface LiveStudentViewProps {
@@ -44,11 +54,13 @@ interface LiveStudentViewProps {
   lesson: Lesson | null;
   session: SessionIdentity;
   liveSubmissions: AnswerSubmission[];
+  groupEarnedPoints?: number;
   isOfflineEffective: boolean;
   onOnlineSubmission: (submission: AnswerSubmission) => void;
   onQueueOffline: (item: OfflineQueueItem) => void;
   onGoToHonorBoard: () => void;
   onExitToSelfPaced?: () => void;
+  onUpdateSessionAvatar?: (avatar3d: LearnerAvatar3DConfig) => void;
   lang: Language;
 }
 
@@ -78,11 +90,13 @@ export function LiveStudentView({
   lesson,
   session,
   liveSubmissions,
+  groupEarnedPoints = 0,
   isOfflineEffective,
   onOnlineSubmission,
   onQueueOffline,
   onGoToHonorBoard,
   onExitToSelfPaced,
+  onUpdateSessionAvatar,
   lang,
 }: LiveStudentViewProps) {
   const initialArrivalKey = `${liveSession.sessionId}:${liveSession.currentQuestionIndex}:${liveSession.questionStartedAt || ''}`;
@@ -456,11 +470,24 @@ export function LiveStudentView({
       : 0;
   const isTimeUp = liveSession.phase === 'question' && remainingSec <= 0;
 
+  const myTeamAvatar = resolveClassroomGroupAvatar(
+    session.classId,
+    session.tabletNumber,
+    session.avatar3d,
+  );
+  const [showAvatarPicker, setShowAvatarPicker] = useState(false);
+
   return (
     <section className="max-w-4xl mx-auto space-y-5">
       {/* Live Classroom Banner */}
       <div className="bg-slate-900 text-white rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-sm">
         <div className="flex items-center gap-2.5 min-w-0">
+          <Avatar3DRenderer
+            config={myTeamAvatar}
+            size="xs"
+            className="border-white/30 shrink-0"
+            label={session.groupId}
+          />
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-600 text-white text-[11px] font-extrabold shrink-0">
             <Radio className="w-3.5 h-3.5 animate-pulse" />
             <span>{lang === 'vi' ? 'TRỰC TIẾP CÙNG BẢNG' : 'LIVE CLASS'}</span>
@@ -512,8 +539,13 @@ export function LiveStudentView({
       {/* PHASE 1: LOBBY */}
       {liveSession.phase === 'lobby' && (
         <div className="bg-white border border-slate-200 rounded-3xl p-8 sm:p-10 text-center space-y-5 shadow-xs">
-          <div className="w-16 h-16 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center mx-auto">
-            <Radio className="w-8 h-8 animate-pulse" />
+          <div className="flex justify-center">
+            <Avatar3DRenderer
+              config={myTeamAvatar}
+              size="lg"
+              interactive
+              label={`${session.classId} - ${session.groupId}`}
+            />
           </div>
           <div className="space-y-2">
             <p className="text-xs font-extrabold uppercase tracking-wider text-sky-700">
@@ -528,11 +560,21 @@ export function LiveStudentView({
                 : `Your teacher is about to launch "${liveSession.lessonTitle}" (${liveSession.totalQuestions} questions). Eyes on the board!`}
             </p>
           </div>
-          <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-bold">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-            <span>
-              {session.classId} · {session.groupId}
-            </span>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-bold">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              <span>
+                {session.classId} · {session.groupId}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAvatarPicker(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 text-sm font-extrabold cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4 text-indigo-600" />
+              <span>{lang === 'vi' ? 'Đổi trang phục 3D' : 'Customize 3D Avatar'}</span>
+            </button>
           </div>
         </div>
       )}
@@ -1026,6 +1068,18 @@ export function LiveStudentView({
                         <span className="w-7 font-black tabular-nums text-slate-500">
                           #{row.rank}
                         </span>
+                        <Avatar3DRenderer
+                          config={
+                            isMe
+                              ? myTeamAvatar
+                              : resolveClassroomGroupAvatar(
+                                  session.classId,
+                                  extractTabletNumberFromGroupId(row.groupId, row.tabletNumber),
+                                )
+                          }
+                          size="xs"
+                          className="shrink-0"
+                        />
                         <span className="truncate">
                           {row.groupId} {isMe ? '(Nhóm em)' : ''}
                         </span>
@@ -1046,11 +1100,19 @@ export function LiveStudentView({
       {liveSession.phase === 'finished' && (
         <div className="space-y-5">
           <div className="bg-gradient-to-br from-amber-50 via-white to-sky-50 border-2 border-amber-300 rounded-3xl p-8 text-center space-y-4 shadow-sm">
-            {myStanding?.rank === 1 ? (
-              <Crown className="w-14 h-14 text-amber-500 mx-auto" />
-            ) : (
-              <Trophy className="w-14 h-14 text-amber-500 mx-auto" />
-            )}
+            <div className="flex flex-col items-center gap-2">
+              {myStanding?.rank === 1 ? (
+                <Crown className="w-10 h-10 text-amber-500" />
+              ) : (
+                <Trophy className="w-10 h-10 text-amber-500" />
+              )}
+              <Avatar3DRenderer
+                config={myTeamAvatar}
+                size="lg"
+                interactive
+                label={`${session.classId} - ${session.groupId}`}
+              />
+            </div>
 
             <div className="space-y-1">
               <p className="text-xs font-extrabold uppercase tracking-widest text-amber-700">
@@ -1140,6 +1202,18 @@ export function LiveStudentView({
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <span className="w-8 font-black tabular-nums">#{row.rank}</span>
+                        <Avatar3DRenderer
+                          config={
+                            isMe
+                              ? myTeamAvatar
+                              : resolveClassroomGroupAvatar(
+                                  session.classId,
+                                  extractTabletNumberFromGroupId(row.groupId, row.tabletNumber),
+                                )
+                          }
+                          size="xs"
+                          className="shrink-0"
+                        />
                         <span className="truncate">
                           {row.groupId} {isMe ? '(Nhóm em)' : ''}
                         </span>
@@ -1159,6 +1233,29 @@ export function LiveStudentView({
             </div>
           )}
         </div>
+      )}
+
+      {showAvatarPicker && (
+        <ClassroomAvatarPickerModal
+          classId={session.classId}
+          tabletNumber={session.tabletNumber}
+          groupName={session.groupName}
+          observedEarnedPoints={Math.max(groupEarnedPoints, myStanding?.totalScore ?? 0)}
+          initialConfig={myTeamAvatar}
+          lang={lang}
+          onSave={(nextCfg) => {
+            const saved = saveClassroomGroupAvatar(
+              session.classId,
+              session.tabletNumber,
+              nextCfg,
+            );
+            onUpdateSessionAvatar?.(saved);
+          }}
+          onResetDefault={() =>
+            resetClassroomGroupAvatar(session.classId, session.tabletNumber)
+          }
+          onClose={() => setShowAvatarPicker(false)}
+        />
       )}
     </section>
   );
