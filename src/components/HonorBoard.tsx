@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   Crown,
   Download,
@@ -33,12 +34,36 @@ import {
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
 import { isLessonAssignedToClass } from '../utils/firestoreHelpers';
+import { clearFirestoreQuotaCooldown } from '../utils/firestoreQuotaGuard';
 import {
   fetchAllLearnersFromFirestore,
-  fetchPublicLearnerHonorFromFirestore,
+  fetchPublicLearnerHonorDetailedFromFirestore,
 } from '../utils/firestoreSync';
 import { auth } from '../utils/googleDrive';
 import { Avatar3DRenderer } from './Avatar3DRenderer';
+
+const PUBLIC_HONOR_CACHE_KEY = 'edubot_public_honor_cache_v1';
+
+function loadCachedPublicHonor(): PublicLearnerHonorEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(PUBLIC_HONOR_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PublicLearnerHonorEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedPublicHonor(entries: PublicLearnerHonorEntry[]): void {
+  if (typeof window === 'undefined' || entries.length === 0) return;
+  try {
+    window.localStorage.setItem(PUBLIC_HONOR_CACHE_KEY, JSON.stringify(entries.slice(0, 200)));
+  } catch {
+    // Non-fatal
+  }
+}
 
 interface HonorBoardProps {
   classes: ClassRoom[];
@@ -74,8 +99,11 @@ export function HonorBoard({
   const [boardMode, setBoardMode] = useState<'classroom' | 'self_learners'>(() =>
     lockedClassId ? 'classroom' : initialBoardMode,
   );
-  const [learnerHonor, setLearnerHonor] = useState<PublicLearnerHonorEntry[]>([]);
+  const [learnerHonor, setLearnerHonor] = useState<PublicLearnerHonorEntry[]>(() =>
+    loadCachedPublicHonor(),
+  );
   const [loadingLearners, setLoadingLearners] = useState(false);
+  const [honorCloudWarning, setHonorCloudWarning] = useState<string | null>(null);
   const [honorSearch, setHonorSearch] = useState('');
   const [honorClassFilter, setHonorClassFilter] = useState('ALL');
 
@@ -87,69 +115,89 @@ export function HonorBoard({
     }
   }, [lockedClassId, initialBoardMode]);
 
-  const loadLearnerHonor = useCallback(async () => {
-    setLoadingLearners(true);
-    try {
-      const [apiRes, publicCloudEntries, teacherCloud] = await Promise.all([
-        apiRequestJson<{ entries?: PublicLearnerHonorEntry[] }>(
-          '/api/learners/honor',
-          {},
-          lang,
-        ).catch(() => null),
-        fetchPublicLearnerHonorFromFirestore().catch(() => [] as PublicLearnerHonorEntry[]),
-        isTeacherPortal && auth.currentUser?.emailVerified
-          ? fetchAllLearnersFromFirestore().catch(() => ({
-              learners: [],
-              attempts: [],
-              awards: [],
-            }))
-          : Promise.resolve({ learners: [], attempts: [], awards: [] }),
-      ]);
-
-      const teacherEntries =
-        teacherCloud.learners.length > 0
-          ? buildPublicLearnerHonorList(teacherCloud.learners, teacherCloud.awards)
-          : [];
-
-      const merged = new Map<string, PublicLearnerHonorEntry>();
-      for (const row of [
-        ...(apiRes?.ok ? apiRes.data.entries ?? [] : []),
-        ...publicCloudEntries,
-        ...teacherEntries,
-      ]) {
-        if (!row?.uid || row.uid.startsWith('guest-')) continue;
-        const prev = merged.get(row.uid);
-        if (
-          !prev ||
-          row.totalXp > prev.totalXp ||
-          (row.totalXp === prev.totalXp && row.masteredCount > prev.masteredCount) ||
-          (row.totalXp === prev.totalXp &&
-            row.masteredCount === prev.masteredCount &&
-            row.awardsCount > prev.awardsCount) ||
-          (row.totalXp === prev.totalXp &&
-            row.masteredCount === prev.masteredCount &&
-            row.awardsCount === prev.awardsCount &&
-            (row.lastActiveAt || '') >= (prev.lastActiveAt || ''))
-        ) {
-          merged.set(row.uid, {
-            ...prev,
-            ...row,
-            awardsCount: Math.max(prev?.awardsCount ?? 0, row.awardsCount ?? 0),
-            latestBadgeTitle: row.latestBadgeTitle || prev?.latestBadgeTitle,
-          });
-        }
+  const loadLearnerHonor = useCallback(
+    async (manualRefresh = false) => {
+      if (manualRefresh) {
+        clearFirestoreQuotaCooldown();
       }
+      setLoadingLearners(true);
+      setHonorCloudWarning(null);
+      try {
+        const [apiRes, publicCloudRes, teacherCloud] = await Promise.all([
+          apiRequestJson<{ entries?: PublicLearnerHonorEntry[] }>(
+            '/api/learners/honor',
+            {},
+            lang,
+          ).catch(() => null),
+          fetchPublicLearnerHonorDetailedFromFirestore().catch(() => ({
+            ok: false,
+            entries: [] as PublicLearnerHonorEntry[],
+            error: undefined as string | undefined,
+          })),
+          isTeacherPortal && auth.currentUser?.emailVerified
+            ? fetchAllLearnersFromFirestore().catch(() => ({
+                learners: [],
+                attempts: [],
+                awards: [],
+              }))
+            : Promise.resolve({ learners: [], attempts: [], awards: [] }),
+        ]);
 
-      const sorted = Array.from(merged.values()).sort((a, b) => {
-        if (b.totalXp !== a.totalXp) return b.totalXp - a.totalXp;
-        if (b.masteredCount !== a.masteredCount) return b.masteredCount - a.masteredCount;
-        return b.accuracyPercent - a.accuracyPercent;
-      });
-      setLearnerHonor(sorted);
-    } finally {
-      setLoadingLearners(false);
-    }
-  }, [isTeacherPortal, lang]);
+        if (!publicCloudRes.ok && publicCloudRes.error) {
+          setHonorCloudWarning(publicCloudRes.error);
+        }
+
+        const teacherEntries =
+          teacherCloud.learners.length > 0
+            ? buildPublicLearnerHonorList(teacherCloud.learners, teacherCloud.awards)
+            : [];
+        const cachedEntries = loadCachedPublicHonor();
+
+        const merged = new Map<string, PublicLearnerHonorEntry>();
+        for (const row of [
+          ...cachedEntries,
+          ...(apiRes?.ok ? apiRes.data.entries ?? [] : []),
+          ...publicCloudRes.entries,
+          ...teacherEntries,
+        ]) {
+          if (!row?.uid || row.uid.startsWith('guest-')) continue;
+          const prev = merged.get(row.uid);
+          if (
+            !prev ||
+            row.totalXp > prev.totalXp ||
+            (row.totalXp === prev.totalXp && row.masteredCount > prev.masteredCount) ||
+            (row.totalXp === prev.totalXp &&
+              row.masteredCount === prev.masteredCount &&
+              row.awardsCount > prev.awardsCount) ||
+            (row.totalXp === prev.totalXp &&
+              row.masteredCount === prev.masteredCount &&
+              row.awardsCount === prev.awardsCount &&
+              (row.lastActiveAt || '') >= (prev.lastActiveAt || ''))
+          ) {
+            merged.set(row.uid, {
+              ...prev,
+              ...row,
+              awardsCount: Math.max(prev?.awardsCount ?? 0, row.awardsCount ?? 0),
+              latestBadgeTitle: row.latestBadgeTitle || prev?.latestBadgeTitle,
+            });
+          }
+        }
+
+        const sorted = Array.from(merged.values()).sort((a, b) => {
+          if (b.totalXp !== a.totalXp) return b.totalXp - a.totalXp;
+          if (b.masteredCount !== a.masteredCount) return b.masteredCount - a.masteredCount;
+          return b.accuracyPercent - a.accuracyPercent;
+        });
+        setLearnerHonor(sorted);
+        if (publicCloudRes.ok && sorted.length > 0) {
+          saveCachedPublicHonor(sorted);
+        }
+      } finally {
+        setLoadingLearners(false);
+      }
+    },
+    [isTeacherPortal, lang],
+  );
 
   useEffect(() => {
     if (boardMode !== 'self_learners' || lockedClassId) return;
@@ -242,7 +290,7 @@ export function HonorBoard({
               <button
                 type="button"
                 disabled={loadingLearners}
-                onClick={() => void loadLearnerHonor()}
+                onClick={() => void loadLearnerHonor(true)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loadingLearners ? 'animate-spin' : ''}`} />
@@ -266,6 +314,20 @@ export function HonorBoard({
               </div>
             </div>
           </div>
+
+          {honorCloudWarning && (
+            <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-bold">
+                  {lang === 'vi'
+                    ? 'Tạm chưa tải được bảng xếp hạng mới nhất từ Đám mây'
+                    : 'Unable to fetch latest Cloud leaderboard right now'}
+                </p>
+                <p className="text-amber-800">{honorCloudWarning}</p>
+              </div>
+            </div>
+          )}
 
           {learnerHonor.length > 0 && (
             <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-3">

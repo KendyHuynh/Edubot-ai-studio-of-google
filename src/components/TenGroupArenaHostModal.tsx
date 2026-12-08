@@ -46,7 +46,7 @@ import {
   ShortAnswerBreakdownChips,
   ShortAnswerKeyPills,
 } from './ShortAnswerBreakdownView';
-import { apiRequestJson } from '../utils/apiClient';
+import { apiRequestJson, isStaticHostingEnvironment } from '../utils/apiClient';
 import {
   CLASSROOM_MUSIC_THEMES,
   classroomMusic,
@@ -352,16 +352,23 @@ export function TenGroupArenaHostModal({
         setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, cloudSubs));
       }
     });
+    // On static hosting (GitHub Pages), real-time onSnapshot pushes answers immediately without burning REST reads!
+    if (isStaticHostingEnvironment()) {
+      return () => {
+        unsub();
+      };
+    }
     void pollArenaSubmissions();
-    const timer = window.setInterval(() => void pollArenaSubmissions(), 2500);
+    const timer = window.setInterval(() => void pollArenaSubmissions(), 5000);
     return () => {
       unsub();
       window.clearInterval(timer);
     };
   }, [pollArenaSubmissions, selectedClassId]);
 
-  // Extra instant sync whenever Teacher enters reveal / leaderboard / podium
+  // Extra instant sync on local Express backend whenever Teacher enters reveal / leaderboard / podium
   useEffect(() => {
+    if (isStaticHostingEnvironment()) return;
     if (
       arena?.phase === 'round_reveal' ||
       arena?.phase === 'round_leaderboard' ||

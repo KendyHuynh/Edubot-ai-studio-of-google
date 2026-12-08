@@ -14,6 +14,7 @@ import {
   toFirestoreDocId,
 } from './firestoreHelpers';
 import type { PublicFirestoreConfig } from './publicFirestoreRest';
+import { isFirestoreQuotaCooldownActive, markFirestoreQuotaExceeded } from './firestoreQuotaGuard';
 
 function isValidConfig(cfg: PublicFirestoreConfig): cfg is Required<PublicFirestoreConfig> {
   return Boolean(cfg.projectId && cfg.firestoreDatabaseId && cfg.apiKey);
@@ -36,7 +37,7 @@ export async function fetchTenGroupArenaWithLessonViaRest(
   cfg: PublicFirestoreConfig,
   classId: string,
 ): Promise<{ arena: TenGroupArenaState | null; embeddedLesson: Lesson | null }> {
-  if (!isValidConfig(cfg) || !classId?.trim()) {
+  if (!isValidConfig(cfg) || !classId?.trim() || isFirestoreQuotaCooldownActive()) {
     return { arena: null, embeddedLesson: null };
   }
   const docId = getTenGroupArenaDocId(classId);
@@ -50,6 +51,10 @@ export async function fetchTenGroupArenaWithLessonViaRest(
     )}?key=${encodeURIComponent(cfg.apiKey)}`;
 
     const res = await fetch(url);
+    if (res.status === 429) {
+      markFirestoreQuotaExceeded();
+      return { arena: null, embeddedLesson: null };
+    }
     if (!res.ok) return { arena: null, embeddedLesson: null };
     const raw = (await res.json()) as {
       fields?: Record<string, FirestoreRestValue>;
@@ -87,7 +92,7 @@ export async function fetchTenGroupArenaSubmissionsViaRest(
   cfg: PublicFirestoreConfig,
   classId: string,
 ): Promise<{ ok: boolean; submissions: TenGroupArenaRoundSubmission[] }> {
-  if (!isValidConfig(cfg) || !classId?.trim()) {
+  if (!isValidConfig(cfg) || !classId?.trim() || isFirestoreQuotaCooldownActive()) {
     return { ok: false, submissions: [] };
   }
   const docId = toFirestoreDocId(getTenGroupArenaDocId(classId), 64);
@@ -118,6 +123,10 @@ export async function fetchTenGroupArenaSubmissionsViaRest(
       }),
     });
 
+    if (res.status === 429) {
+      markFirestoreQuotaExceeded();
+      return { ok: false, submissions: [] };
+    }
     if (!res.ok) return { ok: false, submissions: [] };
     const rows = (await res.json()) as Array<{
       document?: { fields?: Record<string, FirestoreRestValue> };
@@ -178,7 +187,7 @@ export async function writeTenGroupArenaSubmissionViaRest(
   classId: string,
   sub: TenGroupArenaRoundSubmission,
 ): Promise<boolean> {
-  if (!isValidConfig(cfg) || !classId?.trim()) return false;
+  if (!isValidConfig(cfg) || !classId?.trim() || isFirestoreQuotaCooldownActive()) return false;
   const docIdWs = toFirestoreDocId(getTenGroupArenaDocId(classId), 64);
 
   const asPublicSub: AnswerSubmission = {
@@ -235,6 +244,10 @@ export async function writeTenGroupArenaSubmissionViaRest(
         ],
       }),
     });
+    if (res.status === 429) {
+      markFirestoreQuotaExceeded();
+      return false;
+    }
     return res.ok;
   } catch {
     return false;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   Award,
@@ -62,6 +62,7 @@ import {
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
 import { formatFirebaseAuthError } from '../utils/authErrors';
+import { clearFirestoreQuotaCooldown } from '../utils/firestoreQuotaGuard';
 import {
   fetchLearnerCloudBundle,
   fetchLearnerDirectoryFromFirestore,
@@ -131,6 +132,8 @@ export function SelfAssessmentHub({
   // Onboarding / Edit profile modal state
   const OTHER_DIRECTORY_VALUE = '__OTHER__';
   const [directorySchools, setDirectorySchools] = useState<LearnerDirectorySchool[]>([]);
+  const directorySchoolsRef = useRef<LearnerDirectorySchool[]>([]);
+  directorySchoolsRef.current = directorySchools;
   const [editingProfile, setEditingProfile] = useState(false);
   const [formFullName, setFormFullName] = useState('');
   const [formClassName, setFormClassName] = useState('');
@@ -371,7 +374,7 @@ export function SelfAssessmentHub({
           applyDirectoryToFormFields(
             resolved?.schoolName || '',
             resolved?.className || '',
-            directorySchools,
+            directorySchoolsRef.current,
           );
           setFormGradeBand(resolved?.gradeBand || 'primary');
           setEditingProfile(true);
@@ -382,7 +385,7 @@ export function SelfAssessmentHub({
         setLoading(false);
       }
     },
-    [applyDirectoryToFormFields, directorySchools, lang],
+    [applyDirectoryToFormFields, lang],
   );
 
   useEffect(() => {
@@ -433,6 +436,7 @@ export function SelfAssessmentHub({
 
   const handleRetryCloudSync = async () => {
     if (!profile || !googleUser || !googleUser.emailVerified) return;
+    clearFirestoreQuotaCooldown();
     setCloudSyncState({ status: 'syncing' });
     const res = await saveLearnerProfileToFirestore(profile, {
       awardsCount: awards.length,

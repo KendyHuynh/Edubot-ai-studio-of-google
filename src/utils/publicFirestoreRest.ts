@@ -19,6 +19,10 @@ import {
   resolveCandidateWorkspaceIds,
   toFirestoreDocId,
 } from './firestoreHelpers';
+import {
+  isFirestoreQuotaCooldownActive,
+  markFirestoreQuotaExceeded,
+} from './firestoreQuotaGuard';
 
 export interface PublicFirestoreConfig {
   projectId?: string;
@@ -48,6 +52,7 @@ async function fetchSinglePublicWorkspaceDoc(
   cfg: Required<PublicFirestoreConfig>,
   wsId: string,
 ): Promise<PublicWorkspaceSnapshot | null> {
+  if (isFirestoreQuotaCooldownActive()) return null;
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
       cfg.projectId,
@@ -58,6 +63,10 @@ async function fetchSinglePublicWorkspaceDoc(
     )}?key=${encodeURIComponent(cfg.apiKey)}`;
 
     const res = await fetch(url);
+    if (res.status === 429) {
+      markFirestoreQuotaExceeded();
+      return null;
+    }
     if (!res.ok) return null;
     const doc = (await res.json()) as {
       updateTime?: string;
@@ -221,7 +230,9 @@ export async function fetchPublicSubmissionsViaRestDetailed(
   cfg: PublicFirestoreConfig,
   workspaceId: string,
 ): Promise<{ ok: boolean; submissions: AnswerSubmission[] }> {
-  if (!isValidConfig(cfg)) return { ok: false, submissions: [] };
+  if (!isValidConfig(cfg) || isFirestoreQuotaCooldownActive()) {
+    return { ok: false, submissions: [] };
+  }
   const cleanWs = toFirestoreDocId(workspaceId, 64);
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
@@ -250,6 +261,10 @@ export async function fetchPublicSubmissionsViaRestDetailed(
       }),
     });
 
+    if (res.status === 429) {
+      markFirestoreQuotaExceeded();
+      return { ok: false, submissions: [] };
+    }
     if (!res.ok) return { ok: false, submissions: [] };
     const rows = (await res.json()) as Array<{
       document?: { fields?: Record<string, FirestoreRestValue> };
@@ -345,6 +360,10 @@ export async function writePublicSubmissionViaRest(
         ],
       }),
     });
+    if (res.status === 429) {
+      markFirestoreQuotaExceeded();
+      return false;
+    }
     return res.ok;
   } catch {
     return false;
@@ -359,7 +378,7 @@ export async function fetchLiveQuizSessionWithLessonViaRest(
   cfg: PublicFirestoreConfig,
   classId: string,
 ): Promise<{ session: LiveQuizSession | null; embeddedLesson: Lesson | null }> {
-  if (!isValidConfig(cfg) || !classId?.trim()) {
+  if (!isValidConfig(cfg) || !classId?.trim() || isFirestoreQuotaCooldownActive()) {
     return { session: null, embeddedLesson: null };
   }
   const docId = getLiveSessionDocId(classId);
@@ -372,6 +391,10 @@ export async function fetchLiveQuizSessionWithLessonViaRest(
       docId,
     )}?key=${encodeURIComponent(cfg.apiKey)}`;
     const res = await fetch(url);
+    if (res.status === 429) {
+      markFirestoreQuotaExceeded();
+      return { session: null, embeddedLesson: null };
+    }
     if (!res.ok) return { session: null, embeddedLesson: null };
     const raw = (await res.json()) as {
       fields?: Record<string, FirestoreRestValue>;

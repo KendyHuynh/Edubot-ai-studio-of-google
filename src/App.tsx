@@ -64,7 +64,7 @@ import {
   saveSession,
   syncOfflineQueueToServer,
 } from './utils/offlineSync';
-import { apiRequestJson } from './utils/apiClient';
+import { apiRequestJson, isStaticHostingEnvironment } from './utils/apiClient';
 import { clearAdminSession, getAdminToken } from './utils/authSession';
 import {
   DEFAULT_PUBLIC_WORKSPACE_ID,
@@ -409,22 +409,21 @@ export default function App() {
     ],
   );
 
+  const activeClassIdRef = useRef(activeClassId);
+  activeClassIdRef.current = activeClassId;
+  const recomputeScoreViewsFromSubsRef = useRef(recomputeScoreViewsFromSubs);
+  recomputeScoreViewsFromSubsRef.current = recomputeScoreViewsFromSubs;
+
   // Real-time zero-login Wi-Fi submission sync across ALL 10 student tablets AND Teacher Studio!
-  // Students never need an admin account: scores sync over Wi-Fi via publicWorkspaces/*/submissions in real time.
+  // Uses refs so changing tabs/classes/avatars NEVER tears down & re-reads 300+ Firestore docs!
   useEffect(() => {
     if (isOfflineEffective) return;
     let cancelled = false;
     const teacherShareCode = auth.currentUser?.uid
       ? defaultShareCodeForUid(auth.currentUser.uid)
       : null;
-    const wsSources = Array.from(
-      new Set([
-        ...(workspaceCode ? [workspaceCode] : []),
-        ...(teacherShareCode ? [teacherShareCode] : []),
-        DEFAULT_PUBLIC_WORKSPACE_ID,
-        LEGACY_FALLBACK_WORKSPACE_ID,
-      ]),
-    );
+    const primaryWs = workspaceCode || teacherShareCode || DEFAULT_PUBLIC_WORKSPACE_ID;
+    const wsSources = Array.from(new Set([primaryWs, DEFAULT_PUBLIC_WORKSPACE_ID]));
     const unsub = subscribeLivePublicSubmissions(wsSources, (rows) => {
       if (cancelled || rows.length === 0) return;
       const officialRows = rows.filter((s) => !isLiveSessionScopedSubmission(s));
@@ -432,13 +431,17 @@ export default function App() {
       cloudSubsRef.current = officialRows;
       const mergedAll = applyPublicSubmissionsToLocalStore(officialRows);
       setSubmissions(mergedAll);
-      recomputeScoreViewsFromSubs(mergedAll, activeClassId, lessonsRef.current);
+      recomputeScoreViewsFromSubsRef.current(
+        mergedAll,
+        activeClassIdRef.current,
+        lessonsRef.current,
+      );
     });
     return () => {
       cancelled = true;
       unsub();
     };
-  }, [activeClassId, isOfflineEffective, portal, recomputeScoreViewsFromSubs, teacherUnlocked, workspaceCode]);
+  }, [isOfflineEffective, portal, teacherUnlocked, workspaceCode]);
 
   // Real-time zero-login Firebase Web SDK subscription for Student Portal (`publicWorkspaces/default` + `WS-...`)
   // Guarantees incognito students ALWAYS see all teacher classes & self-paced lessons even if REST API fails!
@@ -564,11 +567,15 @@ export default function App() {
     }
   }, [handleSyncNow, isOfflineEffective, offlineQueue.length]);
 
-  // Poll every 20s for new teacher assignments / notifications
+  // Poll for new teacher assignments / notifications only when backed by local Express server.
+  // On static hosting (GitHub Pages), real-time Firestore `onSnapshot` subscriptions already push
+  // workspace updates, live sessions, and submissions without re-reading the entire database every 20s!
   useEffect(() => {
+    if (isStaticHostingEnvironment()) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       fetchBootstrap();
-    }, 20000);
+    }, 120000);
     return () => window.clearInterval(timer);
   }, [fetchBootstrap]);
 
@@ -672,15 +679,16 @@ export default function App() {
     // 1) Instant push from Cloud Firestore (zero login!)
     const unsubCloud = subscribeLiveQuizSession(targetClassId, applyCloudSnapshot);
 
-    // 2) Express/Static API fallback poll every 3s (also refreshes live submissions & embedded lesson)
-    const pollLive = async () => {
+    // 2) Express API poll (or local-only check on static hosting so we don't burn Firestore reads every 3s!)
+    const staticHost = isStaticHostingEnvironment();
+    const pollLive = async (localOnly = false) => {
       try {
         const res = await apiRequestJson<{
           session?: LiveQuizSession | null;
           submissions?: AnswerSubmission[];
           lesson?: Lesson | null;
         }>(
-          `/api/live-session?classId=${encodeURIComponent(targetClassId)}`,
+          `/api/live-session?classId=${encodeURIComponent(targetClassId)}${localOnly ? '&localOnly=1' : ''}`,
           {},
           lang,
         );
@@ -699,19 +707,22 @@ export default function App() {
         // Non-fatal
       }
     };
-    void pollLive();
-    const pollTimer = window.setInterval(() => {
-      void pollLive();
-    }, 3000);
+    void pollLive(staticHost);
+    const pollTimer = staticHost
+      ? null
+      : window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          void pollLive(false);
+        }, 5000);
     const onStorageSync = () => {
-      void pollLive();
+      void pollLive(staticHost);
     };
     window.addEventListener('storage', onStorageSync);
 
     return () => {
       cancelled = true;
       unsubCloud();
-      window.clearInterval(pollTimer);
+      if (pollTimer !== null) window.clearInterval(pollTimer);
       window.removeEventListener('storage', onStorageSync);
     };
   }, [isOfflineEffective, lang, portal, session?.classId]);

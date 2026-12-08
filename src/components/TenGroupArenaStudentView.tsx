@@ -57,7 +57,7 @@ import {
   SessionIdentity,
   UiMode,
 } from '../shared/types';
-import { apiRequestJson } from '../utils/apiClient';
+import { apiRequestJson, isStaticHostingEnvironment } from '../utils/apiClient';
 import { classroomMusic } from '../utils/classroomMusicEngine';
 import { resolveAntiCheatQuestionStartMs } from '../utils/livePresenterRecovery';
 import { Avatar3DRenderer } from './Avatar3DRenderer';
@@ -253,10 +253,12 @@ export function TenGroupArenaStudentView({
     }
   }, [lang, session.classId]);
 
-  // Real-time zero-login Firestore subscriptions (authoritative) + 3s resilient polling fallback
+  // Real-time zero-login Firestore subscriptions (authoritative) + Express-only polling fallback
   useEffect(() => {
     cloudHasConfirmedActiveRef.current = false;
-    void fetchArenaSnapshot();
+    if (!isStaticHostingEnvironment()) {
+      void fetchArenaSnapshot();
+    }
     const unsubArena = subscribeTenGroupArena(session.classId, (cloudArena, cloudLesson) => {
       if (cloudLesson) {
         setEmbeddedLesson(cloudLesson);
@@ -287,9 +289,17 @@ export function TenGroupArenaStudentView({
         setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, cloudSubs));
       }
     });
+    // On static hosting (GitHub Pages), real-time onSnapshot handles every update with minimal reads!
+    if (isStaticHostingEnvironment()) {
+      return () => {
+        unsubArena();
+        unsubSubs();
+      };
+    }
+    void fetchArenaSnapshot();
     const timer = window.setInterval(() => {
       void fetchArenaSnapshot();
-    }, 3000);
+    }, 5000);
     return () => {
       unsubArena();
       unsubSubs();

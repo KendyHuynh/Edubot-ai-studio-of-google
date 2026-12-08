@@ -62,6 +62,7 @@ import {
   TeacherAward,
 } from '../shared/types';
 import { apiRequestJson } from '../utils/apiClient';
+import { clearFirestoreQuotaCooldown } from '../utils/firestoreQuotaGuard';
 import {
   batchUpdateLearnerClassInFirestore,
   batchUpdateLearnerSchoolClassInFirestore,
@@ -990,7 +991,10 @@ export function TeacherLearnersPanel({
           </button>
           <button
             type="button"
-            onClick={() => void loadData()}
+            onClick={() => {
+              clearFirestoreQuotaCooldown();
+              void loadData();
+            }}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-emerald-900 bg-white border border-emerald-200 hover:bg-emerald-100 rounded-xl cursor-pointer"
           >

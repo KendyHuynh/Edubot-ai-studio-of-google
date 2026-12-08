@@ -70,6 +70,12 @@ import {
   toFirestoreDocId,
 } from './firestoreHelpers';
 import type { PublicWorkspaceSnapshot } from './publicFirestoreRest';
+import {
+  formatFirestoreQuotaErrorMessage,
+  isFirestoreQuotaCooldownActive,
+  isFirestoreQuotaError,
+  markFirestoreQuotaExceeded,
+} from './firestoreQuotaGuard';
 import { app, auth } from './googleDrive';
 
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -117,6 +123,11 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null,
 ): never {
+  if (isFirestoreQuotaError(error)) {
+    markFirestoreQuotaExceeded();
+    console.warn(`Firestore daily quota reached during ${operationType} (${path ?? 'unknown'}).`);
+    throw new Error(formatFirestoreQuotaErrorMessage('vi'));
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -1210,9 +1221,19 @@ export async function savePublicLearnerHonorToFirestore(
       updatedAt: serverTimestamp(),
     });
     return true;
-  } catch {
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     return false;
   }
+}
+
+function isDocNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = String((err as { code?: unknown }).code ?? '').toLowerCase();
+  const msg = String((err as { message?: unknown }).message ?? '').toLowerCase();
+  return code === 'not-found' || code === 'firestore/not-found' || msg.includes('no document to update');
 }
 
 export async function saveLearnerProfileToFirestore(
@@ -1237,18 +1258,18 @@ export async function saveLearnerProfileToFirestore(
     };
   }
 
+  const cleanMastery = sanitizeMasteryForFirestore(profile.masteryByCompetency);
+  const packedMastery = packProgressionIntoMastery(profile, cleanMastery);
+  const cleanFullName = (profile.fullName || 'Học sinh').trim().slice(0, 120) || 'Học sinh';
+  const cleanClassName = (profile.className || 'Tự học').trim().slice(0, 60) || 'Tự học';
+  const cleanSchoolName =
+    (profile.schoolName || 'Trường học').trim().slice(0, 160) || 'Trường học';
+  const totalDone = Math.max(0, Math.min(100000, Math.round(profile.totalExercisesDone || 0)));
+  const totalCorrect = Math.max(0, Math.min(totalDone, Math.round(profile.totalCorrect || 0)));
+
   try {
     const docId = toFirestoreDocId(profile.uid, 128);
     const ref = doc(db, 'learnerProfiles', docId);
-    const snap = await getDoc(ref);
-    const cleanMastery = sanitizeMasteryForFirestore(profile.masteryByCompetency);
-    const packedMastery = packProgressionIntoMastery(profile, cleanMastery);
-    const cleanFullName = (profile.fullName || 'Học sinh').trim().slice(0, 120) || 'Học sinh';
-    const cleanClassName = (profile.className || 'Tự học').trim().slice(0, 60) || 'Tự học';
-    const cleanSchoolName =
-      (profile.schoolName || 'Trường học').trim().slice(0, 160) || 'Trường học';
-    const totalDone = Math.max(0, Math.min(100000, Math.round(profile.totalExercisesDone || 0)));
-    const totalCorrect = Math.max(0, Math.min(totalDone, Math.round(profile.totalCorrect || 0)));
 
     // Keep top-level wire currentLevel <= 4 for live firestore.rules compatibility;
     // true L5/L6 level, streaks & daily challenge progress live cleanly in packedMastery.__progression!
@@ -1275,10 +1296,17 @@ export async function saveLearnerProfileToFirestore(
       lastActiveAt: (profile.lastActiveAt || new Date().toISOString()).slice(0, 64),
       updatedAt: serverTimestamp(),
     };
-    if (!snap.exists()) {
-      await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
-    } else {
+
+    // Zero-read write path: attempt updateDoc directly without a prior getDoc read unit;
+    // fall back to setDoc with createdAt ONLY when the learner document does not exist yet!
+    try {
       await updateDoc(ref, payload);
+    } catch (updateErr) {
+      if (isDocNotFoundError(updateErr)) {
+        await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
+      } else {
+        throw updateErr;
+      }
     }
 
     // Automatically publish verified achievement summary to publicLearnerHonor so everyone can see it
@@ -1294,11 +1322,28 @@ export async function saveLearnerProfileToFirestore(
       honorSynced,
     };
   } catch (err) {
+    // Even if learnerProfiles write hit quota/error, still try publishing publicLearnerHonor
+    // (0 Firestore read units for owner writes!) so the student can appear on the public leaderboard.
+    const honorSynced = await savePublicLearnerHonorToFirestore(
+      { ...profile, authType: 'google', masteryByCompetency: cleanMastery },
+      options.awardsCount ?? 0,
+      options.latestBadgeTitle,
+    ).catch(() => false);
+
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+      return {
+        ok: false,
+        honorSynced,
+        error: formatFirestoreQuotaErrorMessage('vi'),
+      };
+    }
     const permissionDenied = isPermissionDeniedError(err);
     const rawMsg = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
       permissionDenied,
+      honorSynced,
       error: permissionDenied
         ? 'Quyền ghi Cloud Firestore cho learnerProfiles bị từ chối. Vui lòng Publish file firestore.rules mới trên Firebase Console.'
         : rawMsg,
@@ -1436,9 +1481,12 @@ const LEARNER_DIRECTORY_DOC_ID = 'learner-directory';
  * `publicWorkspaces/learner-directory` (100% compatible with existing firestore.rules).
  */
 export async function fetchLearnerDirectoryFromFirestore(): Promise<LearnerDirectoryConfig> {
+  if (isFirestoreQuotaCooldownActive()) {
+    return { schools: [], updatedAt: '' };
+  }
   try {
     const ref = doc(db, 'publicWorkspaces', LEARNER_DIRECTORY_DOC_ID);
-    const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
+    const snap = await getDoc(ref);
     if (!snap.exists()) {
       return { schools: [], updatedAt: '' };
     }
@@ -1446,7 +1494,10 @@ export async function fetchLearnerDirectoryFromFirestore(): Promise<LearnerDirec
     const schools = sanitizeLearnerDirectorySchools(data?.classes);
     const updatedAt = normalizeTimestampToIso(data?.updatedAt);
     return { schools, updatedAt };
-  } catch {
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     return { schools: [], updatedAt: '' };
   }
 }
@@ -1512,6 +1563,10 @@ export async function saveLearnerDirectoryToFirestore(
       directory: { schools: cleanSchools, updatedAt: nowIso },
     };
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+      return { ok: false, error: formatFirestoreQuotaErrorMessage('vi') };
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
@@ -1553,7 +1608,10 @@ export async function saveAssessmentAttemptToFirestore(
       createdAt: serverTimestamp(),
     });
     return true;
-  } catch {
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     return false;
   }
 }
@@ -1568,6 +1626,14 @@ export async function fetchLearnerCloudBundle(uid: string): Promise<{
   const current = auth.currentUser;
   if (!current || !current.emailVerified || current.uid !== uid) {
     return { profile: null, attempts: [], awards: [] };
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    return {
+      profile: null,
+      attempts: [],
+      awards: [],
+      error: formatFirestoreQuotaErrorMessage('vi'),
+    };
   }
   try {
     const docId = toFirestoreDocId(uid, 128);
@@ -1600,6 +1666,15 @@ export async function fetchLearnerCloudBundle(uid: string): Promise<{
 
     return { profile, attempts, awards };
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+      return {
+        profile: null,
+        attempts: [],
+        awards: [],
+        error: formatFirestoreQuotaErrorMessage('vi'),
+      };
+    }
     const permissionDenied = isPermissionDeniedError(err);
     return {
       profile: null,
@@ -1620,6 +1695,14 @@ export async function fetchAllLearnersFromFirestore(): Promise<{
 }> {
   if (!isSignedInVerified()) {
     return { learners: [], attempts: [], awards: [] };
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    return {
+      learners: [],
+      attempts: [],
+      awards: [],
+      error: formatFirestoreQuotaErrorMessage('vi'),
+    };
   }
   try {
     const [profilesSnap, awardsSnap, attemptsSnap] = await Promise.all([
@@ -1645,6 +1728,15 @@ export async function fetchAllLearnersFromFirestore(): Promise<{
 
     return { learners, attempts, awards };
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+      return {
+        learners: [],
+        attempts: [],
+        awards: [],
+        error: formatFirestoreQuotaErrorMessage('vi'),
+      };
+    }
     const permissionDenied = isPermissionDeniedError(err);
     return {
       learners: [],
@@ -1660,14 +1752,19 @@ export async function fetchAllLearnersFromFirestore(): Promise<{
   }
 }
 
-export async function fetchPublicLearnerHonorFromFirestore(): Promise<
-  PublicLearnerHonorEntry[]
-> {
+export async function fetchPublicLearnerHonorDetailedFromFirestore(): Promise<{
+  ok: boolean;
+  entries: PublicLearnerHonorEntry[];
+  error?: string;
+}> {
+  if (isFirestoreQuotaCooldownActive()) {
+    return { ok: false, entries: [], error: formatFirestoreQuotaErrorMessage('vi') };
+  }
   try {
     const snap = await getDocs(
       query(collection(db, 'publicLearnerHonor'), limit(200)),
     );
-    return snap.docs
+    const entries = snap.docs
       .map((row) => {
         const d = row.data();
         const badgeStr = d.latestBadgeTitle ? String(d.latestBadgeTitle) : undefined;
@@ -1706,9 +1803,25 @@ export async function fetchPublicLearnerHonorFromFirestore(): Promise<
         if (b.masteredCount !== a.masteredCount) return b.masteredCount - a.masteredCount;
         return b.accuracyPercent - a.accuracyPercent;
       });
-  } catch {
-    return [];
+    return { ok: true, entries };
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+      return { ok: false, entries: [], error: formatFirestoreQuotaErrorMessage('vi') };
+    }
+    return {
+      ok: false,
+      entries: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+export async function fetchPublicLearnerHonorFromFirestore(): Promise<
+  PublicLearnerHonorEntry[]
+> {
+  const res = await fetchPublicLearnerHonorDetailedFromFirestore();
+  return res.entries;
 }
 
 export async function saveTeacherAwardToFirestore(
@@ -2311,6 +2424,7 @@ export async function writePublicSubmissionViaSdk(
 export async function fetchPublicSubmissionsViaSdk(
   workspaceIds: string[],
 ): Promise<{ ok: boolean; submissions: AnswerSubmission[] }> {
+  if (isFirestoreQuotaCooldownActive()) return { ok: false, submissions: [] };
   const uniqueIds = Array.from(
     new Set(workspaceIds.map((w) => toFirestoreDocId(w, 64)).filter(Boolean)),
   );
@@ -2320,6 +2434,7 @@ export async function fetchPublicSubmissionsViaSdk(
 
   await Promise.all(
     uniqueIds.map(async (wsId) => {
+      if (isFirestoreQuotaCooldownActive()) return;
       try {
         const snap = await getDocs(
           query(
@@ -2358,7 +2473,10 @@ export async function fetchPublicSubmissionsViaSdk(
             syncedFromOffline: Boolean(data.syncedFromOffline),
           });
         }
-      } catch {
+      } catch (err) {
+        if (isFirestoreQuotaError(err)) {
+          markFirestoreQuotaExceeded();
+        }
         // Non-fatal: continue querying remaining workspaces
       }
     }),

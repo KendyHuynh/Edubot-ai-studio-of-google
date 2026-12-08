@@ -48,7 +48,7 @@ import {
 } from '../shared/classroomAvatar';
 import { Avatar3DRenderer } from './Avatar3DRenderer';
 import { ShortAnswerKeyPills } from './ShortAnswerBreakdownView';
-import { apiRequestJson } from '../utils/apiClient';
+import { apiRequestJson, isStaticHostingEnvironment } from '../utils/apiClient';
 import {
   CLASSROOM_MUSIC_THEMES,
   classroomMusic,
@@ -488,6 +488,13 @@ export function LiveQuizPresenterModal({
         setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
       }
     });
+    // Real-time Firestore onSnapshot ALREADY pushes every new submission in <100ms!
+    // Only poll Express `/api/live-session` when running with a local Express backend (0 Firestore reads).
+    if (isStaticHostingEnvironment()) {
+      return () => {
+        unsub();
+      };
+    }
     const pollLiveSubs = async () => {
       try {
         const res = await apiRequestJson<{ submissions?: AnswerSubmission[] }>(
@@ -506,7 +513,7 @@ export function LiveQuizPresenterModal({
     void pollLiveSubs();
     const poll = window.setInterval(() => {
       void pollLiveSubs();
-    }, 3000);
+    }, 5000);
     return () => {
       unsub();
       window.clearInterval(poll);

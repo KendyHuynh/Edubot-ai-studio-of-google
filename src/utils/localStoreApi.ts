@@ -80,6 +80,7 @@ import {
   PublicWorkspaceSnapshot,
   writePublicSubmissionViaRest,
 } from './publicFirestoreRest';
+import { isFirestoreQuotaCooldownActive } from './firestoreQuotaGuard';
 import {
   fetchTenGroupArenaSubmissionsViaRest,
   fetchTenGroupArenaWithLessonViaRest,
@@ -400,16 +401,24 @@ async function hydrateLocalFromPublicWorkspace(
   storage: StorageLike,
   options: { replaceContent: boolean; forceRefresh?: boolean } = { replaceContent: true },
 ): Promise<string | null> {
+  if (isFirestoreQuotaCooldownActive()) {
+    return activePublicWorkspaceId;
+  }
   const cacheKey = `${workspaceCode.trim() || '__default__'}::${options.replaceContent ? 'full' : 'subs'}`;
   const lastFetched = hydratedWorkspaceCache.get(cacheKey) ?? 0;
-  if (!options.forceRefresh && Date.now() - lastFetched < 5_000) {
+  // 2-minute TTL slashes background Firestore reads by >90% while onSnapshot delivers instant updates
+  if (!options.forceRefresh && Date.now() - lastFetched < 120_000) {
     return activePublicWorkspaceId;
   }
 
   try {
     let snapshot = await fetchPublicWorkspaceSnapshot(firebaseConfig, workspaceCode || null);
-    // Browser fallback: if raw Firestore REST failed or returned 0 lessons, read via Firebase Web SDK (zero login!)
-    if ((!snapshot || snapshot.lessons.length === 0) && typeof window !== 'undefined') {
+    // Browser fallback: if raw Firestore REST failed (and NOT quota-throttled), read via Firebase Web SDK (zero login!)
+    if (
+      (!snapshot || snapshot.lessons.length === 0) &&
+      typeof window !== 'undefined' &&
+      !isFirestoreQuotaCooldownActive()
+    ) {
       try {
         const { fetchPublicWorkspaceViaSdk } = await import('./firestoreSync');
         const sdkSnap = await fetchPublicWorkspaceViaSdk(workspaceCode || null);
@@ -505,53 +514,48 @@ async function hydrateLocalFromPublicWorkspace(
       }
     }
 
-    // Fetch live student submissions from primary workspaces + browser SDK fallback + LIVE-{CLASS} channels
+    // Fetch live student submissions from primary workspace(s) without firing a 14-channel SDK read storm.
     const primarySubSources = Array.from(
       new Set(
         resolvedWsId === DEFAULT_PUBLIC_WORKSPACE_ID
-          ? [DEFAULT_PUBLIC_WORKSPACE_ID, LEGACY_FALLBACK_WORKSPACE_ID]
+          ? [DEFAULT_PUBLIC_WORKSPACE_ID]
           : [resolvedWsId, DEFAULT_PUBLIC_WORKSPACE_ID],
       ),
     );
     const cloudSubs: AnswerSubmission[] = [];
     let allPrimaryQueriesOk = primarySubSources.length > 0;
-    for (const wsId of primarySubSources) {
-      const subRes = await fetchPublicSubmissionsViaRestDetailed(firebaseConfig, wsId);
-      if (!subRes.ok) {
-        if (wsId === resolvedWsId || wsId === DEFAULT_PUBLIC_WORKSPACE_ID) {
+    if (!isFirestoreQuotaCooldownActive()) {
+      for (const wsId of primarySubSources) {
+        if (isFirestoreQuotaCooldownActive()) {
           allPrimaryQueriesOk = false;
+          break;
         }
-      } else if (subRes.submissions.length > 0) {
-        cloudSubs.push(...subRes.submissions.filter((s) => !isDemoSeedArtifactId(s.id)));
+        const subRes = await fetchPublicSubmissionsViaRestDetailed(firebaseConfig, wsId);
+        if (!subRes.ok) {
+          if (wsId === resolvedWsId || wsId === DEFAULT_PUBLIC_WORKSPACE_ID) {
+            allPrimaryQueriesOk = false;
+          }
+        } else if (subRes.submissions.length > 0) {
+          cloudSubs.push(...subRes.submissions.filter((s) => !isDemoSeedArtifactId(s.id)));
+        }
       }
+    } else {
+      allPrimaryQueriesOk = false;
     }
 
-    // Also pull bonus submissions from active LIVE-{CLASS} channels (non-fatal if doc doesn't exist)
-    const liveSubChannels = store.classes
-      .filter((c) => Boolean(c?.id) && !isDemoSeedClass(c))
-      .slice(0, 12)
-      .map((c) => getLiveSessionDocId(c.id));
-    if (typeof window !== 'undefined') {
-      // Browser Firebase Web SDK fallback whenever REST fails or returns 0 rows (works with zero login over Wi-Fi!)
-      if (!allPrimaryQueriesOk || cloudSubs.length === 0) {
-        try {
-          const { fetchPublicSubmissionsViaSdk } = await import('./firestoreSync');
-          const sdkSubRes = await fetchPublicSubmissionsViaSdk([
-            ...primarySubSources,
-            LEGACY_FALLBACK_WORKSPACE_ID,
-            ...liveSubChannels,
-          ]);
-          if (sdkSubRes.ok) {
-            if (sdkSubRes.submissions.length > 0) {
-              cloudSubs.push(...sdkSubRes.submissions.filter((s) => !isDemoSeedArtifactId(s.id)));
-            }
-            if (!allPrimaryQueriesOk && sdkSubRes.submissions.length > 0) {
-              allPrimaryQueriesOk = true;
-            }
+    if (typeof window !== 'undefined' && !allPrimaryQueriesOk && !isFirestoreQuotaCooldownActive()) {
+      // Browser Firebase Web SDK fallback ONLY when REST actually failed (not when a fresh class simply has 0 rows!)
+      try {
+        const { fetchPublicSubmissionsViaSdk } = await import('./firestoreSync');
+        const sdkSubRes = await fetchPublicSubmissionsViaSdk(primarySubSources);
+        if (sdkSubRes.ok) {
+          if (sdkSubRes.submissions.length > 0) {
+            cloudSubs.push(...sdkSubRes.submissions.filter((s) => !isDemoSeedArtifactId(s.id)));
           }
-        } catch {
-          // Non-fatal
+          allPrimaryQueriesOk = true;
         }
+      } catch {
+        // Non-fatal
       }
     }
 
@@ -1287,6 +1291,7 @@ export async function handleLocalApi(
   // GET /api/live-session (Public zero-login read of active Teacher-Paced Live Session for a class)
   if (pathname === '/api/live-session' && method === 'GET') {
     const rawClassId = parsedUrl.searchParams.get('classId') || '';
+    const localOnly = parsedUrl.searchParams.get('localOnly') === '1';
     const normClassId = normalizeClassCode(rawClassId);
     if (!normClassId) {
       return { ok: true, status: 200, data: { session: null, submissions: [] } };
@@ -1296,12 +1301,14 @@ export async function handleLocalApi(
 
     let cloudSession: LiveQuizSession | null = null;
     let cloudEmbeddedLesson: Lesson | null = null;
-    try {
-      const fetched = await fetchLiveQuizSessionWithLessonViaRest(firebaseConfig, normClassId);
-      cloudSession = fetched.session;
-      cloudEmbeddedLesson = fetched.embeddedLesson;
-    } catch {
-      // Non-fatal
+    if (!localOnly && !isFirestoreQuotaCooldownActive()) {
+      try {
+        const fetched = await fetchLiveQuizSessionWithLessonViaRest(firebaseConfig, normClassId);
+        cloudSession = fetched.session;
+        cloudEmbeddedLesson = fetched.embeddedLesson;
+      } catch {
+        // Non-fatal
+      }
     }
 
     let resolved: LiveQuizSession | null = localSession;
@@ -1337,7 +1344,7 @@ export async function handleLocalApi(
         )
       : [];
 
-    if (activeSession) {
+    if (activeSession && !localOnly && !isFirestoreQuotaCooldownActive()) {
       const liveWsId = getLiveSessionDocId(normClassId);
       try {
         const { ok, submissions: rows } = await fetchPublicSubmissionsViaRestDetailed(
@@ -1382,6 +1389,7 @@ export async function handleLocalApi(
   // GET /api/ten-group-arena (Public zero-login read)
   if (pathname === '/api/ten-group-arena' && method === 'GET') {
     const rawClassId = parsedUrl.searchParams.get('classId') || '';
+    const localOnly = parsedUrl.searchParams.get('localOnly') === '1';
     const normClassId = normalizeClassCode(rawClassId);
     if (!normClassId) {
       return { ok: true, status: 200, data: { arena: null, submissions: [], revealedAnswer: null, lesson: null } };
@@ -1391,16 +1399,18 @@ export async function handleLocalApi(
     let remoteArena = null;
     let remoteEmbeddedLesson: Lesson | null = null;
     let remoteSubs: TenGroupArenaRoundSubmission[] = [];
-    try {
-      const [a, s] = await Promise.all([
-        fetchTenGroupArenaWithLessonViaRest(firebaseConfig, normClassId),
-        fetchTenGroupArenaSubmissionsViaRest(firebaseConfig, normClassId),
-      ]);
-      remoteArena = a.arena;
-      remoteEmbeddedLesson = a.embeddedLesson;
-      if (s.ok) remoteSubs = s.submissions;
-    } catch {
-      // Non-fatal: local store & cache remain active offline
+    if (!localOnly && !isFirestoreQuotaCooldownActive()) {
+      try {
+        const [a, s] = await Promise.all([
+          fetchTenGroupArenaWithLessonViaRest(firebaseConfig, normClassId),
+          fetchTenGroupArenaSubmissionsViaRest(firebaseConfig, normClassId),
+        ]);
+        remoteArena = a.arena;
+        remoteEmbeddedLesson = a.embeddedLesson;
+        if (s.ok) remoteSubs = s.submissions;
+      } catch {
+        // Non-fatal: local store & cache remain active offline
+      }
     }
 
     // Read-only fallback to dedicated studentPublicMemory if store.lessons is empty on static host
