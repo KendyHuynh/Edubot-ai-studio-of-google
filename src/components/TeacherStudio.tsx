@@ -106,6 +106,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import type { SyncLedgerMeta } from '../shared/seedData';
 import { fetchPublicWorkspaceSnapshot } from '../utils/publicFirestoreRest';
 import {
+  loadStudentPublicMemory,
   saveStudentPublicMemory,
   StudentMemoryMeta,
 } from '../utils/studentPublicMemory';
@@ -506,7 +507,15 @@ export function TeacherStudio({
       } catch {
         // use props
       }
-      const realClasses = dedupeById(nextClasses.filter((c) => !isDemoSeedClass(c)));
+      const directRealClasses = dedupeById(nextClasses.filter((c) => !isDemoSeedClass(c)));
+      const realClasses =
+        directRealClasses.length > 0
+          ? directRealClasses
+          : dedupeById(
+              (loadStudentPublicMemory()?.classes ?? []).filter(
+                (c) => Boolean(c?.id) && !isDemoSeedClass(c),
+              ),
+            );
       const safeLessons = dedupeById(
         recoverMissingCorrectAnswers(nextLessons, loadRememberedAiLessons()),
       );
@@ -621,6 +630,19 @@ export function TeacherStudio({
           ...localVaultMissing,
         ]);
 
+        // Rescue real classes from dedicated Student Public Memory when migrating to a fresh
+        // Firebase project whose `classes` collection is still empty (0 classes in Cloud)!
+        const studentMemSnap = loadStudentPublicMemory();
+        const rescuedMemClasses = dedupeById(
+          (studentMemSnap?.classes ?? []).filter(
+            (c) => Boolean(c?.id) && !isDemoSeedClass(c),
+          ),
+        );
+        const mergedCloudClasses = dedupeById([
+          ...cloudData.classes,
+          ...(cloudData.classes.length === 0 ? rescuedMemClasses : []),
+        ]);
+
         const cloudIsEmptyNewProject =
           cloudData.classes.length === 0 &&
           cloudData.lessons.length === 0 &&
@@ -638,6 +660,7 @@ export function TeacherStudio({
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 ...cloudData,
+                classes: mergedCloudClasses,
                 lessons: mergedCloudLessons,
                 authoritativeCloud: true,
                 workspaceId: wsCode,
@@ -653,7 +676,7 @@ export function TeacherStudio({
         }
 
         // Always read freshly hydrated teacher store directly via /api/workspace/export (never stripped)
-        let freshClasses: ClassRoom[] = cloudData.classes;
+        let freshClasses: ClassRoom[] = mergedCloudClasses;
         let freshLessons: Lesson[] = mergedCloudLessons;
         let freshSubmissions: AnswerSubmission[] = cloudData.submissions;
         let freshNotifications: PushNotification[] = cloudData.notifications;
@@ -689,9 +712,11 @@ export function TeacherStudio({
           // Keep cloudData fallback
         }
 
-        const realFreshClasses = dedupeById(
+        const directRealClasses = dedupeById(
           freshClasses.filter((c) => !isDemoSeedClass(c)),
         );
+        const realFreshClasses =
+          directRealClasses.length > 0 ? directRealClasses : rescuedMemClasses;
         const safeLessons = dedupeById(
           recoverMissingCorrectAnswers(freshLessons, [
             ...cloudData.lessons,
@@ -701,7 +726,7 @@ export function TeacherStudio({
         const canSafelyPushLessons = safeLessons.length > 0 && !hasStrippedAnswers(safeLessons);
         const canSafelyPushClasses =
           realFreshClasses.length > 0 && !isDefaultSeedClassesOnly(realFreshClasses);
-        const effectiveClasses = canSafelyPushClasses ? realFreshClasses : cloudData.classes;
+        const effectiveClasses = canSafelyPushClasses ? realFreshClasses : mergedCloudClasses;
         const effectiveLessons = canSafelyPushLessons ? safeLessons : cloudData.lessons;
         if (canSafelyPushLessons) {
           rememberAiLessons(safeLessons);
