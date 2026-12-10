@@ -46,7 +46,8 @@ import {
   ShortAnswerBreakdownChips,
   ShortAnswerKeyPills,
 } from './ShortAnswerBreakdownView';
-import { apiRequestJson, isStaticHostingEnvironment } from '../utils/apiClient';
+import { apiRequestJson } from '../utils/apiClient';
+import { getClassroomRestPollIntervalMs } from '../utils/classroomSyncSchedule';
 import {
   CLASSROOM_MUSIC_THEMES,
   classroomMusic,
@@ -344,31 +345,47 @@ export function TenGroupArenaHostModal({
     }
   }, [lang, selectedClassId]);
 
-  // Keep real-time Firestore subscription permanently connected (NEVER tear down on phase change!)
+  const hasStartedPlay = Boolean(arena && arena.phase !== 'lobby');
+
+  // Play-activated real-time Firestore subscription: stays IDLE (0 reads) on lobby screen until Teacher starts play!
   useEffect(() => {
-    if (!selectedClassId) return;
+    if (!selectedClassId || !hasStartedPlay) return;
     const unsub = subscribeTenGroupArenaSubmissions(selectedClassId, (cloudSubs) => {
       if (cloudSubs.length > 0) {
         setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, cloudSubs));
       }
     });
-    // On static hosting (GitHub Pages), real-time onSnapshot pushes answers immediately without burning REST reads!
-    if (isStaticHostingEnvironment()) {
-      return () => {
-        unsub();
-      };
-    }
-    void pollArenaSubmissions();
-    const timer = window.setInterval(() => void pollArenaSubmissions(), 5000);
     return () => {
       unsub();
-      window.clearInterval(timer);
     };
-  }, [pollArenaSubmissions, selectedClassId]);
+  }, [hasStartedPlay, selectedClassId]);
 
-  // Extra instant sync on local Express backend whenever Teacher enters reveal / leaderboard / podium
+  // Schedule-aware HTTPS REST fallback ONLY while round is actively playing:
+  // 5s during Mon/Tue/Fri 13:00-17:00 VN, 15s off-peak — guarantees zero dropped answers on school Wi-Fi!
   useEffect(() => {
-    if (isStaticHostingEnvironment()) return;
+    if (!selectedClassId || arena?.phase !== 'playing') return;
+    let cancelled = false;
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delayMs = getClassroomRestPollIntervalMs('arena_teacher_subs') ?? 15_000;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        if (typeof document === 'undefined' || !document.hidden) {
+          void pollArenaSubmissions();
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [arena?.phase, pollArenaSubmissions, selectedClassId]);
+
+  // Instant one-shot HTTPS REST sync whenever Teacher enters reveal / leaderboard / podium
+  useEffect(() => {
     if (
       arena?.phase === 'round_reveal' ||
       arena?.phase === 'round_leaderboard' ||

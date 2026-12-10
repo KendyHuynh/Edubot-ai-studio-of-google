@@ -73,7 +73,10 @@ interface StudentArenaProps {
   onRefreshLessons?: () => Promise<void> | void;
   onUpdateSessionAvatar?: (avatar3d: LearnerAvatar3DConfig) => void;
   isOfflineEffective: boolean;
-  onOnlineSubmission: (submission: AnswerSubmission) => void;
+  onOnlineSubmission: (
+    submission: AnswerSubmission,
+    officialSubmission?: AnswerSubmission | null,
+  ) => void;
   onQueueOffline: (item: OfflineQueueItem) => void;
   copy: CopyDict;
   lang: Language;

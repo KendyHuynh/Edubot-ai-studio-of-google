@@ -56,7 +56,10 @@ interface LiveStudentViewProps {
   liveSubmissions: AnswerSubmission[];
   groupEarnedPoints?: number;
   isOfflineEffective: boolean;
-  onOnlineSubmission: (submission: AnswerSubmission) => void;
+  onOnlineSubmission: (
+    submission: AnswerSubmission,
+    officialSubmission?: AnswerSubmission | null,
+  ) => void;
   onQueueOffline: (item: OfflineQueueItem) => void;
   onGoToHonorBoard: () => void;
   onExitToSelfPaced?: () => void;
@@ -385,6 +388,7 @@ export function LiveStudentView({
       });
       let res = await apiRequestJson<{
         submission?: AnswerSubmission;
+        officialSubmission?: AnswerSubmission | null;
         error?: string;
       }>(
         '/api/quiz/submit',
@@ -404,7 +408,11 @@ export function LiveStudentView({
         res = {
           ok: local.ok,
           status: local.status,
-          data: local.data as { submission?: AnswerSubmission; error?: string },
+          data: local.data as {
+            submission?: AnswerSubmission;
+            officialSubmission?: AnswerSubmission | null;
+            error?: string;
+          },
           fromStaticFallback: true,
         };
       }
@@ -423,7 +431,7 @@ export function LiveStudentView({
             explanation: sub.explanation,
           },
         }));
-        onOnlineSubmission(sub);
+        onOnlineSubmission(sub, res.data.officialSubmission ?? null);
       } else {
         throw new Error(res.data?.error || 'Submit failed');
       }

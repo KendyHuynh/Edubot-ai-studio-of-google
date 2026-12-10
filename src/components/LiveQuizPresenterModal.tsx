@@ -42,13 +42,16 @@ import {
   LiveQuizPhase,
   LiveQuizSession,
 } from '../shared/types';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   extractTabletNumberFromGroupId,
   resolveClassroomGroupAvatar,
+  syncClassroomGroupWalletsFromSubmissions,
 } from '../shared/classroomAvatar';
 import { Avatar3DRenderer } from './Avatar3DRenderer';
 import { ShortAnswerKeyPills } from './ShortAnswerBreakdownView';
-import { apiRequestJson, isStaticHostingEnvironment } from '../utils/apiClient';
+import { apiRequestJson } from '../utils/apiClient';
+import { getClassroomRestPollIntervalMs } from '../utils/classroomSyncSchedule';
 import {
   CLASSROOM_MUSIC_THEMES,
   classroomMusic,
@@ -67,8 +70,13 @@ import {
   fetchActiveLiveQuizSessionFromCloud,
   fetchPublicSubmissionsViaSdk,
   publishLiveQuizSessionToCloud,
+  saveSubmissionToFirestore,
   subscribeLivePublicSubmissions,
+  writePublicSubmissionViaSdk,
 } from '../utils/firestoreSync';
+import { selectMissingOfficialSubmissionsFromLive } from '../utils/livePointsCommit';
+import { applyPublicSubmissionsToLocalStore } from '../utils/localStoreApi';
+import { writePublicSubmissionViaRest } from '../utils/publicFirestoreRest';
 import {
   clearLivePresenterRecovery,
   loadLivePresenterRecovery,
@@ -477,10 +485,31 @@ export function LiveQuizPresenterModal({
     };
   }, [handleReconnectSync]);
 
-  // Real-time Firestore listener strictly scoped to LIVE-{CLASS} & active sessionId.
-  // Stays permanently connected across phase transitions (question -> reveal -> leaderboard) so ZERO answers drop!
-  useEffect(() => {
+  const totalAnsweredRef = useRef(0);
+  totalAnsweredRef.current = questionStats.totalAnswered;
+  const hasStartedPlay = phase !== 'lobby';
+
+  const pollLiveSubsOnce = useCallback(async () => {
     if (!selectedClassId || !isOnline) return;
+    try {
+      const res = await apiRequestJson<{ submissions?: AnswerSubmission[] }>(
+        `/api/live-session?classId=${encodeURIComponent(selectedClassId)}`,
+        {},
+        lang,
+      );
+      const scoped = filterSubmissionsForLiveSession(res.data?.submissions ?? [], sessionId);
+      if (res.ok && scoped.length > 0) {
+        setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [isOnline, lang, selectedClassId, sessionId]);
+
+  // Play-activated real-time Firestore listener: stays IDLE (0 reads) on lobby screen until Teacher presses Play!
+  // Once Play starts, stays permanently connected across question -> reveal -> leaderboard -> final.
+  useEffect(() => {
+    if (!selectedClassId || !isOnline || !hasStartedPlay) return;
     const liveDocId = getLiveSessionDocId(selectedClassId);
     const unsub = subscribeLivePublicSubmissions([liveDocId], (rows) => {
       const scoped = filterSubmissionsForLiveSession(rows, sessionId);
@@ -488,37 +517,45 @@ export function LiveQuizPresenterModal({
         setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
       }
     });
-    // Real-time Firestore onSnapshot ALREADY pushes every new submission in <100ms!
-    // Only poll Express `/api/live-session` when running with a local Express backend (0 Firestore reads).
-    if (isStaticHostingEnvironment()) {
-      return () => {
-        unsub();
-      };
-    }
-    const pollLiveSubs = async () => {
-      try {
-        const res = await apiRequestJson<{ submissions?: AnswerSubmission[] }>(
-          `/api/live-session?classId=${encodeURIComponent(selectedClassId)}`,
-          {},
-          lang,
-        );
-        const scoped = filterSubmissionsForLiveSession(res.data?.submissions ?? [], sessionId);
-        if (res.ok && scoped.length > 0) {
-          setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
-        }
-      } catch {
-        // Non-fatal
-      }
-    };
-    void pollLiveSubs();
-    const poll = window.setInterval(() => {
-      void pollLiveSubs();
-    }, 5000);
     return () => {
       unsub();
-      window.clearInterval(poll);
     };
-  }, [isOnline, lang, selectedClassId, sessionId]);
+  }, [hasStartedPlay, isOnline, selectedClassId, sessionId]);
+
+  // Schedule-aware HTTPS REST safety-net fallback ONLY while actively collecting answers (`phase === 'question'`):
+  // 5s during Mon/Tue/Fri 13:00-17:00 VN, 15s outside peak hours — stops automatically once all 10 groups answer!
+  useEffect(() => {
+    if (!selectedClassId || !isOnline || phase !== 'question') return;
+    let cancelled = false;
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delayMs = getClassroomRestPollIntervalMs('live_teacher_subs') ?? 15_000;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        if (
+          (typeof document === 'undefined' || !document.hidden) &&
+          totalAnsweredRef.current < 10
+        ) {
+          void pollLiveSubsOnce();
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [isOnline, phase, pollLiveSubsOnce, selectedClassId]);
+
+  // Instant one-shot HTTPS REST sync when Teacher reveals answer / leaderboard / finished podium
+  useEffect(() => {
+    if (!selectedClassId || !isOnline) return;
+    if (phase === 'reveal' || phase === 'leaderboard' || phase === 'finished') {
+      void pollLiveSubsOnce();
+    }
+  }, [isOnline, phase, pollLiveSubsOnce, selectedClassId]);
 
   // Royalty-free focus background music during active question countdown
   useEffect(() => {
@@ -623,6 +660,82 @@ export function LiveQuizPresenterModal({
     void onRefreshData();
   }, [effectiveDurationSec, muted, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
+  const [committedGiftNote, setCommittedGiftNote] = useState<string | null>(null);
+  const mergedSubmissionsRef = useRef<AnswerSubmission[]>([]);
+  mergedSubmissionsRef.current = mergedSubmissions;
+  const existingSubmissionsRef = useRef<AnswerSubmission[]>(submissions);
+  existingSubmissionsRef.current = submissions;
+
+  /**
+   * Permanently commits every Live Presentation question score that a tablet has NEVER
+   * officially answered before into:
+   *  1) Local store (`store.submissions`) + Classroom Avatar 3D Gift Wallet (`classroomAvatar`)
+   *  2) Cloud `publicWorkspaces/default/submissions` + Teacher `WS-{uid}` + Teacher private `submissions`
+   *
+   * Idempotent by deterministic ID — re-presenting (`Phiên mới`) starts fresh from 0 on the
+   * presenter board while crediting ONLY questions never previously completed by each tablet!
+   */
+  const commitLivePointsToOfficialAndWallets = useCallback(async () => {
+    if (!selectedClassId) return;
+    const missingOfficial = selectMissingOfficialSubmissionsFromLive(
+      mergedSubmissionsRef.current,
+      existingSubmissionsRef.current,
+      selectedClassId,
+      lesson.id,
+    );
+    if (missingOfficial.length === 0) {
+      // Still sync wallets from existing official submissions so wallet high-water marks stay up to date
+      syncClassroomGroupWalletsFromSubmissions(existingSubmissionsRef.current);
+      return;
+    }
+
+    // 1) Immediately persist locally + update Classroom Avatar 3D Reward Wallets
+    const mergedLocal = applyPublicSubmissionsToLocalStore(missingOfficial);
+    syncClassroomGroupWalletsFromSubmissions(mergedLocal);
+
+    // 2) Push to Cloud (`default` + `WS-{uid}` + teacher private `submissions`) so all tablets & teacher keep scores forever
+    const teacherWs = cloudUid ? defaultShareCodeForUid(cloudUid) : null;
+    const targetWorkspaces = Array.from(
+      new Set([DEFAULT_PUBLIC_WORKSPACE_ID, teacherWs].filter((w): w is string => Boolean(w))),
+    );
+    try {
+      await Promise.all(
+        missingOfficial.map(async (sub) => {
+          const restOk = await Promise.all(
+            targetWorkspaces.map((ws) =>
+              writePublicSubmissionViaRest(firebaseConfig, ws, sub).catch(() => false),
+            ),
+          );
+          if (!restOk.some(Boolean)) {
+            await Promise.all(
+              targetWorkspaces.map((ws) =>
+                writePublicSubmissionViaSdk(ws, sub).catch(() => false),
+              ),
+            );
+          }
+          if (cloudUid) {
+            await saveSubmissionToFirestore(sub, cloudUid).catch(() => undefined);
+          }
+        }),
+      );
+    } catch {
+      // Non-fatal: local store & wallets already persisted
+    }
+
+    const totalNewPoints = missingOfficial.reduce(
+      (sum, s) => sum + Math.max(0, Math.round(Number(s.totalPoints) || 0)),
+      0,
+    );
+    const affectedGroups = new Set(
+      missingOfficial.map((s) => `${normalizeClassCode(s.classId)}::T${s.tabletNumber}`),
+    ).size;
+    setCommittedGiftNote(
+      lang === 'vi'
+        ? `Đã lưu vĩnh viễn +${totalNewPoints.toLocaleString('vi-VN')}đ (${missingOfficial.length} câu mới của ${affectedGroups} nhóm) vào Bảng Vinh Danh & Ví đổi quà Avatar 3D!`
+        : `Permanently saved +${totalNewPoints.toLocaleString()} pts (${missingOfficial.length} new answers across ${affectedGroups} teams) to Honor Board & Avatar 3D Gift Wallet!`,
+    );
+  }, [cloudUid, lang, lesson.id, selectedClassId]);
+
   const handleFinishSession = useCallback(async () => {
     setPhase('finished');
     classroomMusic.stop();
@@ -635,8 +748,18 @@ export function LiveQuizPresenterModal({
       questionStartedAt,
       active: true,
     });
+    await commitLivePointsToOfficialAndWallets();
     void onRefreshData();
-  }, [effectiveDurationSec, lesson.questions.length, muted, onRefreshData, pushLiveState, questionStartedAt, selectedClassId]);
+  }, [
+    commitLivePointsToOfficialAndWallets,
+    effectiveDurationSec,
+    lesson.questions.length,
+    muted,
+    onRefreshData,
+    pushLiveState,
+    questionStartedAt,
+    selectedClassId,
+  ]);
 
   const handleAddExtraTime = useCallback(async () => {
     const startedMs = Date.parse(questionStartedAt) || Date.now();
@@ -690,9 +813,12 @@ export function LiveQuizPresenterModal({
   }, [durationSec, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
   const handleStartFreshSession = useCallback(async () => {
+    // Commit any new unanswered-question points from the current run BEFORE starting fresh!
+    await commitLivePointsToOfficialAndWallets();
     const freshId = `live-${Date.now()}`;
     const nowIso = new Date().toISOString();
     clearLivePresenterRecovery();
+    setCommittedGiftNote(null);
     setSessionId(freshId);
     setLiveCloudSubs([]);
     setExtraTimeSec(0);
@@ -713,10 +839,12 @@ export function LiveQuizPresenterModal({
         overrideSessionId: freshId,
       });
     }
-  }, [durationSec, pushLiveState, selectedClassId]);
+    void onRefreshData();
+  }, [commitLivePointsToOfficialAndWallets, durationSec, onRefreshData, pushLiveState, selectedClassId]);
 
   const handleClosePresenter = useCallback(async () => {
     clearLivePresenterRecovery();
+    await commitLivePointsToOfficialAndWallets();
     if (selectedClassId) {
       await pushLiveState({
         classId: selectedClassId,
@@ -727,11 +855,21 @@ export function LiveQuizPresenterModal({
         active: false,
       });
     }
+    void onRefreshData();
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => undefined);
     }
     onClose();
-  }, [durationSec, onClose, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+  }, [
+    commitLivePointsToOfficialAndWallets,
+    durationSec,
+    onClose,
+    onRefreshData,
+    pushLiveState,
+    questionIndex,
+    questionStartedAt,
+    selectedClassId,
+  ]);
 
   const handleResetOldSubmissions = async () => {
     if (!selectedClassId || existingClassLessonSubs.length === 0 || resettingOld) return;
@@ -1008,10 +1146,10 @@ export function LiveQuizPresenterModal({
       )}
 
       {/* Main Stage */}
-      <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 flex flex-col justify-center">
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-8 py-5 flex flex-col">
         {/* PHASE 1: LOBBY */}
         {phase === 'lobby' && (
-          <div className="max-w-5xl w-full mx-auto space-y-6">
+          <div className="max-w-5xl w-full mx-auto my-auto space-y-6">
             <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 sm:p-8 space-y-6">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="space-y-2">
@@ -1124,8 +1262,8 @@ export function LiveQuizPresenterModal({
               <div className="bg-emerald-500/15 border border-emerald-400/30 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
                 <p className="text-xs sm:text-sm text-emerald-100 leading-relaxed">
                   {lang === 'vi'
-                    ? `Phiên trình chiếu độc lập: Học sinh dù đã làm trước ở chế độ Tự chủ vẫn trả lời & đua hạng bình thường trên bảng chiếu (không bị khóa). Các câu các em chưa làm ở Tự chủ sẽ tự động được ghi nhận điểm để sau khi kết thúc trình chiếu không phải làm lại!`
-                    : `Independent Live Session: Students who practiced in Self-Paced earlier can still play freely here without being locked out, and any unanswered questions will automatically sync to Self-Paced!`}
+                    ? `Lưu điểm đổi quà vĩnh viễn: Điểm của các nhóm trong Trình chiếu trực tiếp được tự động lưu vĩnh viễn vào Bảng Vinh Danh & Ví điểm đổi quà (Avatar 3D) cho mọi câu chưa từng làm. Khi trình chiếu lại (Phiên mới), bảng xếp hạng tích lại từ đầu và tiếp tục cộng điểm cho các câu trước đó nhóm chưa từng làm!`
+                    : `Permanent Gift-Wallet Credit: Live presentation scores are permanently saved to the Honor Board & Avatar 3D Gift Wallet for every unanswered question. Re-presenting starts a fresh live board while still crediting any questions not yet completed earlier!`}
                 </p>
                 {existingClassLessonSubs.length > 0 && (
                   <button
@@ -1175,7 +1313,7 @@ export function LiveQuizPresenterModal({
 
         {/* PHASE 2 & 3: QUESTION + REVEAL */}
         {(phase === 'question' || phase === 'reveal') && currentQuestion && (
-          <div className="max-w-6xl w-full mx-auto space-y-5">
+          <div className="max-w-6xl w-full mx-auto my-auto space-y-5">
             {/* Timer & Live Submission Counter Strip */}
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
               <div className="sm:col-span-8 bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
@@ -1558,20 +1696,20 @@ export function LiveQuizPresenterModal({
 
         {/* PHASE 4: PER-QUESTION LEADERBOARD */}
         {phase === 'leaderboard' && (
-          <div className="max-w-4xl w-full mx-auto space-y-6">
-            <div className="text-center space-y-2">
+          <div className="max-w-6xl w-full mx-auto my-auto space-y-4">
+            <div className="text-center space-y-1">
               <p className="text-xs font-extrabold uppercase tracking-widest text-amber-400">
                 {lang === 'vi'
                   ? `Cập nhật thứ hạng sau Câu ${questionIndex + 1} / ${lesson.questions.length}`
                   : `Live Standings After Question ${questionIndex + 1} / ${lesson.questions.length}`}
               </p>
-              <h2 className="text-3xl sm:text-4xl font-black text-white">
+              <h2 className="text-2xl sm:text-3xl font-black text-white">
                 {lang === 'vi' ? 'Bảng Xếp Hạng Các Nhóm' : 'Team Leaderboard'}
               </h2>
             </div>
 
             {standings.length === 0 ? (
-              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-10 text-center space-y-2">
+              <div className="max-w-2xl mx-auto bg-slate-900 border border-slate-800 rounded-3xl p-10 text-center space-y-2">
                 <Trophy className="w-10 h-10 text-slate-500 mx-auto" />
                 <p className="text-base font-semibold text-slate-300">
                   {lang === 'vi'
@@ -1580,7 +1718,13 @@ export function LiveQuizPresenterModal({
                 </p>
               </div>
             ) : (
-              <div className="space-y-3">
+              <div
+                className={
+                  standings.length > 5
+                    ? 'grid grid-cols-1 lg:grid-cols-2 lg:grid-flow-col lg:grid-rows-5 gap-2.5'
+                    : 'max-w-3xl mx-auto space-y-2.5'
+                }
+              >
                 {standings.slice(0, 10).map((row) => {
                   const maxScore = Math.max(1, standings[0]?.totalScore || 1);
                   const barWidth = Math.max(6, Math.round((row.totalScore / maxScore) * 100));
@@ -1596,14 +1740,14 @@ export function LiveQuizPresenterModal({
                   return (
                     <div
                       key={row.groupId}
-                      className={`bg-slate-900 border rounded-2xl p-4 flex items-center gap-4 transition-all ${
+                      className={`bg-slate-900 border rounded-2xl px-3.5 py-2.5 flex items-center gap-3 transition-all ${
                         row.rank === 1
-                          ? 'border-amber-400/60 shadow-lg shadow-amber-500/10'
+                          ? 'border-amber-400/70 shadow-lg shadow-amber-500/10'
                           : 'border-slate-800'
                       }`}
                     >
                       <div
-                        className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg font-black shrink-0 tabular-nums ${medalStyle}`}
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center text-base font-black shrink-0 tabular-nums ${medalStyle}`}
                       >
                         #{row.rank}
                       </div>
@@ -1618,27 +1762,27 @@ export function LiveQuizPresenterModal({
                         label={row.groupId}
                       />
 
-                      <div className="flex-1 min-w-0 space-y-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <p className="text-base sm:text-lg font-extrabold text-white truncate">
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <p className="text-sm sm:text-base font-extrabold text-white truncate">
                               {row.groupId}
                             </p>
                             {row.rankDelta > 0 && (
-                              <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-bold">
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[11px] font-bold shrink-0">
                                 <ArrowUp className="w-3 h-3" />+{row.rankDelta}
                               </span>
                             )}
                             {row.rankDelta < 0 && (
-                              <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-xs font-bold">
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[11px] font-bold shrink-0">
                                 <ArrowDown className="w-3 h-3" />
                                 {Math.abs(row.rankDelta)}
                               </span>
                             )}
                           </div>
-                          <div className="flex items-center gap-2.5 shrink-0">
+                          <div className="flex items-center gap-2 shrink-0">
                             {row.lastQuestionPoints > 0 ? (
-                              <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-extrabold tabular-nums">
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-extrabold tabular-nums">
                                 +{row.lastQuestionPoints}đ
                               </span>
                             ) : row.lastQuestionCorrect === false ? (
@@ -1646,14 +1790,14 @@ export function LiveQuizPresenterModal({
                                 +0đ
                               </span>
                             ) : null}
-                            <span className="text-xl sm:text-2xl font-black text-white tabular-nums">
+                            <span className="text-lg sm:text-xl font-black text-white tabular-nums">
                               {row.totalScore.toLocaleString('vi-VN')}
-                              <span className="text-xs font-semibold text-slate-400 ml-1">đ</span>
+                              <span className="text-xs font-semibold text-slate-400 ml-0.5">đ</span>
                             </span>
                           </div>
                         </div>
 
-                        <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
+                        <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
                           <div
                             className={`h-full rounded-full transition-all duration-500 ${
                               row.rank === 1
@@ -1674,12 +1818,12 @@ export function LiveQuizPresenterModal({
               </div>
             )}
 
-            <div className="flex justify-center pt-2">
+            <div className="flex justify-center pt-1">
               {isLastQuestion ? (
                 <button
                   type="button"
                   onClick={handleFinishSession}
-                  className="inline-flex items-center gap-2.5 px-8 py-4 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-base sm:text-lg font-extrabold shadow-lg cursor-pointer"
+                  className="inline-flex items-center gap-2.5 px-8 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-base sm:text-lg font-extrabold shadow-lg cursor-pointer"
                 >
                   <Crown className="w-5 h-5" />
                   <span>
@@ -1692,7 +1836,7 @@ export function LiveQuizPresenterModal({
                 <button
                   type="button"
                   onClick={() => handleStartQuestion(questionIndex + 1)}
-                  className="inline-flex items-center gap-2.5 px-8 py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-base sm:text-lg font-extrabold shadow-lg cursor-pointer"
+                  className="inline-flex items-center gap-2.5 px-8 py-3.5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-base sm:text-lg font-extrabold shadow-lg cursor-pointer"
                 >
                   <span>
                     {lang === 'vi'
@@ -1708,7 +1852,7 @@ export function LiveQuizPresenterModal({
 
         {/* PHASE 5: FINAL PODIUM & FULL RANKINGS */}
         {phase === 'finished' && (
-          <div className="max-w-5xl w-full mx-auto space-y-8">
+          <div className="max-w-5xl w-full mx-auto my-auto space-y-6">
             <div className="text-center space-y-2">
               <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-extrabold uppercase tracking-wider">
                 <Trophy className="w-4 h-4" />
@@ -1726,6 +1870,15 @@ export function LiveQuizPresenterModal({
                   ? 'Tất cả máy tính bảng của học sinh đã hiển thị thứ hạng và tổng điểm chung cuộc của nhóm mình!'
                   : 'Every student tablet is now displaying its team final rank and total score!'}
               </p>
+              <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-xs font-bold">
+                <Check className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                <span>
+                  {committedGiftNote ??
+                    (lang === 'vi'
+                      ? 'Điểm các câu chưa từng làm đã được lưu vĩnh viễn vào Bảng Vinh Danh & Ví đổi quà Avatar 3D của các nhóm!'
+                      : 'All newly completed question points are permanently saved to the Honor Board & Avatar 3D Gift Wallet!')}
+                </span>
+              </div>
             </div>
 
             {/* Top 3 Podium */}

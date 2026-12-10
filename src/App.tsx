@@ -64,8 +64,11 @@ import {
   saveSession,
   syncOfflineQueueToServer,
 } from './utils/offlineSync';
+import { onAuthStateChanged } from 'firebase/auth';
+import firebaseConfig from '../firebase-applet-config.json';
 import { apiRequestJson, isStaticHostingEnvironment } from './utils/apiClient';
 import { clearAdminSession, getAdminToken } from './utils/authSession';
+import { getClassroomRestPollIntervalMs } from './utils/classroomSyncSchedule';
 import {
   DEFAULT_PUBLIC_WORKSPACE_ID,
   isLessonAssignedToClass,
@@ -83,7 +86,10 @@ import {
   applyPublicSubmissionsToLocalStore,
   applyPublicWorkspaceSnapshotToLocalStore,
 } from './utils/localStoreApi';
-import type { PublicWorkspaceSnapshot } from './utils/publicFirestoreRest';
+import {
+  fetchPublicSubmissionsViaRestDetailed,
+  type PublicWorkspaceSnapshot,
+} from './utils/publicFirestoreRest';
 import { AppPortal, parseEntryParams } from './utils/routing';
 import type { StudentMemoryMeta } from './utils/studentPublicMemory';
 
@@ -409,22 +415,37 @@ export default function App() {
     ],
   );
 
+  const [teacherCloudUid, setTeacherCloudUid] = useState<string | null>(
+    () => auth.currentUser?.uid ?? null,
+  );
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setTeacherCloudUid(u?.uid ?? null);
+    });
+    return () => unsub();
+  }, []);
+
   const activeClassIdRef = useRef(activeClassId);
   activeClassIdRef.current = activeClassId;
   const recomputeScoreViewsFromSubsRef = useRef(recomputeScoreViewsFromSubs);
   recomputeScoreViewsFromSubsRef.current = recomputeScoreViewsFromSubs;
 
-  // Real-time zero-login Wi-Fi submission sync across ALL 10 student tablets AND Teacher Studio!
-  // Uses refs so changing tabs/classes/avatars NEVER tears down & re-reads 300+ Firestore docs!
+  // Play-activated real-time zero-login Wi-Fi submission sync across ALL 10 student tablets AND Teacher Studio!
+  // Students do NOT read submissions on the idle IdentityGate login screen — reading begins ONLY after joining a class!
+  const shouldReadClassSubmissions =
+    !isOfflineEffective &&
+    (portal !== 'student' || Boolean(session?.classId));
+
   useEffect(() => {
-    if (isOfflineEffective) return;
+    if (!shouldReadClassSubmissions) return;
     let cancelled = false;
-    const teacherShareCode = auth.currentUser?.uid
-      ? defaultShareCodeForUid(auth.currentUser.uid)
+    const teacherShareCode = teacherCloudUid
+      ? defaultShareCodeForUid(teacherCloudUid)
       : null;
     const primaryWs = workspaceCode || teacherShareCode || DEFAULT_PUBLIC_WORKSPACE_ID;
     const wsSources = Array.from(new Set([primaryWs, DEFAULT_PUBLIC_WORKSPACE_ID]));
-    const unsub = subscribeLivePublicSubmissions(wsSources, (rows) => {
+
+    const applyIncomingRows = (rows: AnswerSubmission[]) => {
       if (cancelled || rows.length === 0) return;
       const officialRows = rows.filter((s) => !isLiveSessionScopedSubmission(s));
       if (officialRows.length === 0) return;
@@ -436,12 +457,43 @@ export default function App() {
         activeClassIdRef.current,
         lessonsRef.current,
       );
-    });
+    };
+
+    const unsub = subscribeLivePublicSubmissions(wsSources, applyIncomingRows);
+
+    // Self-Paced 10-Group HTTPS REST safety-net for Teacher ONLY during Mon/Tue/Fri 13:00-17:00 VN
+    // so flaky school Wi-Fi WebChannel stalls NEVER hide student scores! (0 background reads off-peak)
+    let timerId: number | null = null;
+    const scheduleSelfPacedFallback = () => {
+      if (cancelled || portal !== 'teacher' || !teacherUnlocked) return;
+      const delayMs = getClassroomRestPollIntervalMs('self_paced_teacher');
+      if (delayMs === null) return;
+      timerId = window.setTimeout(async () => {
+        if (cancelled) return;
+        if (typeof document === 'undefined' || !document.hidden) {
+          try {
+            const results = await Promise.all(
+              wsSources.map((ws) => fetchPublicSubmissionsViaRestDetailed(firebaseConfig, ws)),
+            );
+            const combined = results.flatMap((r) => (r.ok ? r.submissions : []));
+            if (combined.length > 0) {
+              applyIncomingRows(combined);
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+        scheduleSelfPacedFallback();
+      }, delayMs);
+    };
+    scheduleSelfPacedFallback();
+
     return () => {
       cancelled = true;
       unsub();
+      if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [isOfflineEffective, portal, teacherUnlocked, workspaceCode]);
+  }, [portal, shouldReadClassSubmissions, teacherCloudUid, teacherUnlocked, workspaceCode]);
 
   // Real-time zero-login Firebase Web SDK subscription for Student Portal (`publicWorkspaces/default` + `WS-...`)
   // Guarantees incognito students ALWAYS see all teacher classes & self-paced lessons even if REST API fails!
@@ -679,16 +731,20 @@ export default function App() {
     // 1) Instant push from Cloud Firestore (zero login!)
     const unsubCloud = subscribeLiveQuizSession(targetClassId, applyCloudSnapshot);
 
-    // 2) Express API poll (or local-only check on static hosting so we don't burn Firestore reads every 3s!)
+    // 2) Lightweight 1-read HTTPS REST fallback (`sessionOnly=1` on static hosting = only 1 Firestore read/tick!):
+    // 5s during Mon/Tue/Fri 13:00-17:00 VN teaching hours, 15s off-peak — prevents school Wi-Fi WebChannel stalls!
     const staticHost = isStaticHostingEnvironment();
-    const pollLive = async (localOnly = false) => {
+    const pollLive = async (opts: { localOnly?: boolean; sessionOnly?: boolean } = {}) => {
       try {
+        const params = new URLSearchParams({ classId: targetClassId });
+        if (opts.localOnly) params.set('localOnly', '1');
+        if (opts.sessionOnly) params.set('sessionOnly', '1');
         const res = await apiRequestJson<{
           session?: LiveQuizSession | null;
           submissions?: AnswerSubmission[];
           lesson?: Lesson | null;
         }>(
-          `/api/live-session?classId=${encodeURIComponent(targetClassId)}${localOnly ? '&localOnly=1' : ''}`,
+          `/api/live-session?${params.toString()}`,
           {},
           lang,
         );
@@ -707,22 +763,29 @@ export default function App() {
         // Non-fatal
       }
     };
-    void pollLive(staticHost);
-    const pollTimer = staticHost
-      ? null
-      : window.setInterval(() => {
-          if (typeof document !== 'undefined' && document.hidden) return;
-          void pollLive(false);
-        }, 5000);
+    void pollLive({ sessionOnly: staticHost });
+    let pollTimer: number | null = null;
+    const scheduleNextPoll = () => {
+      if (cancelled) return;
+      const delayMs = getClassroomRestPollIntervalMs('live_student_session') ?? 15_000;
+      pollTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        if (typeof document === 'undefined' || !document.hidden) {
+          void pollLive({ sessionOnly: staticHost });
+        }
+        scheduleNextPoll();
+      }, delayMs);
+    };
+    scheduleNextPoll();
     const onStorageSync = () => {
-      void pollLive(staticHost);
+      void pollLive({ localOnly: staticHost });
     };
     window.addEventListener('storage', onStorageSync);
 
     return () => {
       cancelled = true;
       unsubCloud();
-      if (pollTimer !== null) window.clearInterval(pollTimer);
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
       window.removeEventListener('storage', onStorageSync);
     };
   }, [isOfflineEffective, lang, portal, session?.classId]);
@@ -808,12 +871,9 @@ export default function App() {
     setActiveTab('identity');
   };
 
-  // Persist & aggregate accumulated classroom group points per (Class + Tablet) across all submissions, leaderboard, and active progress
+  // Persist & aggregate accumulated classroom group points per (Class + Tablet) across all official submissions, leaderboard, and active progress
   const classroomGroupScores = useMemo<Record<string, number>>(() => {
-    const merged = syncClassroomGroupWalletsFromSubmissions([
-      ...submissions,
-      ...liveSubmissions,
-    ]);
+    const merged = syncClassroomGroupWalletsFromSubmissions(submissions);
     const lbClass = (honorClassId || session?.classId || classes[0]?.id || '').trim();
     if (lbClass && !honorLessonId && leaderboard.length > 0) {
       for (const row of leaderboard) {
@@ -1212,25 +1272,38 @@ export default function App() {
                 onRefreshLessons={() => fetchBootstrap(true)}
                 onUpdateSessionAvatar={handleUpdateSessionAvatar}
                 isOfflineEffective={isOfflineEffective}
-                onOnlineSubmission={(sub) => {
-                  if (isLiveSessionScopedSubmission(sub)) {
+                onOnlineSubmission={(sub, officialSub) => {
+                  const isLiveSub = isLiveSessionScopedSubmission(sub);
+                  if (isLiveSub) {
                     setLiveSubmissions((prev) => mergeLatestSubmissions(prev, [sub]));
                   }
+                  const permanentSub = isLiveSub ? officialSub ?? null : sub;
+                  if (permanentSub) {
+                    const mergedAll = applyPublicSubmissionsToLocalStore([permanentSub]);
+                    setSubmissions(mergedAll);
+                    syncClassroomGroupWalletsFromSubmissions(mergedAll);
+                    recomputeScoreViewsFromSubsRef.current(
+                      mergedAll,
+                      activeClassIdRef.current,
+                      lessonsRef.current,
+                    );
+                  }
+                  const progressSub = permanentSub ?? sub;
                   setGroupProgress((prev) => {
-                    const entry = prev[sub.lessonId] ?? {
+                    const entry = prev[progressSub.lessonId] ?? {
                       answeredQuestionIds: [],
                       correctCount: 0,
                       totalPoints: 0,
                     };
-                    if (entry.answeredQuestionIds.includes(sub.questionId)) {
+                    if (entry.answeredQuestionIds.includes(progressSub.questionId)) {
                       return prev;
                     }
                     return {
                       ...prev,
-                      [sub.lessonId]: {
-                        answeredQuestionIds: [...entry.answeredQuestionIds, sub.questionId],
-                        correctCount: entry.correctCount + (sub.isCorrect ? 1 : 0),
-                        totalPoints: entry.totalPoints + sub.totalPoints,
+                      [progressSub.lessonId]: {
+                        answeredQuestionIds: [...entry.answeredQuestionIds, progressSub.questionId],
+                        correctCount: entry.correctCount + (progressSub.isCorrect ? 1 : 0),
+                        totalPoints: entry.totalPoints + progressSub.totalPoints,
                       },
                     };
                   });

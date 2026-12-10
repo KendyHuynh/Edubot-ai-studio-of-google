@@ -58,6 +58,7 @@ import {
   UiMode,
 } from '../shared/types';
 import { apiRequestJson, isStaticHostingEnvironment } from '../utils/apiClient';
+import { getClassroomRestPollIntervalMs } from '../utils/classroomSyncSchedule';
 import { classroomMusic } from '../utils/classroomMusicEngine';
 import { resolveAntiCheatQuestionStartMs } from '../utils/livePresenterRecovery';
 import { Avatar3DRenderer } from './Avatar3DRenderer';
@@ -198,67 +199,70 @@ export function TenGroupArenaStudentView({
   );
 
   // Fetch / poll isolated Ten-Group Arena endpoint (fallback that NEVER wipes an active Cloud arena on transient null)
-  const fetchArenaSnapshot = useCallback(async () => {
-    if (!session.classId) return;
-    try {
-      const res = await apiRequestJson<{
-        arena?: TenGroupArenaState | null;
-        lesson?: Lesson | null;
-        submissions?: TenGroupArenaRoundSubmission[];
-        revealedAnswer?: TenGroupArenaRevealedAnswer | null;
-      }>(
-        `/api/ten-group-arena?classId=${encodeURIComponent(session.classId)}`,
-        { method: 'GET' },
-        lang,
-      );
-      if (!res.ok) return;
-      const data = res.data ?? {};
-      if (data.lesson) {
-        const polledLesson = data.lesson;
-        setEmbeddedLesson((prev) => {
-          // Keep richer embedded copy (from real-time Cloud) if same lesson id
-          if (prev && prev.id === polledLesson.id && prev.questions.some((q) => Boolean(q.correctAnswer))) {
-            return prev;
-          }
-          return polledLesson;
-        });
-      }
-      if (data.arena !== undefined) {
-        setArena((prev) => {
-          if (!data.arena) {
-            // Never allow a transient null REST poll to wipe out a live Cloud Firestore arena!
-            if (cloudHasConfirmedActiveRef.current) return prev;
-            return null;
-          }
-          if (!prev) return data.arena;
-          const prevTs = Date.parse(prev.updatedAt || '') || 0;
-          const nextTs = Date.parse(data.arena.updatedAt || '') || 0;
-          if (nextTs >= prevTs) {
-            if (!data.arena.active) {
-              cloudHasConfirmedActiveRef.current = false;
+  const fetchArenaSnapshot = useCallback(
+    async (sessionOnly = false) => {
+      if (!session.classId) return;
+      try {
+        const res = await apiRequestJson<{
+          arena?: TenGroupArenaState | null;
+          lesson?: Lesson | null;
+          submissions?: TenGroupArenaRoundSubmission[];
+          revealedAnswer?: TenGroupArenaRevealedAnswer | null;
+        }>(
+          `/api/ten-group-arena?classId=${encodeURIComponent(session.classId)}${sessionOnly ? '&sessionOnly=1' : ''}`,
+          { method: 'GET' },
+          lang,
+        );
+        if (!res.ok) return;
+        const data = res.data ?? {};
+        if (data.lesson) {
+          const polledLesson = data.lesson;
+          setEmbeddedLesson((prev) => {
+            // Keep richer embedded copy (from real-time Cloud) if same lesson id
+            if (prev && prev.id === polledLesson.id && prev.questions.some((q) => Boolean(q.correctAnswer))) {
+              return prev;
             }
-            return data.arena;
-          }
-          return prev;
-        });
+            return polledLesson;
+          });
+        }
+        if (data.arena !== undefined) {
+          setArena((prev) => {
+            if (!data.arena) {
+              // Never allow a transient null REST poll to wipe out a live Cloud Firestore arena!
+              if (cloudHasConfirmedActiveRef.current) return prev;
+              return null;
+            }
+            if (!prev) return data.arena;
+            const prevTs = Date.parse(prev.updatedAt || '') || 0;
+            const nextTs = Date.parse(data.arena.updatedAt || '') || 0;
+            if (nextTs >= prevTs) {
+              if (!data.arena.active) {
+                cloudHasConfirmedActiveRef.current = false;
+              }
+              return data.arena;
+            }
+            return prev;
+          });
+        }
+        if (Array.isArray(data.submissions) && data.submissions.length > 0) {
+          setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, data.submissions ?? []));
+        }
+        if (data.revealedAnswer !== undefined) {
+          setRevealedAnswer(data.revealedAnswer ?? null);
+        }
+      } catch {
+        // Offline resilient: keep cached state on screen
       }
-      if (Array.isArray(data.submissions)) {
-        setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, data.submissions ?? []));
-      }
-      if (data.revealedAnswer !== undefined) {
-        setRevealedAnswer(data.revealedAnswer ?? null);
-      }
-    } catch {
-      // Offline resilient: keep cached state on screen
-    }
-  }, [lang, session.classId]);
+    },
+    [lang, session.classId],
+  );
 
-  // Real-time zero-login Firestore subscriptions (authoritative) + Express-only polling fallback
+  // Real-time zero-login Firestore subscriptions + lightweight 1-read HTTPS REST fallback
+  // (5s during Mon/Tue/Fri 13:00-17:00 VN teaching hours, 15s off-peak) so flaky school Wi-Fi never stalls!
   useEffect(() => {
     cloudHasConfirmedActiveRef.current = false;
-    if (!isStaticHostingEnvironment()) {
-      void fetchArenaSnapshot();
-    }
+    const staticHost = isStaticHostingEnvironment();
+    void fetchArenaSnapshot(staticHost);
     const unsubArena = subscribeTenGroupArena(session.classId, (cloudArena, cloudLesson) => {
       if (cloudLesson) {
         setEmbeddedLesson(cloudLesson);
@@ -289,21 +293,27 @@ export function TenGroupArenaStudentView({
         setSubmissions((prev) => mergeTenGroupArenaSubmissions(prev, cloudSubs));
       }
     });
-    // On static hosting (GitHub Pages), real-time onSnapshot handles every update with minimal reads!
-    if (isStaticHostingEnvironment()) {
-      return () => {
-        unsubArena();
-        unsubSubs();
-      };
-    }
-    void fetchArenaSnapshot();
-    const timer = window.setInterval(() => {
-      void fetchArenaSnapshot();
-    }, 5000);
+
+    let cancelled = false;
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delayMs = getClassroomRestPollIntervalMs('arena_student_session') ?? 15_000;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        if (typeof document === 'undefined' || !document.hidden) {
+          void fetchArenaSnapshot(staticHost);
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+    scheduleNext();
+
     return () => {
+      cancelled = true;
       unsubArena();
       unsubSubs();
-      window.clearInterval(timer);
+      if (timerId !== null) window.clearTimeout(timerId);
     };
   }, [session.classId, fetchArenaSnapshot]);
 

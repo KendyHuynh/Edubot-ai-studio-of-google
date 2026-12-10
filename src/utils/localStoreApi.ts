@@ -100,6 +100,7 @@ import {
   verifyPinWebCrypto,
 } from './pinCrypto';
 import { recoverMissingCorrectAnswers } from './answerRecovery';
+import { buildOfficialLiveCreditId } from './livePointsCommit';
 import {
   loadStudentPublicMemory,
   saveStudentPublicMemory,
@@ -778,7 +779,7 @@ function gradeOneLocally(
     if (!existingOfficial) {
       officialSubmission = {
         ...baseFields,
-        id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: buildOfficialLiveCreditId(item.classId, item.tabletNumber, lesson.id, question.id),
       };
       store.submissions.push(officialSubmission);
       const isPartial = evaluation.matchTier === 'fuzzy_partial';
@@ -1292,6 +1293,7 @@ export async function handleLocalApi(
   if (pathname === '/api/live-session' && method === 'GET') {
     const rawClassId = parsedUrl.searchParams.get('classId') || '';
     const localOnly = parsedUrl.searchParams.get('localOnly') === '1';
+    const sessionOnly = parsedUrl.searchParams.get('sessionOnly') === '1';
     const normClassId = normalizeClassCode(rawClassId);
     if (!normClassId) {
       return { ok: true, status: 200, data: { session: null, submissions: [] } };
@@ -1344,7 +1346,7 @@ export async function handleLocalApi(
         )
       : [];
 
-    if (activeSession && !localOnly && !isFirestoreQuotaCooldownActive()) {
+    if (activeSession && !localOnly && !sessionOnly && !isFirestoreQuotaCooldownActive()) {
       const liveWsId = getLiveSessionDocId(normClassId);
       try {
         const { ok, submissions: rows } = await fetchPublicSubmissionsViaRestDetailed(
@@ -1390,6 +1392,7 @@ export async function handleLocalApi(
   if (pathname === '/api/ten-group-arena' && method === 'GET') {
     const rawClassId = parsedUrl.searchParams.get('classId') || '';
     const localOnly = parsedUrl.searchParams.get('localOnly') === '1';
+    const sessionOnly = parsedUrl.searchParams.get('sessionOnly') === '1';
     const normClassId = normalizeClassCode(rawClassId);
     if (!normClassId) {
       return { ok: true, status: 200, data: { arena: null, submissions: [], revealedAnswer: null, lesson: null } };
@@ -1401,13 +1404,19 @@ export async function handleLocalApi(
     let remoteSubs: TenGroupArenaRoundSubmission[] = [];
     if (!localOnly && !isFirestoreQuotaCooldownActive()) {
       try {
-        const [a, s] = await Promise.all([
-          fetchTenGroupArenaWithLessonViaRest(firebaseConfig, normClassId),
-          fetchTenGroupArenaSubmissionsViaRest(firebaseConfig, normClassId),
-        ]);
-        remoteArena = a.arena;
-        remoteEmbeddedLesson = a.embeddedLesson;
-        if (s.ok) remoteSubs = s.submissions;
+        if (sessionOnly) {
+          const a = await fetchTenGroupArenaWithLessonViaRest(firebaseConfig, normClassId);
+          remoteArena = a.arena;
+          remoteEmbeddedLesson = a.embeddedLesson;
+        } else {
+          const [a, s] = await Promise.all([
+            fetchTenGroupArenaWithLessonViaRest(firebaseConfig, normClassId),
+            fetchTenGroupArenaSubmissionsViaRest(firebaseConfig, normClassId),
+          ]);
+          remoteArena = a.arena;
+          remoteEmbeddedLesson = a.embeddedLesson;
+          if (s.ok) remoteSubs = s.submissions;
+        }
       } catch {
         // Non-fatal: local store & cache remain active offline
       }
@@ -2284,22 +2293,21 @@ export async function handleLocalApi(
       saveLocalStore(store, storage);
       const isLiveMode = Boolean(item.liveSessionId?.trim());
 
-      // 1) Write official Self-Paced / Honor Board submission when this is the tablet's 1st attempt on this question
+      // 1) Write official Self-Paced / Honor Board submission when this is the tablet's 1st attempt on this question.
+      // ALWAYS publish to `default` (in addition to `primaryWs` when different) so points NEVER vanish
+      // when students return to the plain URL or open IdentityGate / Avatar 3D Reward Wallet!
       const officialTarget = isLiveMode ? officialSubmission : submission;
       if (officialTarget) {
         const primaryWs = item.liveWorkspaceId?.trim() || activePublicWorkspaceId;
-        let written = await writePublicSubmissionViaRest(
-          firebaseConfig,
-          primaryWs,
-          officialTarget,
+        const targetWorkspaces = Array.from(
+          new Set([DEFAULT_PUBLIC_WORKSPACE_ID, primaryWs].filter(Boolean)),
         );
-        if (!written && primaryWs !== DEFAULT_PUBLIC_WORKSPACE_ID) {
-          written = await writePublicSubmissionViaRest(
-            firebaseConfig,
-            DEFAULT_PUBLIC_WORKSPACE_ID,
-            officialTarget,
-          );
-        }
+        const restResults = await Promise.all(
+          targetWorkspaces.map((ws) =>
+            writePublicSubmissionViaRest(firebaseConfig, ws, officialTarget),
+          ),
+        );
+        let written = restResults.some(Boolean);
         if (!written) {
           written = await writePublicSubmissionViaRest(
             firebaseConfig,
@@ -2310,11 +2318,10 @@ export async function handleLocalApi(
         if (!written && typeof window !== 'undefined') {
           try {
             const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
-            const sdkOk = await writePublicSubmissionViaSdk(primaryWs, officialTarget);
-            if (!sdkOk && primaryWs !== DEFAULT_PUBLIC_WORKSPACE_ID) {
-              await writePublicSubmissionViaSdk(DEFAULT_PUBLIC_WORKSPACE_ID, officialTarget);
-            }
-            if (!sdkOk) {
+            const sdkResults = await Promise.all(
+              targetWorkspaces.map((ws) => writePublicSubmissionViaSdk(ws, officialTarget)),
+            );
+            if (!sdkResults.some(Boolean)) {
               await writePublicSubmissionViaSdk(LEGACY_FALLBACK_WORKSPACE_ID, officialTarget);
             }
           } catch {
