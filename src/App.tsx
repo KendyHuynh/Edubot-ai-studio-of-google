@@ -64,8 +64,6 @@ import {
   saveSession,
   syncOfflineQueueToServer,
 } from './utils/offlineSync';
-import { onAuthStateChanged } from 'firebase/auth';
-import firebaseConfig from '../firebase-applet-config.json';
 import { apiRequestJson, isStaticHostingEnvironment } from './utils/apiClient';
 import { clearAdminSession, getAdminToken } from './utils/authSession';
 import { getClassroomRestPollIntervalMs } from './utils/classroomSyncSchedule';
@@ -76,20 +74,15 @@ import {
   mergeLatestSubmissions,
 } from './utils/firestoreHelpers';
 import {
-  defaultShareCodeForUid,
   subscribeLivePublicSubmissions,
   subscribeLiveQuizSession,
   subscribePublicWorkspace,
 } from './utils/firestoreSync';
-import { auth } from './utils/googleDrive';
 import {
   applyPublicSubmissionsToLocalStore,
   applyPublicWorkspaceSnapshotToLocalStore,
 } from './utils/localStoreApi';
-import {
-  fetchPublicSubmissionsViaRestDetailed,
-  type PublicWorkspaceSnapshot,
-} from './utils/publicFirestoreRest';
+import type { PublicWorkspaceSnapshot } from './utils/publicFirestoreRest';
 import { AppPortal, parseEntryParams } from './utils/routing';
 import type { StudentMemoryMeta } from './utils/studentPublicMemory';
 
@@ -415,16 +408,6 @@ export default function App() {
     ],
   );
 
-  const [teacherCloudUid, setTeacherCloudUid] = useState<string | null>(
-    () => auth.currentUser?.uid ?? null,
-  );
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (u) => {
-      setTeacherCloudUid(u?.uid ?? null);
-    });
-    return () => unsub();
-  }, []);
-
   const activeClassIdRef = useRef(activeClassId);
   activeClassIdRef.current = activeClassId;
   const recomputeScoreViewsFromSubsRef = useRef(recomputeScoreViewsFromSubs);
@@ -439,11 +422,9 @@ export default function App() {
   useEffect(() => {
     if (!shouldReadClassSubmissions) return;
     let cancelled = false;
-    const teacherShareCode = teacherCloudUid
-      ? defaultShareCodeForUid(teacherCloudUid)
-      : null;
-    const primaryWs = workspaceCode || teacherShareCode || DEFAULT_PUBLIC_WORKSPACE_ID;
-    const wsSources = Array.from(new Set([primaryWs, DEFAULT_PUBLIC_WORKSPACE_ID]));
+    // All official submissions mirror to `default`; listen to just 1 workspace to cut initial reads in half!
+    const primaryWs = workspaceCode || DEFAULT_PUBLIC_WORKSPACE_ID;
+    const wsSources = [primaryWs];
 
     const applyIncomingRows = (rows: AnswerSubmission[]) => {
       if (cancelled || rows.length === 0) return;
@@ -461,39 +442,11 @@ export default function App() {
 
     const unsub = subscribeLivePublicSubmissions(wsSources, applyIncomingRows);
 
-    // Self-Paced 10-Group HTTPS REST safety-net for Teacher ONLY during Mon/Tue/Fri 13:00-17:00 VN
-    // so flaky school Wi-Fi WebChannel stalls NEVER hide student scores! (0 background reads off-peak)
-    let timerId: number | null = null;
-    const scheduleSelfPacedFallback = () => {
-      if (cancelled || portal !== 'teacher' || !teacherUnlocked) return;
-      const delayMs = getClassroomRestPollIntervalMs('self_paced_teacher');
-      if (delayMs === null) return;
-      timerId = window.setTimeout(async () => {
-        if (cancelled) return;
-        if (typeof document === 'undefined' || !document.hidden) {
-          try {
-            const results = await Promise.all(
-              wsSources.map((ws) => fetchPublicSubmissionsViaRestDetailed(firebaseConfig, ws)),
-            );
-            const combined = results.flatMap((r) => (r.ok ? r.submissions : []));
-            if (combined.length > 0) {
-              applyIncomingRows(combined);
-            }
-          } catch {
-            // Non-fatal
-          }
-        }
-        scheduleSelfPacedFallback();
-      }, delayMs);
-    };
-    scheduleSelfPacedFallback();
-
     return () => {
       cancelled = true;
       unsub();
-      if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [portal, shouldReadClassSubmissions, teacherCloudUid, teacherUnlocked, workspaceCode]);
+  }, [shouldReadClassSubmissions, workspaceCode]);
 
   // Real-time zero-login Firebase Web SDK subscription for Student Portal (`publicWorkspaces/default` + `WS-...`)
   // Guarantees incognito students ALWAYS see all teacher classes & self-paced lessons even if REST API fails!
@@ -545,7 +498,7 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab === 'play' || activeTab === 'honor' || activeTab === 'teacher') {
-      fetchBootstrap(true);
+      fetchBootstrap(false);
     }
   }, [activeTab, fetchBootstrap]);
 
@@ -816,10 +769,10 @@ export default function App() {
     session?.classId,
   ]);
 
-  // Whenever Live Presentation ends or is dismissed, immediately refresh groupProgress so Self-Paced skips already-completed questions!
+  // Whenever Live Presentation ends or is dismissed, immediately refresh groupProgress from local store (0 Firestore reads!)
   useEffect(() => {
     if (portal === 'student' && session?.classId && (!liveSession?.active || Boolean(dismissedLiveSessionId))) {
-      void fetchBootstrap(true);
+      void fetchBootstrap(false);
     }
   }, [dismissedLiveSessionId, fetchBootstrap, liveSession?.active, portal, session?.classId]);
 
@@ -1207,7 +1160,7 @@ export default function App() {
               studentMemoryMeta={studentMemoryMeta}
               sharedAppUrl={sharedAppUrl}
               selectedClassId={activeClassId}
-              onRefreshData={() => fetchBootstrap(true)}
+              onRefreshData={() => fetchBootstrap(false)}
               onLockTeacherPortal={handleLockTeacherPortal}
               copy={copy}
               lang={lang}
@@ -1307,7 +1260,11 @@ export default function App() {
                       },
                     };
                   });
-                  fetchBootstrap(true);
+                  // On static hosting, state + localStore + wallet are ALREADY updated above (and onSnapshot streams
+                  // remote answers for 1 read/answer) — NEVER fire fetchBootstrap(true) (300 reads per answer click!)
+                  if (!isStaticHostingEnvironment()) {
+                    fetchBootstrap(false);
+                  }
                 }}
                 onQueueOffline={handleQueueOffline}
                 copy={copy}

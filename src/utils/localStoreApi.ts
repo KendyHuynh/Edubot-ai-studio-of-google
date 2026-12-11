@@ -407,8 +407,8 @@ async function hydrateLocalFromPublicWorkspace(
   }
   const cacheKey = `${workspaceCode.trim() || '__default__'}::${options.replaceContent ? 'full' : 'subs'}`;
   const lastFetched = hydratedWorkspaceCache.get(cacheKey) ?? 0;
-  // 2-minute TTL slashes background Firestore reads by >90% while onSnapshot delivers instant updates
-  if (!options.forceRefresh && Date.now() - lastFetched < 120_000) {
+  // 10-minute TTL prevents repeated 300-doc REST scans while onSnapshot delivers instant updates
+  if (!options.forceRefresh && Date.now() - lastFetched < 600_000) {
     return activePublicWorkspaceId;
   }
 

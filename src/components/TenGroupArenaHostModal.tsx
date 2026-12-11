@@ -46,7 +46,7 @@ import {
   ShortAnswerBreakdownChips,
   ShortAnswerKeyPills,
 } from './ShortAnswerBreakdownView';
-import { apiRequestJson } from '../utils/apiClient';
+import { apiRequestJson, isStaticHostingEnvironment } from '../utils/apiClient';
 import { getClassroomRestPollIntervalMs } from '../utils/classroomSyncSchedule';
 import {
   CLASSROOM_MUSIC_THEMES,
@@ -360,9 +360,10 @@ export function TenGroupArenaHostModal({
     };
   }, [hasStartedPlay, selectedClassId]);
 
-  // Schedule-aware HTTPS REST fallback ONLY while round is actively playing:
-  // 5s during Mon/Tue/Fri 13:00-17:00 VN, 15s off-peak — guarantees zero dropped answers on school Wi-Fi!
+  // Express-only fallback poll during active play (0 Firestore reads on local Express;
+  // on static hosting, onSnapshot above delivers every answer in <200ms for 1 read/answer!).
   useEffect(() => {
+    if (isStaticHostingEnvironment()) return;
     if (!selectedClassId || arena?.phase !== 'playing') return;
     let cancelled = false;
     let timerId: number | null = null;
@@ -384,8 +385,9 @@ export function TenGroupArenaHostModal({
     };
   }, [arena?.phase, pollArenaSubmissions, selectedClassId]);
 
-  // Instant one-shot HTTPS REST sync whenever Teacher enters reveal / leaderboard / podium
+  // Express-only instant sync whenever Teacher enters reveal / leaderboard / podium
   useEffect(() => {
+    if (isStaticHostingEnvironment()) return;
     if (
       arena?.phase === 'round_reveal' ||
       arena?.phase === 'round_leaderboard' ||

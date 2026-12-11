@@ -50,7 +50,7 @@ import {
 } from '../shared/classroomAvatar';
 import { Avatar3DRenderer } from './Avatar3DRenderer';
 import { ShortAnswerKeyPills } from './ShortAnswerBreakdownView';
-import { apiRequestJson } from '../utils/apiClient';
+import { apiRequestJson, isStaticHostingEnvironment } from '../utils/apiClient';
 import { getClassroomRestPollIntervalMs } from '../utils/classroomSyncSchedule';
 import {
   CLASSROOM_MUSIC_THEMES,
@@ -522,9 +522,10 @@ export function LiveQuizPresenterModal({
     };
   }, [hasStartedPlay, isOnline, selectedClassId, sessionId]);
 
-  // Schedule-aware HTTPS REST safety-net fallback ONLY while actively collecting answers (`phase === 'question'`):
-  // 5s during Mon/Tue/Fri 13:00-17:00 VN, 15s outside peak hours — stops automatically once all 10 groups answer!
+  // Express-only fallback poll during active question (0 Firestore reads on local Express;
+  // on static hosting, `onSnapshot` above delivers every student answer in <200ms for ONLY 1 read/answer!).
   useEffect(() => {
+    if (isStaticHostingEnvironment()) return;
     if (!selectedClassId || !isOnline || phase !== 'question') return;
     let cancelled = false;
     let timerId: number | null = null;
@@ -549,10 +550,10 @@ export function LiveQuizPresenterModal({
     };
   }, [isOnline, phase, pollLiveSubsOnce, selectedClassId]);
 
-  // Instant one-shot HTTPS REST sync when Teacher reveals answer / leaderboard / finished podium
+  // Safety-net one-shot REST fallback ONLY if `onSnapshot` received 0 answers when revealing a question
   useEffect(() => {
     if (!selectedClassId || !isOnline) return;
-    if (phase === 'reveal' || phase === 'leaderboard' || phase === 'finished') {
+    if (phase === 'reveal' && totalAnsweredRef.current === 0) {
       void pollLiveSubsOnce();
     }
   }, [isOnline, phase, pollLiveSubsOnce, selectedClassId]);
@@ -642,8 +643,7 @@ export function LiveQuizPresenterModal({
       questionStartedAt,
       active: true,
     });
-    void onRefreshData();
-  }, [effectiveDurationSec, muted, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+  }, [effectiveDurationSec, muted, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
   const handleShowLeaderboard = useCallback(async () => {
     setPhase('leaderboard');
@@ -657,8 +657,7 @@ export function LiveQuizPresenterModal({
       questionStartedAt,
       active: true,
     });
-    void onRefreshData();
-  }, [effectiveDurationSec, muted, onRefreshData, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+  }, [effectiveDurationSec, muted, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
   const [committedGiftNote, setCommittedGiftNote] = useState<string | null>(null);
   const mergedSubmissionsRef = useRef<AnswerSubmission[]>([]);
