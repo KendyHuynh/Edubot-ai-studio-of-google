@@ -1301,11 +1301,12 @@ export async function saveLearnerProfileToFirestore(
     };
 
     // Zero-read write path: attempt updateDoc directly without a prior getDoc read unit;
-    // fall back to setDoc with createdAt ONLY when the learner document does not exist yet!
+    // when the learner document does not exist yet, Firestore rules referencing `existing()`
+    // throw `permission-denied` (or `not-found`), so fall back cleanly to `setDoc` with `createdAt`!
     try {
       await updateDoc(ref, payload);
     } catch (updateErr) {
-      if (isDocNotFoundError(updateErr)) {
+      if (isDocNotFoundError(updateErr) || isPermissionDeniedError(updateErr)) {
         await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
       } else {
         throw updateErr;
