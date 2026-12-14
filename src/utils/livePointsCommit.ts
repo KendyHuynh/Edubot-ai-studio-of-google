@@ -35,14 +35,16 @@ function buildOfficialSlotQuestionKey(
 
 /**
  * Selects live presentation submissions for `(classId, tabletNumber, lessonId, questionId)`
- * that have NEVER been officially recorded before, converting them into permanent official
- * `AnswerSubmission` records for the Class Honor Board & Classroom Group Reward Wallet.
+ * and converts them into permanent official `AnswerSubmission` records (`sub-live-...`)
+ * for Self-Paced progress inheritance, the Class Honor Board, and the Avatar 3D Reward Wallet.
  *
- * Rules:
- * - If a tablet NEVER answered a question before (`!existingOfficial`), its live score IS
- *   permanently saved for the Honor Board and Avatar 3D gift wallet.
- * - If the teacher re-presents the lesson (`Phiên mới`), questions already officially answered
- *   earlier are NOT duplicated, while any question never answered before IS newly credited!
+ * One-way priority rules:
+ * - During Live Presentation (including `Phiên mới`), students get completely fresh scores and are
+ *   NEVER locked by earlier Self-Paced attempts — Live Presentation scores ALWAYS refresh/override
+ *   the official record for that `(classId, tabletSlot, lessonId, questionId)`.
+ * - Conversely, Self-Paced inherits the official Live Presentation record so students seamlessly
+ *   continue only the remaining unanswered questions after Live Presentation ends!
+ * - Calling again with the exact same committed live submissions is 100% idempotent (0 extra writes).
  */
 export function selectMissingOfficialSubmissionsFromLive(
   liveSubmissions: AnswerSubmission[],
@@ -50,22 +52,14 @@ export function selectMissingOfficialSubmissionsFromLive(
   targetClassId?: string,
   targetLessonId?: string,
 ): AnswerSubmission[] {
-  const existingKeys = new Set<string>();
+  const existingOfficialById = new Map<string, AnswerSubmission>();
   for (const sub of existingOfficialSubmissions) {
-    if (!sub?.classId || !sub?.lessonId || !sub?.questionId) continue;
-    existingKeys.add(
-      buildOfficialSlotQuestionKey(
-        sub.classId,
-        sub.tabletNumber,
-        sub.groupId,
-        sub.lessonId,
-        sub.questionId,
-      ),
-    );
+    if (!sub?.id) continue;
+    existingOfficialById.set(sub.id, sub);
   }
 
-  // Pick the best live submission per (class, tablet, lesson, question) if multiple exist
-  const bestByKey = new Map<string, AnswerSubmission>();
+  // Pick the latest (or highest-scoring on tie) live submission per (class, tablet, lesson, question)
+  const latestByKey = new Map<string, AnswerSubmission>();
   for (const sub of liveSubmissions) {
     if (!sub?.classId || !sub?.lessonId || !sub?.questionId) continue;
     if (targetClassId && !isSameClassId(sub.classId, targetClassId)) continue;
@@ -77,23 +71,40 @@ export function selectMissingOfficialSubmissionsFromLive(
       sub.lessonId,
       sub.questionId,
     );
-    if (existingKeys.has(key)) continue;
-    const prev = bestByKey.get(key);
+    const prev = latestByKey.get(key);
+    const prevMs = Date.parse(prev?.submittedAt || '') || 0;
+    const nextMs = Date.parse(sub.submittedAt || '') || 0;
     if (
       !prev ||
-      (sub.totalPoints || 0) > (prev.totalPoints || 0) ||
-      ((sub.totalPoints || 0) === (prev.totalPoints || 0) &&
-        (sub.submittedAt || '') > (prev.submittedAt || ''))
+      nextMs > prevMs ||
+      (nextMs === prevMs && (sub.totalPoints || 0) >= (prev.totalPoints || 0))
     ) {
-      bestByKey.set(key, sub);
+      latestByKey.set(key, sub);
     }
   }
 
   const officialList: AnswerSubmission[] = [];
-  for (const sub of bestByKey.values()) {
+  for (const sub of latestByKey.values()) {
+    const officialId = buildOfficialLiveCreditId(
+      sub.classId,
+      sub.tabletNumber,
+      sub.lessonId,
+      sub.questionId,
+    );
+    const existingSameId = existingOfficialById.get(officialId);
+    // Skip only if this EXACT live credit is already persisted (100% idempotent on Finish + Close)
+    if (
+      existingSameId &&
+      existingSameId.totalPoints === sub.totalPoints &&
+      existingSameId.isCorrect === sub.isCorrect &&
+      existingSameId.userAnswer === sub.userAnswer &&
+      existingSameId.submittedAt === sub.submittedAt
+    ) {
+      continue;
+    }
     officialList.push({
       ...sub,
-      id: buildOfficialLiveCreditId(sub.classId, sub.tabletNumber, sub.lessonId, sub.questionId),
+      id: officialId,
     });
   }
   return officialList;

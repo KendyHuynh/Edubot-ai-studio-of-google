@@ -1504,38 +1504,91 @@ export function getTabletSlotKey(
   return String(fallbackGroupId ?? 'T00').trim() || 'T00';
 }
 
+export function isOfficialLiveCreditSubmission(
+  sub?: Pick<AnswerSubmission, 'id'> | null,
+): boolean {
+  return String(sub?.id ?? '').startsWith('sub-live-');
+}
+
+function normalizeClassKeyForDedupe(raw?: string | null): string {
+  return String(raw ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'D')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+/**
+ * Deduplicates official classroom submissions per `(classId, tabletSlot, lessonId, questionId)`:
+ * 1) Live Presentation credits (`sub-live-...`) ALWAYS supersede earlier Self-Paced attempts
+ *    so students get completely fresh scores during Live Presentation without being locked by Self-Paced!
+ * 2) Between two Live Presentation credits for the same slot+question, keep the LATEST `submittedAt`
+ *    (so `Phiên mới` refreshes scores completely).
+ * 3) Between two Self-Paced attempts (neither from Live), keep the EARLIEST `submittedAt`
+ *    (preserves strict anti-cheat 1st-attempt lock inside Self-Paced mode).
+ */
+export function dedupeOfficialSubmissionsBySlotQuestion(
+  submissions: AnswerSubmission[],
+): AnswerSubmission[] {
+  const deduped = new Map<string, AnswerSubmission>();
+  for (const sub of submissions) {
+    if (!sub?.classId || !sub?.lessonId || !sub?.questionId) continue;
+    const clsKey = normalizeClassKeyForDedupe(sub.classId);
+    const slotKey = getTabletSlotKey(sub.tabletNumber, sub.groupId);
+    const key = `${clsKey}::${slotKey}::${sub.lessonId}::${sub.questionId}`;
+    const prev = deduped.get(key);
+    if (!prev) {
+      deduped.set(key, sub);
+      continue;
+    }
+    const prevIsLive = isOfficialLiveCreditSubmission(prev);
+    const nextIsLive = isOfficialLiveCreditSubmission(sub);
+    const prevMs = Date.parse(prev.submittedAt || '') || 0;
+    const nextMs = Date.parse(sub.submittedAt || '') || 0;
+
+    if (prev.id === sub.id) {
+      // Same submission updated (e.g. teacher manual grade override or newer live run) -> keep latest
+      if (nextMs >= prevMs) {
+        deduped.set(key, sub);
+      }
+    } else if (nextIsLive && !prevIsLive) {
+      // Live Presentation ALWAYS refreshes/overrides an earlier Self-Paced score!
+      deduped.set(key, sub);
+    } else if (prevIsLive && !nextIsLive) {
+      // Self-Paced inherits the Live Presentation score and never overwrites it
+      continue;
+    } else if (prevIsLive && nextIsLive) {
+      // Newer Live Presentation run (`Phiên mới`) wins
+      if (nextMs >= prevMs) {
+        deduped.set(key, sub);
+      }
+    } else {
+      // Two Self-Paced attempts on same tablet + question -> preserve official 1st attempt (earliest submittedAt)
+      if (nextMs > 0 && (prevMs === 0 || nextMs < prevMs)) {
+        deduped.set(key, sub);
+      }
+    }
+  }
+  return Array.from(deduped.values());
+}
+
 export function buildLeaderboard(
   classId: string,
   submissions: AnswerSubmission[],
   lang: Language = 'vi',
   lessonId?: string,
 ): LeaderboardEntry[] {
-  const classSubs = submissions.filter(
-    (s) => isSameClassId(s.classId, classId) && (!lessonId || s.lessonId === lessonId),
+  const classSubs = dedupeOfficialSubmissionsBySlotQuestion(
+    submissions.filter(
+      (s) => isSameClassId(s.classId, classId) && (!lessonId || s.lessonId === lessonId),
+    ),
   );
-  // Deduplicate by (tabletSlot, lessonId, questionId) so renaming team on same tablet can never double-count points
-  const deduped = new Map<string, AnswerSubmission>();
-  for (const sub of classSubs) {
-    const slotKey = getTabletSlotKey(sub.tabletNumber, sub.groupId);
-    const key = `${slotKey}::${sub.lessonId}::${sub.questionId}`;
-    const prev = deduped.get(key);
-    if (!prev) {
-      deduped.set(key, sub);
-    } else if (prev.id === sub.id) {
-      // Same submission updated (e.g. teacher manual grade override) -> keep latest
-      deduped.set(key, sub);
-    } else {
-      // Different submissions on same tablet + question -> preserve the official 1st attempt (earliest submittedAt)
-      const prevMs = Date.parse(prev.submittedAt || '') || 0;
-      const nextMs = Date.parse(sub.submittedAt || '') || 0;
-      if (nextMs > 0 && (prevMs === 0 || nextMs < prevMs)) {
-        deduped.set(key, sub);
-      }
-    }
-  }
   const bySlot = new Map<string, AnswerSubmission[]>();
 
-  for (const sub of deduped.values()) {
+  for (const sub of classSubs) {
     const slotKey = getTabletSlotKey(sub.tabletNumber, sub.groupId);
     const list = bySlot.get(slotKey) ?? [];
     list.push(sub);
@@ -1600,9 +1653,11 @@ export function buildCompetencyMatrix(
   submissions: AnswerSubmission[],
   classId?: string,
 ): CompetencyCoverageStat[] {
-  const filteredSubs = classId
-    ? submissions.filter((s) => isSameClassId(s.classId, classId))
-    : submissions;
+  const filteredSubs = dedupeOfficialSubmissionsBySlotQuestion(
+    classId
+      ? submissions.filter((s) => isSameClassId(s.classId, classId))
+      : submissions,
+  );
 
   return COMPETENCIES_24.map((comp) => {
     const questionCount = lessons.reduce(
@@ -1655,8 +1710,10 @@ export function buildDomainChampions(
   lang: Language = 'vi',
   lessonId?: string,
 ): DomainHonorAward[] {
-  const classSubs = submissions.filter(
-    (s) => isSameClassId(s.classId, classId) && (!lessonId || s.lessonId === lessonId),
+  const classSubs = dedupeOfficialSubmissionsBySlotQuestion(
+    submissions.filter(
+      (s) => isSameClassId(s.classId, classId) && (!lessonId || s.lessonId === lessonId),
+    ),
   );
   const awards: DomainHonorAward[] = [];
 

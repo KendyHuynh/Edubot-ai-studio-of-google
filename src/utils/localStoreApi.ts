@@ -8,6 +8,7 @@ import {
   buildLeaderboard,
   calculatePoints,
   clampElapsedMs,
+  dedupeOfficialSubmissionsBySlotQuestion,
   evaluateAnswerMatch,
   formatGroupId,
   getTabletSlotKey,
@@ -388,8 +389,21 @@ export function applyPublicSubmissionsToLocalStore(
   const clean = incoming.filter((s) => Boolean(s?.id && s?.classId && s?.lessonId && s?.questionId) && !isDemoSeedArtifactId(s.id));
   const store = loadLocalStore(storage);
   if (clean.length === 0) return store.submissions;
-  const merged = mergeLatestSubmissions(store.submissions, clean);
-  if (merged.length !== store.submissions.length || clean.some((c) => !store.submissions.some((e) => e.id === c.id && e.totalPoints === c.totalPoints))) {
+  const merged = dedupeOfficialSubmissionsBySlotQuestion(
+    mergeLatestSubmissions(store.submissions, clean),
+  );
+  if (
+    merged.length !== store.submissions.length ||
+    clean.some(
+      (c) =>
+        !store.submissions.some(
+          (e) =>
+            e.id === c.id &&
+            e.totalPoints === c.totalPoints &&
+            e.submittedAt === c.submittedAt,
+        ),
+    )
+  ) {
     store.submissions = merged;
     store.activityLogs = mergeSubmissionActivityLogs(store.activityLogs, store.submissions);
     saveLocalStore(store, storage);
@@ -781,32 +795,41 @@ function gradeOneLocally(
       [cleanLiveSessionId]: [...prevList, liveSubmission],
     };
 
-    // Smart Self-Paced sync: if this tablet has NOT done this question in Self-Paced yet,
-    // automatically credit it once into official store.submissions so students NEVER have to redo it after Live Presentation!
-    // If they ALREADY did it in Self-Paced earlier, keep their original 1st-attempt score untouched (no duplicate points!).
-    let officialSubmission: AnswerSubmission | undefined;
-    if (!existingOfficial) {
-      officialSubmission = {
-        ...baseFields,
-        id: buildOfficialLiveCreditId(item.classId, item.tabletNumber, lesson.id, question.id),
-      };
-      store.submissions.push(officialSubmission);
-      const isPartial = evaluation.matchTier === 'fuzzy_partial';
-      store.activityLogs.unshift({
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        classId: officialSubmission.classId,
-        groupId: officialSubmission.groupId,
-        action: isCorrect
-          ? isPartial
-            ? 'Trình chiếu trực tiếp · Gần đúng'
-            : 'Trình chiếu trực tiếp · Đúng'
-          : 'Trình chiếu trực tiếp · Chưa đúng',
-        detail: `Năng lực ${comp.id} (${comp.nameVi}) · ${(officialSubmission.elapsedMs / 1000).toFixed(1)}s`,
-        competencyId: officialSubmission.competencyId,
-        pointsDelta: officialSubmission.totalPoints,
-        timestamp: officialSubmission.submittedAt,
-      });
-    }
+    // One-way priority sync (Live refreshes official; Self-Paced inherits Live!):
+    // - During Live Presentation (including `Phiên mới`), students get a completely fresh score
+    //   and are NEVER locked by an earlier Self-Paced attempt — we replace any prior official
+    //   submission for this `(classId, tabletSlot, lessonId, questionId)` with the new Live score!
+    // - When students switch to Self-Paced afterwards, Self-Paced automatically picks up this
+    //   Live score and lets them continue seamlessly from the remaining unanswered questions!
+    const officialSubmission: AnswerSubmission = {
+      ...baseFields,
+      id: buildOfficialLiveCreditId(item.classId, item.tabletNumber, lesson.id, question.id),
+    };
+    store.submissions = store.submissions.filter(
+      (s) =>
+        !(
+          isSameClassId(s.classId, item.classId) &&
+          getTabletSlotKey(s.tabletNumber, s.groupId) === targetSlot &&
+          s.lessonId === lesson.id &&
+          s.questionId === question.id
+        ),
+    );
+    store.submissions.push(officialSubmission);
+    const isPartial = evaluation.matchTier === 'fuzzy_partial';
+    store.activityLogs.unshift({
+      id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      classId: officialSubmission.classId,
+      groupId: officialSubmission.groupId,
+      action: isCorrect
+        ? isPartial
+          ? 'Trình chiếu trực tiếp · Gần đúng'
+          : 'Trình chiếu trực tiếp · Đúng'
+        : 'Trình chiếu trực tiếp · Chưa đúng',
+      detail: `Năng lực ${comp.id} (${comp.nameVi}) · ${(officialSubmission.elapsedMs / 1000).toFixed(1)}s`,
+      competencyId: officialSubmission.competencyId,
+      pointsDelta: officialSubmission.totalPoints,
+      timestamp: officialSubmission.submittedAt,
+    });
 
     return {
       status: 'ok',
@@ -1200,7 +1223,8 @@ export async function handleLocalApi(
       { answeredQuestionIds: string[]; correctCount: number; totalPoints: number }
     > = {};
     if (classId && targetProgressSlot) {
-      for (const sub of store.submissions) {
+      const canonicalSubs = dedupeOfficialSubmissionsBySlotQuestion(store.submissions);
+      for (const sub of canonicalSubs) {
         if (
           isSameClassId(sub.classId, classId) &&
           getTabletSlotKey(sub.tabletNumber, sub.groupId) === targetProgressSlot

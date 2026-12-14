@@ -45,6 +45,7 @@ import {
   buildLeaderboard,
   calculatePoints,
   clampElapsedMs,
+  dedupeOfficialSubmissionsBySlotQuestion,
   evaluateAnswerMatch,
   formatGroupId,
   getTabletSlotKey,
@@ -52,6 +53,7 @@ import {
 } from './src/shared/scoring';
 import { recoverMissingCorrectAnswers } from './src/utils/answerRecovery';
 import { mergeLessonsPreservingCustom } from './src/utils/aiLessonVault';
+import { buildOfficialLiveCreditId } from './src/utils/livePointsCommit';
 import {
   buildLiveSessionSubmissionId,
   filterSubmissionsForLiveSession,
@@ -728,7 +730,8 @@ async function startServer() {
       { answeredQuestionIds: string[]; correctCount: number; totalPoints: number }
     > = {};
     if (classId && targetProgressSlot) {
-      for (const sub of store.submissions) {
+      const canonicalSubs = dedupeOfficialSubmissionsBySlotQuestion(store.submissions);
+      for (const sub of canonicalSubs) {
         if (
           isSameClassId(sub.classId, classId) &&
           getTabletSlotKey(sub.tabletNumber, sub.groupId) === targetProgressSlot
@@ -1753,29 +1756,35 @@ async function startServer() {
         [cleanLiveSessionId]: [...prevList, liveSubmission],
       };
 
-      let officialSubmission: AnswerSubmission | undefined;
-      if (!existingOfficial) {
-        officialSubmission = {
-          ...baseFields,
-          id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        };
-        store.submissions.push(officialSubmission);
-        const isPartial = evaluation.matchTier === 'fuzzy_partial';
-        store.activityLogs.unshift({
-          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          classId: officialSubmission.classId,
-          groupId: officialSubmission.groupId,
-          action: isCorrect
-            ? isPartial
-              ? 'Trình chiếu trực tiếp · Gần đúng'
-              : 'Trình chiếu trực tiếp · Đúng'
-            : 'Trình chiếu trực tiếp · Chưa đúng',
-          detail: `Năng lực ${comp.id} (${comp.nameVi}) · ${(officialSubmission.elapsedMs / 1000).toFixed(1)}s`,
-          competencyId: officialSubmission.competencyId,
-          pointsDelta: officialSubmission.totalPoints,
-          timestamp: officialSubmission.submittedAt,
-        });
-      }
+      const officialSubmission: AnswerSubmission = {
+        ...baseFields,
+        id: buildOfficialLiveCreditId(item.classId, item.tabletNumber, lesson.id, question.id),
+      };
+      store.submissions = store.submissions.filter(
+        (s) =>
+          !(
+            isSameClassId(s.classId, item.classId) &&
+            getTabletSlotKey(s.tabletNumber, s.groupId) === targetSlot &&
+            s.lessonId === lesson.id &&
+            s.questionId === question.id
+          ),
+      );
+      store.submissions.push(officialSubmission);
+      const isPartial = evaluation.matchTier === 'fuzzy_partial';
+      store.activityLogs.unshift({
+        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        classId: officialSubmission.classId,
+        groupId: officialSubmission.groupId,
+        action: isCorrect
+          ? isPartial
+            ? 'Trình chiếu trực tiếp · Gần đúng'
+            : 'Trình chiếu trực tiếp · Đúng'
+          : 'Trình chiếu trực tiếp · Chưa đúng',
+        detail: `Năng lực ${comp.id} (${comp.nameVi}) · ${(officialSubmission.elapsedMs / 1000).toFixed(1)}s`,
+        competencyId: officialSubmission.competencyId,
+        pointsDelta: officialSubmission.totalPoints,
+        timestamp: officialSubmission.submittedAt,
+      });
 
       saveStore(store);
       return {

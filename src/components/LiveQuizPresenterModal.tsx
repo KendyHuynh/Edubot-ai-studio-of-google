@@ -864,11 +864,12 @@ export function LiveQuizPresenterModal({
   }, [durationSec, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
   const handleStartFreshSession = useCallback(async () => {
-    // Commit any new unanswered-question points from the current run BEFORE starting fresh!
-    await commitLivePointsToOfficialAndWallets();
     const freshId = `live-${Date.now()}`;
     const nowIso = new Date().toISOString();
     clearLivePresenterRecovery();
+    mergedSubmissionsRef.current = [];
+    stateRef.current.sessionId = freshId;
+    stateRef.current.extraTimeSec = 0;
     setCommittedGiftNote(null);
     setSessionId(freshId);
     setLiveCloudSubs([]);
@@ -891,7 +892,7 @@ export function LiveQuizPresenterModal({
       });
     }
     void onRefreshData();
-  }, [commitLivePointsToOfficialAndWallets, durationSec, onRefreshData, pushLiveState, selectedClassId]);
+  }, [durationSec, onRefreshData, pushLiveState, selectedClassId]);
 
   const handleClosePresenter = useCallback(async () => {
     clearLivePresenterRecovery();
@@ -1080,8 +1081,8 @@ export function LiveQuizPresenterModal({
                 if (
                   window.confirm(
                     lang === 'vi'
-                      ? 'Bắt đầu phiên trình chiếu mới từ Câu 1 và làm mới Bảng xếp hạng trực tiếp? (Điểm đã lưu ở Tự chủ không bị mất)'
-                      : 'Start a brand-new live session from Q1 with a fresh live leaderboard?',
+                      ? 'Bắt đầu phiên trình chiếu mới từ Câu 1? Tất cả 10 nhóm sẽ được làm mới điểm hoàn toàn (không bị khóa bởi phần Tự chủ học tập hay phiên cũ), và phần Tự chủ sẽ tự động lấy điểm mới từ phiên trình chiếu này!'
+                      : 'Start a brand-new live session from Q1? All 10 teams get fresh scores (never locked by Self-Paced), and Self-Paced will inherit these new live scores!',
                   )
                 ) {
                   void handleStartFreshSession();
@@ -1313,8 +1314,8 @@ export function LiveQuizPresenterModal({
               <div className="bg-emerald-500/15 border border-emerald-400/30 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
                 <p className="text-xs sm:text-sm text-emerald-100 leading-relaxed">
                   {lang === 'vi'
-                    ? `Lưu điểm đổi quà vĩnh viễn: Điểm của các nhóm trong Trình chiếu trực tiếp được tự động lưu vĩnh viễn vào Bảng Vinh Danh & Ví điểm đổi quà (Avatar 3D) cho mọi câu chưa từng làm. Khi trình chiếu lại (Phiên mới), bảng xếp hạng tích lại từ đầu và tiếp tục cộng điểm cho các câu trước đó nhóm chưa từng làm!`
-                    : `Permanent Gift-Wallet Credit: Live presentation scores are permanently saved to the Honor Board & Avatar 3D Gift Wallet for every unanswered question. Re-presenting starts a fresh live board while still crediting any questions not yet completed earlier!`}
+                    ? `Làm mới điểm trên Trình chiếu · Tự chủ nối tiếp mượt mà: Khi Trình chiếu (hoặc bấm Phiên mới), tất cả 10 nhóm được làm mới điểm hoàn toàn — KHÔNG bị khóa bởi điểm Tự chủ học tập cũ. Sau khi kết thúc hoặc dừng Trình chiếu, phần Tự chủ học tập sẽ tự động lấy điểm các câu đã làm trên Trình chiếu (lưu vĩnh viễn vào Ví đổi quà Avatar 3D) để các em chỉ cần làm tiếp các câu còn lại!`
+                    : `Fresh Live Scoring · Seamless Self-Paced Continuation: During Live Presentation (and New Session), all 10 teams get completely fresh scores never locked by Self-Paced. Afterwards, Self-Paced automatically inherits every question done in Live Presentation so students continue only the remaining questions!`}
                 </p>
                 {existingClassLessonSubs.length > 0 && (
                   <button

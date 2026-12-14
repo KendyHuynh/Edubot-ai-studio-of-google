@@ -61,37 +61,50 @@ describe('livePointsCommit', () => {
     assert.equal(secondPass.length, 0);
   });
 
-  it('on re-presentation, skips already-completed questions and credits ONLY never-before-done questions to reward wallet', () => {
+  it('on Live Presentation or re-presentation, refreshes earlier Self-Paced scores without locking and deduplicates cleanly in reward wallet', () => {
     const existingOfficial = [
       makeSub({
         id: 'sub-old-t01-q1',
         tabletNumber: 1,
         questionId: 'q1',
         totalPoints: 120,
+        submittedAt: '2026-12-10T05:00:00.000Z',
       }),
     ];
 
-    // Teacher re-presents the same lesson: Tablet 01 replays Q1 (150đ) AND answers Q2 (145đ, never done before!)
+    // Teacher presents the lesson live: Tablet 01 refreshes Q1 (120đ -> 150đ) AND answers Q2 (145đ)
     const replayLiveSubs = [
-      makeSub({ id: 'live-s2-t01-q1', tabletNumber: 1, questionId: 'q1', totalPoints: 150 }),
-      makeSub({ id: 'live-s2-t01-q2', tabletNumber: 1, questionId: 'q2', totalPoints: 145 }),
+      makeSub({
+        id: 'live-s2-t01-q1',
+        tabletNumber: 1,
+        questionId: 'q1',
+        totalPoints: 150,
+        submittedAt: '2026-12-10T06:00:00.000Z',
+      }),
+      makeSub({
+        id: 'live-s2-t01-q2',
+        tabletNumber: 1,
+        questionId: 'q2',
+        totalPoints: 145,
+        submittedAt: '2026-12-10T06:01:00.000Z',
+      }),
     ];
 
-    const newlyCredited = selectMissingOfficialSubmissionsFromLive(
+    const refreshed = selectMissingOfficialSubmissionsFromLive(
       replayLiveSubs,
       existingOfficial,
       'LOP-7C',
       'les-72',
     );
 
-    // Q1 is NOT duplicated; Q2 (never done before) IS permanently credited!
-    assert.equal(newlyCredited.length, 1);
-    assert.equal(newlyCredited[0].questionId, 'q2');
-    assert.equal(newlyCredited[0].totalPoints, 145);
+    // BOTH Q1 (refreshed from old Self-Paced 120đ -> 150đ) and Q2 (145đ) are committed as official live credits!
+    assert.equal(refreshed.length, 2);
+    assert.equal(refreshed.find((r) => r.questionId === 'q1')?.totalPoints, 150);
+    assert.equal(refreshed.find((r) => r.questionId === 'q2')?.totalPoints, 145);
 
-    const allOfficial = [...existingOfficial, ...newlyCredited];
+    const allOfficial = [...existingOfficial, ...refreshed];
     const walletTotals = syncClassroomGroupWalletsFromSubmissions(allOfficial, null);
-    // 120 (original Q1) + 145 (newly completed Q2) = 265đ permanently stored for Avatar 3D gifts!
-    assert.equal(walletTotals['LOP-7C::T01'], 265);
+    // Live Q1 (150đ, superseding old Self-Paced 120đ without double-counting!) + Q2 (145đ) = 295đ!
+    assert.equal(walletTotals['LOP-7C::T01'], 295);
   });
 });

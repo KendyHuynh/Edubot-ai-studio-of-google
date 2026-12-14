@@ -28,6 +28,7 @@ import {
   buildDomainChampions,
   buildLeaderboard,
   CompetencyCoverageStat,
+  dedupeOfficialSubmissionsBySlotQuestion,
   DomainHonorAward,
   getTabletSlotKey,
   isSameClassId,
@@ -244,8 +245,9 @@ export default function App() {
       setCompetencyMatrix(buildCompetencyMatrix(currentLessons, allSubs, targetClass || undefined));
       if (portal === 'student' && session?.classId && session?.tabletNumber) {
         const mySlot = getTabletSlotKey(session.tabletNumber, session.groupId);
+        const canonicalSubs = dedupeOfficialSubmissionsBySlotQuestion(allSubs);
         const nextProg: Record<string, GroupLessonProgress> = {};
-        for (const sub of allSubs) {
+        for (const sub of canonicalSubs) {
           if (
             isSameClassId(sub.classId, session.classId) &&
             getTabletSlotKey(sub.tabletNumber, sub.groupId) === mySlot
@@ -1241,26 +1243,26 @@ export default function App() {
                       activeClassIdRef.current,
                       lessonsRef.current,
                     );
+                  } else {
+                    setGroupProgress((prev) => {
+                      const entry = prev[sub.lessonId] ?? {
+                        answeredQuestionIds: [],
+                        correctCount: 0,
+                        totalPoints: 0,
+                      };
+                      if (entry.answeredQuestionIds.includes(sub.questionId)) {
+                        return prev;
+                      }
+                      return {
+                        ...prev,
+                        [sub.lessonId]: {
+                          answeredQuestionIds: [...entry.answeredQuestionIds, sub.questionId],
+                          correctCount: entry.correctCount + (sub.isCorrect ? 1 : 0),
+                          totalPoints: entry.totalPoints + sub.totalPoints,
+                        },
+                      };
+                    });
                   }
-                  const progressSub = permanentSub ?? sub;
-                  setGroupProgress((prev) => {
-                    const entry = prev[progressSub.lessonId] ?? {
-                      answeredQuestionIds: [],
-                      correctCount: 0,
-                      totalPoints: 0,
-                    };
-                    if (entry.answeredQuestionIds.includes(progressSub.questionId)) {
-                      return prev;
-                    }
-                    return {
-                      ...prev,
-                      [progressSub.lessonId]: {
-                        answeredQuestionIds: [...entry.answeredQuestionIds, progressSub.questionId],
-                        correctCount: entry.correctCount + (progressSub.isCorrect ? 1 : 0),
-                        totalPoints: entry.totalPoints + progressSub.totalPoints,
-                      },
-                    };
-                  });
                   // On static hosting, state + localStore + wallet are ALREADY updated above (and onSnapshot streams
                   // remote answers for 1 read/answer) — NEVER fire fetchBootstrap(true) (300 reads per answer click!)
                   if (!isStaticHostingEnvironment()) {

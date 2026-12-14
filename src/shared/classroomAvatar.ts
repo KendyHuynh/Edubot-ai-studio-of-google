@@ -7,6 +7,7 @@ import {
   normalizeAvatar3DConfig,
 } from './avatar3dCatalog';
 import { AnswerSubmission } from './types';
+import { dedupeOfficialSubmissionsBySlotQuestion } from './scoring';
 
 export interface ClassroomAvatarStorageLike {
   getItem: (key: string) => string | null;
@@ -288,21 +289,14 @@ export function loadClassroomGroupWallet(
 export function computeAllClassroomGroupPoints(
   submissions: AnswerSubmission[],
 ): Record<string, number> {
-  const bestByQuestion = new Map<string, { groupKey: string; points: number }>();
-  for (const sub of submissions) {
+  const canonical = dedupeOfficialSubmissionsBySlotQuestion(submissions);
+  const totals: Record<string, number> = {};
+  for (const sub of canonical) {
     if (!sub?.classId || !sub?.lessonId || !sub?.questionId) continue;
     const tabNum = extractTabletNumberFromGroupId(sub.groupId, sub.tabletNumber);
     const groupKey = getClassroomGroupAvatarKey(sub.classId, tabNum);
-    const qKey = `${groupKey}::${sub.lessonId}::${sub.questionId}`;
     const pts = Math.max(0, Math.round(Number(sub.totalPoints) || 0));
-    const prev = bestByQuestion.get(qKey);
-    if (!prev || pts > prev.points) {
-      bestByQuestion.set(qKey, { groupKey, points: pts });
-    }
-  }
-  const totals: Record<string, number> = {};
-  for (const entry of bestByQuestion.values()) {
-    totals[entry.groupKey] = (totals[entry.groupKey] ?? 0) + entry.points;
+    totals[groupKey] = (totals[groupKey] ?? 0) + pts;
   }
   return totals;
 }

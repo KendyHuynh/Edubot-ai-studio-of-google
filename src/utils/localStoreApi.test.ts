@@ -2907,7 +2907,7 @@ test('Live Presentation is never locked by prior Self-Paced answers AND auto-cre
         0,
       );
 
-      // 3) Tablet 01 (who ALREADY did Q1 in Self-Paced!) answers Q1 on Live Presentation -> MUST SUCCEED (NOT LOCKED!)
+      // 3) Tablet 01 (who ALREADY did Q1 in Self-Paced!) answers Q1 on Live Presentation -> MUST SUCCEED & COMPLETELY REFRESH SCORE!
       const t1Live = await handleLocalApi(
         '/api/quiz/submit',
         {
@@ -2930,14 +2930,15 @@ test('Live Presentation is never locked by prior Self-Paced answers AND auto-cre
       const t1LiveData = t1Live.data as {
         alreadySubmitted: boolean;
         submission: { id: string; isCorrect: boolean };
-        officialSubmission: unknown;
+        officialSubmission: { id: string; totalPoints: number } | null;
         leaderboard: Array<{ tabletNumber: number; Score: number }>;
       };
       assert.equal(t1LiveData.alreadySubmitted, false);
       assert.ok(t1LiveData.submission.id.startsWith('live--live-session-99--'));
-      assert.equal(t1LiveData.officialSubmission, null);
-      // Tablet 01's official Self-Paced score on main leaderboard remains 150 (NOT overwritten to 0 and NOT double-counted!)
-      assert.equal(t1LiveData.leaderboard.find((r) => r.tabletNumber === 1)?.Score, 150);
+      assert.ok(t1LiveData.officialSubmission);
+      assert.ok(t1LiveData.officialSubmission.id.startsWith('sub-live-'));
+      // Tablet 01's score is completely refreshed by Live Presentation (NOT locked to earlier Self-Paced 150đ!)
+      assert.equal(t1LiveData.leaderboard.find((r) => r.tabletNumber === 1)?.Score, 0);
 
       // Tablet 01 trying to answer Q1 a 2nd time in the SAME Live Presentation IS locked
       const t1LiveDup = await handleLocalApi(
@@ -2959,6 +2960,35 @@ test('Live Presentation is never locked by prior Self-Paced answers AND auto-cre
         storage,
       );
       assert.equal((t1LiveDup.data as { alreadySubmitted: boolean }).alreadySubmitted, true);
+
+      // 3b) When Teacher clicks `Phiên mới` (`live-session-100`), Tablet 01 can redo Q1 again and get fresh 150đ!
+      const t1FreshSession = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'TEST-AI',
+            tabletNumber: 1,
+            groupName: 'Sao Xanh',
+            lessonId: 'lesson-9-2',
+            questionId: 'q1',
+            userAnswer: 'Thư mục theo chủ đề',
+            elapsedMs: 2500,
+            lang: 'vi',
+            liveSessionId: 'live-session-100',
+          }),
+        },
+        storage,
+      );
+      assert.equal(t1FreshSession.ok, true);
+      const t1FreshData = t1FreshSession.data as {
+        alreadySubmitted: boolean;
+        officialSubmission: { id: string; totalPoints: number } | null;
+        leaderboard: Array<{ tabletNumber: number; Score: number }>;
+      };
+      assert.equal(t1FreshData.alreadySubmitted, false);
+      assert.equal(t1FreshData.officialSubmission?.totalPoints, 150);
+      assert.equal(t1FreshData.leaderboard.find((r) => r.tabletNumber === 1)?.Score, 150);
 
       // 4) Tablet 02 (who has NOT done Self-Paced yet!) answers Q1 on Live Presentation
       const t2Live = await handleLocalApi(
@@ -2988,7 +3018,9 @@ test('Live Presentation is never locked by prior Self-Paced answers AND auto-cre
       assert.ok(t2LiveData.officialSubmission);
       assert.equal(t2LiveData.officialSubmission?.totalPoints, 150);
 
-      // 5) When Live Presentation ends and Tablet 02 returns to Self-Paced, Q1 is ALREADY in groupProgress!
+      // 5) When Live Presentation ends and Tablet 02 returns to Self-Paced:
+      //    - Q1 is ALREADY in groupProgress with the exact Live score (150đ) and locked from redoing in Self-Paced
+      //    - Tablet 02 can seamlessly continue with Q2 in Self-Paced!
       const t2Boot = await handleLocalApi(
         '/api/bootstrap?classId=TEST-AI&lang=vi&role=student&tabletNumber=2&groupId=M%C3%A1y-02%20%C2%B7%20Tia%20Ch%E1%BB%9Bp',
         { method: 'GET' },
@@ -3001,7 +3033,26 @@ test('Live Presentation is never locked by prior Self-Paced answers AND auto-cre
       assert.deepEqual(t2BootData.groupProgress['lesson-9-2']?.answeredQuestionIds, ['q1']);
       assert.equal(t2BootData.groupProgress['lesson-9-2']?.totalPoints, 150);
 
-      // Live session endpoint returns ONLY the 2 live-session submissions (Tablet 01 & Tablet 02)
+      const t2SelfQ1Retry = await handleLocalApi(
+        '/api/quiz/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classId: 'TEST-AI',
+            tabletNumber: 2,
+            groupName: 'Tia Chớp',
+            lessonId: 'lesson-9-2',
+            questionId: 'q1',
+            userAnswer: 'Để lộn xộn',
+            elapsedMs: 5000,
+            lang: 'vi',
+          }),
+        },
+        storage,
+      );
+      assert.equal((t2SelfQ1Retry.data as { alreadySubmitted: boolean }).alreadySubmitted, true);
+
+      // Live session endpoint returns ONLY the 2 live-session submissions for `live-session-99` (Tablet 01 & Tablet 02)
       const liveStateAfter = await handleLocalApi(
         '/api/live-session?classId=TEST-AI',
         { method: 'GET' },
