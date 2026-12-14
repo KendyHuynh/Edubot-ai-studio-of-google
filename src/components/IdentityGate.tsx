@@ -626,36 +626,13 @@ export function IdentityGate({
             )}
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {onEnterTenGroupArena && !preferTenGroupArena && (
-                <button
-                  type="button"
-                  onClick={handleQuickEnterArena10}
-                  className={`inline-flex items-center gap-2 px-5 font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-300 rounded-xl transition-colors cursor-pointer ${
-                    uiMode === 'kid' ? 'py-3.5 text-base' : 'py-2.5 text-sm'
-                  }`}
-                >
-                  <Radio className="w-4 h-4 text-teal-600" />
-                  <span>
-                    {lang === 'vi' ? 'Vào 10 Nhóm · Chơi & Học' : 'Enter 10-Group Arena'}
-                  </span>
-                </button>
-              )}
-
               <button
                 type="submit"
-                className={`inline-flex items-center gap-2 px-6 font-semibold text-white rounded-xl transition-colors cursor-pointer ${
-                  preferTenGroupArena
-                    ? 'bg-teal-600 hover:bg-teal-700'
-                    : 'bg-sky-600 hover:bg-sky-700'
-                } ${uiMode === 'kid' ? 'py-3.5 text-base' : 'py-2.5 text-sm'}`}
+                className={`inline-flex items-center gap-2 px-6 font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-xl transition-colors cursor-pointer ${
+                  uiMode === 'kid' ? 'py-3.5 text-base' : 'py-2.5 text-sm'
+                }`}
               >
-                <span>
-                  {preferTenGroupArena
-                    ? lang === 'vi'
-                      ? 'Vào Đấu Trường 10 Nhóm'
-                      : 'Join 10-Group Arena'
-                    : copy.startMissionBtn}
-                </span>
+                <span>{copy.startMissionBtn}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>

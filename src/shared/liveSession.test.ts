@@ -243,3 +243,43 @@ test('encodeLiveSessionForPublicDoc & decodeLiveSessionFromPublicDoc preserve -1
   }
 });
 
+test('encodeLiveSessionForPublicDoc & decodeLiveSessionFromPublicDoc preserve compact Top-10 standingsSummary for zero-read student leaderboards', () => {
+  const standingsSummary = Array.from({ length: 12 }, (_, idx) => ({
+    groupId: `May-${String(idx + 1).padStart(2, '0')} · Nhóm ${idx + 1}`,
+    groupName: `Nhóm ${idx + 1}`,
+    tabletNumber: idx + 1,
+    rank: idx + 1,
+    totalScore: 500 - idx * 30,
+    correctCount: 5 - Math.floor(idx / 3),
+    answeredCount: 5,
+    lastQuestionPoints: idx % 2 === 0 ? 120 : 0,
+    lastQuestionCorrect: idx % 2 === 0,
+    rankDelta: idx === 0 ? 2 : idx === 1 ? -1 : 0,
+  }));
+
+  const encoded = encodeLiveSessionForPublicDoc({
+    sessionId: 'live-standings-test',
+    classId: 'LOP-9-5',
+    lessonId: 'lesson-live-1',
+    lessonTitle: 'Bài test BXH nhúng',
+    hostName: 'GV',
+    workspaceId: 'default',
+    phase: 'leaderboard',
+    currentQuestionIndex: 4,
+    totalQuestions: 10,
+    questionDurationSec: 30,
+    questionStartedAt: '2026-12-07T08:00:00.000Z',
+    active: true,
+    updatedAt: '2026-12-07T08:05:00.000Z',
+    standingsSummary,
+  });
+
+  const decoded = decodeLiveSessionFromPublicDoc({ classes: [encoded] });
+  assert.ok(decoded);
+  assert.ok(Array.isArray(decoded.standingsSummary));
+  assert.equal(decoded.standingsSummary.length, 10);
+  assert.deepEqual(decoded.standingsSummary[0], standingsSummary[0]);
+  assert.deepEqual(decoded.standingsSummary[9], standingsSummary[9]);
+});
+
+

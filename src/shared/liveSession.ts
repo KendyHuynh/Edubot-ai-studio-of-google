@@ -103,6 +103,30 @@ function normClass(raw: string | undefined | null): string {
     .replace(/^-+|-+$/g, '');
 }
 
+function sanitizeStandingsSummary(
+  raw: unknown,
+): LiveQuizSession['standingsSummary'] {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const cleaned = raw
+    .slice(0, 10)
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => ({
+      rank: Math.max(1, Math.min(10, Math.round(Number(item.rank) || idx + 1))),
+      tabletNumber: Math.max(1, Math.min(10, Math.round(Number(item.tabletNumber) || 1))),
+      groupId: String(item.groupId || '').slice(0, 100),
+      groupName: String(item.groupName || '').slice(0, 80),
+      totalScore: Math.max(0, Math.round(Number(item.totalScore) || 0)),
+      correctCount: Math.max(0, Math.round(Number(item.correctCount) || 0)),
+      answeredCount: Math.max(0, Math.round(Number(item.answeredCount) || 0)),
+      lastQuestionPoints: Math.max(0, Math.round(Number(item.lastQuestionPoints) || 0)),
+      lastQuestionCorrect:
+        typeof item.lastQuestionCorrect === 'boolean' ? item.lastQuestionCorrect : null,
+      rankDelta: Math.round(Number(item.rankDelta) || 0),
+    }))
+    .filter((row) => row.groupId.length > 0);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 /**
  * Encodes a LiveQuizSession into the 1-item `classes` map array stored inside
  * `/publicWorkspaces/LIVE-{classId}`, matching existing firestore.rules `isValidPublicWorkspace` 100%.
@@ -110,6 +134,7 @@ function normClass(raw: string | undefined | null): string {
 export function encodeLiveSessionForPublicDoc(
   session: LiveQuizSession,
 ): Record<string, unknown> {
+  const standingsSummary = sanitizeStandingsSummary(session.standingsSummary);
   return {
     id: String(session.sessionId || `live-${Date.now()}`).slice(0, 80),
     sessionId: String(session.sessionId || `live-${Date.now()}`).slice(0, 80),
@@ -128,6 +153,7 @@ export function encodeLiveSessionForPublicDoc(
     questionStartedAt: String(session.questionStartedAt || new Date().toISOString()).slice(0, 64),
     active: Boolean(session.active),
     updatedAt: String(session.updatedAt || new Date().toISOString()).slice(0, 64),
+    ...(standingsSummary ? { standingsSummary } : {}),
   };
 }
 
@@ -145,6 +171,7 @@ export function decodeLiveSessionFromPublicDoc(
   }
   const rawPhase = String(entry.phase || 'lobby') as LiveQuizPhase;
   const phase: LiveQuizPhase = LIVE_PHASES.has(rawPhase) ? rawPhase : 'lobby';
+  const standingsSummary = sanitizeStandingsSummary(entry.standingsSummary);
   return {
     sessionId: String(entry.sessionId),
     classId: normClass(String(entry.classId)),
@@ -162,6 +189,7 @@ export function decodeLiveSessionFromPublicDoc(
     questionStartedAt: String(entry.questionStartedAt || new Date().toISOString()),
     active: Boolean(entry.active),
     updatedAt: String(entry.updatedAt || rawDoc.updatedAt || new Date().toISOString()),
+    ...(standingsSummary ? { standingsSummary } : {}),
   };
 }
 

@@ -1712,7 +1712,7 @@ export async function fetchAllLearnersFromFirestore(): Promise<{
     const [profilesSnap, awardsSnap, attemptsSnap] = await Promise.all([
       getDocs(collection(db, 'learnerProfiles')),
       getDocs(collection(db, 'teacherAwards')),
-      getDocs(collection(db, 'assessmentAttempts')).catch(() => null),
+      getDocs(query(collection(db, 'assessmentAttempts'), limit(100))).catch(() => null),
     ]);
 
     const learners: LearnerProfile[] = profilesSnap.docs.map((row) =>

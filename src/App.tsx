@@ -21,7 +21,6 @@ import { ActiveTab, TopNav } from './components/TopNav';
 import { getCopy } from './shared/i18n';
 import {
   filterSubmissionsForLiveSession,
-  getLiveSessionDocId,
   isLiveSessionScopedSubmission,
 } from './shared/liveSession';
 import {
@@ -154,7 +153,7 @@ export default function App() {
     if (entryParams.portal === 'teacher') return 'teacher';
     if (entryParams.experienceMode === 'home') return 'self_assess';
     if (entryParams.autostart && entryParams.classId) {
-      return entryParams.tenGroupArenaMode ? 'arena10' : 'play';
+      return 'play';
     }
     return 'identity';
   });
@@ -289,9 +288,11 @@ export default function App() {
             ? `&groupId=${encodeURIComponent(session.groupId)}&tabletNumber=${encodeURIComponent(String(session.tabletNumber))}`
             : '';
         const refreshQuery = forceRefresh ? '&refresh=1' : '';
+        const skipCloudSubsQuery =
+          portal === 'student' && activeTab !== 'honor' ? '&skipCloudSubs=1' : '';
         const url = `/api/bootstrap?classId=${encodeURIComponent(
           activeClassId,
-        )}&lang=${lang}&role=${roleParam}${wsQuery}${lessonQuery}${groupQuery}${refreshQuery}`;
+        )}&lang=${lang}&role=${roleParam}${wsQuery}${lessonQuery}${groupQuery}${refreshQuery}${skipCloudSubsQuery}`;
         const res = await apiRequestJson<BootstrapResponse>(url, {}, lang);
         // Ignore stale/out-of-order responses so an older classId fetch NEVER wipes out the selected class's lessons!
         if (reqId !== bootstrapSeqRef.current) return;
@@ -413,11 +414,11 @@ export default function App() {
   const recomputeScoreViewsFromSubsRef = useRef(recomputeScoreViewsFromSubs);
   recomputeScoreViewsFromSubsRef.current = recomputeScoreViewsFromSubs;
 
-  // Play-activated real-time zero-login Wi-Fi submission sync across ALL 10 student tablets AND Teacher Studio!
-  // Students do NOT read submissions on the idle IdentityGate login screen — reading begins ONLY after joining a class!
+  // Ultra-low-read Firestore architecture:
+  // Teacher Studio subscribes to live class submissions; student tablets ONLY subscribe when explicitly opening Honor Board!
   const shouldReadClassSubmissions =
     !isOfflineEffective &&
-    (portal !== 'student' || Boolean(session?.classId));
+    (portal !== 'student' || activeTab === 'honor');
 
   useEffect(() => {
     if (!shouldReadClassSubmissions) return;
@@ -584,7 +585,12 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [fetchBootstrap]);
 
-  // Real-time zero-login listener for Teacher-Paced Live Classroom Session (Kahoot/Quizizz mode)
+  const liveSessionActiveRef = useRef<boolean>(false);
+  liveSessionActiveRef.current = Boolean(liveSession?.active);
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  activeTabRef.current = activeTab;
+
+  // Real-time zero-login listener for Teacher-Paced Live Classroom Session (Unified 10-Group Projector mode)
   useEffect(() => {
     if (portal !== 'student' || !session?.classId) {
       setLiveSession(null);
@@ -598,6 +604,7 @@ export default function App() {
     let cancelled = false;
     const targetClassId = session.classId;
     let cloudHasConfirmedActive = false;
+    let cloudStreamAlive = false;
     const LIVE_SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 
     const isFreshActiveSession = (s?: LiveQuizSession | null): boolean => {
@@ -624,12 +631,13 @@ export default function App() {
       });
     };
 
-    // Authoritative push from Cloud Firestore `onSnapshot`
+    // Authoritative push from Cloud Firestore `onSnapshot` (1 read per phase change — zero redundant polling!)
     const applyCloudSnapshot = (
       incoming: LiveQuizSession | null,
       embeddedLesson?: Lesson | null,
     ) => {
       if (cancelled) return;
+      cloudStreamAlive = true;
       mergeEmbeddedLesson(embeddedLesson);
       if (incoming && isFreshActiveSession(incoming)) {
         cloudHasConfirmedActive = true;
@@ -681,11 +689,12 @@ export default function App() {
       }
     };
 
-    // 1) Instant push from Cloud Firestore (zero login!)
+    // 1) Instant push from Cloud Firestore (zero login, 1 read per phase transition!)
     const unsubCloud = subscribeLiveQuizSession(targetClassId, applyCloudSnapshot);
 
-    // 2) Lightweight 1-read HTTPS REST fallback (`sessionOnly=1` on static hosting = only 1 Firestore read/tick!):
-    // 5s during Mon/Tue/Fri 13:00-17:00 VN teaching hours, 15s off-peak — prevents school Wi-Fi WebChannel stalls!
+    // 2) Ultra-low-read 1-doc HTTPS REST fallback (`sessionOnly=1`):
+    // Only fires if `onSnapshot` WebChannel has NOT delivered (e.g. restrictive school firewall).
+    // When `cloudStreamAlive` is true, 0 redundant REST reads are consumed!
     const staticHost = isStaticHostingEnvironment();
     const pollLive = async (opts: { localOnly?: boolean; sessionOnly?: boolean } = {}) => {
       try {
@@ -716,14 +725,23 @@ export default function App() {
         // Non-fatal
       }
     };
-    void pollLive({ sessionOnly: staticHost });
+    // One initial local-only check on static hosting (0 Firestore reads) or REST check on LAN server
+    void pollLive({ localOnly: staticHost, sessionOnly: staticHost });
     let pollTimer: number | null = null;
     const scheduleNextPoll = () => {
       if (cancelled) return;
-      const delayMs = getClassroomRestPollIntervalMs('live_student_session') ?? 15_000;
+      const baseMs = Math.max(15_000, getClassroomRestPollIntervalMs('live_student_session') ?? 15_000);
+      const delayMs = liveSessionActiveRef.current ? baseMs : 30_000;
       pollTimer = window.setTimeout(() => {
         if (cancelled) return;
-        if (typeof document === 'undefined' || !document.hidden) {
+        const pageVisible = typeof document === 'undefined' || !document.hidden;
+        // Skip cloud REST polling completely when Firestore WebChannel `onSnapshot` is alive,
+        // or when student is not on the Play screen and no live session is active!
+        const shouldFallbackPoll =
+          pageVisible &&
+          (!staticHost || !cloudStreamAlive) &&
+          (liveSessionActiveRef.current || activeTabRef.current === 'play');
+        if (shouldFallbackPoll) {
           void pollLive({ sessionOnly: staticHost });
         }
         scheduleNextPoll();
@@ -743,31 +761,14 @@ export default function App() {
     };
   }, [isOfflineEffective, lang, portal, session?.classId]);
 
-  // Real-time submissions stream strictly scoped to THIS Live Presentation sessionId
+  // Keep local student `liveSubmissions` scoped to the current sessionId (0 Firestore reads —
+  // Teacher embeds compact Top-10 `standingsSummary` directly inside `LIVE-{CLASS}`!)
   useEffect(() => {
-    if (portal !== 'student' || !session?.classId || !liveSession?.active || isOfflineEffective) {
+    if (portal !== 'student' || !liveSession?.active) {
       return;
     }
-    const activeSessionId = liveSession.sessionId;
-    setLiveSubmissions((prev) => filterSubmissionsForLiveSession(prev, activeSessionId));
-    const wsSources = [getLiveSessionDocId(session.classId)];
-    const unsub = subscribeLivePublicSubmissions(wsSources, (rows) => {
-      const relevant = filterSubmissionsForLiveSession(rows, activeSessionId).filter(
-        (s) => s.lessonId === liveSession.lessonId,
-      );
-      if (relevant.length > 0) {
-        setLiveSubmissions((prev) => mergeLatestSubmissions(prev, relevant));
-      }
-    });
-    return () => unsub();
-  }, [
-    isOfflineEffective,
-    liveSession?.active,
-    liveSession?.lessonId,
-    liveSession?.sessionId,
-    portal,
-    session?.classId,
-  ]);
+    setLiveSubmissions((prev) => filterSubmissionsForLiveSession(prev, liveSession.sessionId));
+  }, [liveSession?.active, liveSession?.sessionId, portal]);
 
   // Whenever Live Presentation ends or is dismissed, immediately refresh groupProgress from local store (0 Firestore reads!)
   useEffect(() => {
@@ -811,7 +812,7 @@ export default function App() {
     setHonorInitialMode('classroom');
     setSelectedLessonId(null);
     setClassroomFocusMode(true);
-    setActiveTab('arena10');
+    setActiveTab('play');
   };
 
   const handleClearSession = () => {

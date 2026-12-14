@@ -2349,25 +2349,13 @@ export function TeacherStudio({
                     <button
                       type="button"
                       onClick={() => setPresentingLesson(lesson)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer"
                     >
                       <Radio className="w-3.5 h-3.5" />
                       <span>
                         {lang === 'vi'
-                          ? 'Trình chiếu trực tiếp (Kahoot)'
-                          : 'Live Present (Kahoot)'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setArena10Lesson(lesson)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-xs cursor-pointer"
-                    >
-                      <Users className="w-3.5 h-3.5" />
-                      <span>
-                        {lang === 'vi'
-                          ? 'Đấu trường 10 Nhóm'
-                          : '10-Group Arena'}
+                          ? 'Trình chiếu 10 Nhóm (Trực tiếp)'
+                          : 'Live 10-Group Present'}
                       </span>
                     </button>
                     <button
@@ -2958,18 +2946,14 @@ export function TeacherStudio({
                       <button
                         type="button"
                         onClick={() => setPresentingLesson(lesson)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer"
                       >
                         <Radio className="w-3.5 h-3.5" />
-                        <span>{lang === 'vi' ? 'Trình chiếu trực tiếp' : 'Live Present'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setArena10Lesson(lesson)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-xs cursor-pointer"
-                      >
-                        <Users className="w-3.5 h-3.5" />
-                        <span>{lang === 'vi' ? 'Đấu trường 10 Nhóm' : '10-Group Arena'}</span>
+                        <span>
+                          {lang === 'vi'
+                            ? 'Trình chiếu 10 Nhóm (Trực tiếp)'
+                            : 'Live 10-Group Present'}
+                        </span>
                       </button>
                       <button
                         type="button"

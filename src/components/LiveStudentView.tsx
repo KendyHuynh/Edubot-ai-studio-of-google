@@ -279,18 +279,34 @@ export function LiveStudentView({
     return localResultsByQ[currentQuestion.id] ?? null;
   }, [currentQuestion, localResultsByQ, myCurrentCloudSub]);
 
-  const standings = useMemo(
-    () =>
-      buildLiveCumulativeStandings(
-        lesson,
-        sessionLiveSubs,
-        session.classId,
-        liveSession.phase === 'finished'
-          ? Math.max(0, (lesson?.questions.length ?? 1) - 1)
-          : liveSession.currentQuestionIndex,
-      ),
-    [lesson, liveSession.currentQuestionIndex, liveSession.phase, session.classId, sessionLiveSubs],
-  );
+  const standings = useMemo(() => {
+    const computed = buildLiveCumulativeStandings(
+      lesson,
+      sessionLiveSubs,
+      session.classId,
+      liveSession.phase === 'finished'
+        ? Math.max(0, (lesson?.questions.length ?? 1) - 1)
+        : liveSession.currentQuestionIndex,
+    );
+    const embedded = liveSession.standingsSummary;
+    if (Array.isArray(embedded) && embedded.length > 0) {
+      // Teacher embeds the authoritative Top-10 standings directly in LIVE-{CLASS} (0 extra reads for 10 tablets!)
+      return embedded.map((row) => ({
+        ...row,
+        accuracyPercent:
+          row.answeredCount > 0 ? Math.round((row.correctCount / row.answeredCount) * 100) : 0,
+        avgElapsedMs: 0,
+      }));
+    }
+    return computed;
+  }, [
+    lesson,
+    liveSession.currentQuestionIndex,
+    liveSession.phase,
+    liveSession.standingsSummary,
+    session.classId,
+    sessionLiveSubs,
+  ]);
 
   const myStanding = useMemo(
     () =>
@@ -304,13 +320,28 @@ export function LiveStudentView({
     if (liveSession.phase !== 'question' || liveSession.currentQuestionIndex <= 0) {
       return [];
     }
+    if (Array.isArray(liveSession.standingsSummary) && liveSession.standingsSummary.length > 0) {
+      return liveSession.standingsSummary.map((row) => ({
+        ...row,
+        accuracyPercent:
+          row.answeredCount > 0 ? Math.round((row.correctCount / row.answeredCount) * 100) : 0,
+        avgElapsedMs: 0,
+      }));
+    }
     return buildLiveCumulativeStandings(
       lesson,
       sessionLiveSubs,
       session.classId,
       liveSession.currentQuestionIndex - 1,
     );
-  }, [lesson, liveSession.currentQuestionIndex, liveSession.phase, session.classId, sessionLiveSubs]);
+  }, [
+    lesson,
+    liveSession.currentQuestionIndex,
+    liveSession.phase,
+    liveSession.standingsSummary,
+    session.classId,
+    sessionLiveSubs,
+  ]);
 
   const activeStandings =
     liveSession.phase === 'question' ? priorQuestionStandings : standings;

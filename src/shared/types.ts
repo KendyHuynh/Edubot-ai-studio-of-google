@@ -357,6 +357,19 @@ export type LiveQuizPhase =
   | 'leaderboard'
   | 'finished';
 
+export interface LiveStandingSummary {
+  rank: number;
+  tabletNumber: number;
+  groupId: string;
+  groupName: string;
+  totalScore: number;
+  correctCount: number;
+  answeredCount: number;
+  lastQuestionPoints: number;
+  lastQuestionCorrect: boolean | null;
+  rankDelta: number;
+}
+
 export interface LiveQuizSession {
   sessionId: string;
   classId: string;
@@ -371,6 +384,8 @@ export interface LiveQuizSession {
   questionStartedAt: string; // ISO timestamp for synchronized countdown
   active: boolean;
   updatedAt: string;
+  /** Compact Top-10 standings published by Teacher on reveal/leaderboard/finished so all 10 student tablets show exact rank & score with 0 extra Firestore reads! */
+  standingsSummary?: LiveStandingSummary[];
 }
 
 

@@ -400,12 +400,14 @@ export function applyPublicSubmissionsToLocalStore(
 async function hydrateLocalFromPublicWorkspace(
   workspaceCode: string,
   storage: StorageLike,
-  options: { replaceContent: boolean; forceRefresh?: boolean } = { replaceContent: true },
+  options: { replaceContent: boolean; forceRefresh?: boolean; skipSubmissions?: boolean } = {
+    replaceContent: true,
+  },
 ): Promise<string | null> {
   if (isFirestoreQuotaCooldownActive()) {
     return activePublicWorkspaceId;
   }
-  const cacheKey = `${workspaceCode.trim() || '__default__'}::${options.replaceContent ? 'full' : 'subs'}`;
+  const cacheKey = `${workspaceCode.trim() || '__default__'}::${options.replaceContent ? 'full' : 'subs'}${options.skipSubmissions ? '::nosubs' : ''}`;
   const lastFetched = hydratedWorkspaceCache.get(cacheKey) ?? 0;
   // 10-minute TTL prevents repeated 300-doc REST scans while onSnapshot delivers instant updates
   if (!options.forceRefresh && Date.now() - lastFetched < 600_000) {
@@ -515,17 +517,19 @@ async function hydrateLocalFromPublicWorkspace(
       }
     }
 
-    // Fetch live student submissions from primary workspace(s) without firing a 14-channel SDK read storm.
-    const primarySubSources = Array.from(
-      new Set(
-        resolvedWsId === DEFAULT_PUBLIC_WORKSPACE_ID
-          ? [DEFAULT_PUBLIC_WORKSPACE_ID]
-          : [resolvedWsId, DEFAULT_PUBLIC_WORKSPACE_ID],
-      ),
-    );
+    // Fetch live student submissions ONLY when needed (skipped for student non-honor requests to save 300 reads/tablet!)
+    const primarySubSources = options.skipSubmissions
+      ? []
+      : Array.from(
+          new Set(
+            resolvedWsId === DEFAULT_PUBLIC_WORKSPACE_ID
+              ? [DEFAULT_PUBLIC_WORKSPACE_ID]
+              : [resolvedWsId, DEFAULT_PUBLIC_WORKSPACE_ID],
+          ),
+        );
     const cloudSubs: AnswerSubmission[] = [];
-    let allPrimaryQueriesOk = primarySubSources.length > 0;
-    if (!isFirestoreQuotaCooldownActive()) {
+    let allPrimaryQueriesOk = !options.skipSubmissions && primarySubSources.length > 0;
+    if (!options.skipSubmissions && !isFirestoreQuotaCooldownActive()) {
       for (const wsId of primarySubSources) {
         if (isFirestoreQuotaCooldownActive()) {
           allPrimaryQueriesOk = false;
@@ -544,7 +548,12 @@ async function hydrateLocalFromPublicWorkspace(
       allPrimaryQueriesOk = false;
     }
 
-    if (typeof window !== 'undefined' && !allPrimaryQueriesOk && !isFirestoreQuotaCooldownActive()) {
+    if (
+      !options.skipSubmissions &&
+      typeof window !== 'undefined' &&
+      !allPrimaryQueriesOk &&
+      !isFirestoreQuotaCooldownActive()
+    ) {
       // Browser Firebase Web SDK fallback ONLY when REST actually failed (not when a fresh class simply has 0 rows!)
       try {
         const { fetchPublicSubmissionsViaSdk } = await import('./firestoreSync');
@@ -1122,17 +1131,19 @@ export async function handleLocalApi(
   if (pathname === '/api/bootstrap' && method === 'GET') {
     const ws = parsedUrl.searchParams.get('ws') || '';
     const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
+    const skipCloudSubs = parsedUrl.searchParams.get('skipCloudSubs') === '1';
     const preStore = loadLocalStore(storage);
     const includeAnswers =
       parsedUrl.searchParams.get('role') === 'teacher' && Boolean(getLocalAuth(preStore));
 
     const storeIsOnlyDemoSeed = isDefaultSeedClassesOnly(preStore.classes);
     // Student / unauthenticated requests ALWAYS hydrate authoritative teacher classes, lessons,
-    // notifications & live submissions from Firestore (no Google/Firebase login required!).
+    // notifications (and submissions ONLY when needed — skipped on non-honor student loads to save 300 reads/tablet!).
     // Authenticated teacher requests also hydrate when the local store only holds starter demo classes (5A/5B/6A).
     const resolvedWsId = await hydrateLocalFromPublicWorkspace(ws, storage, {
       replaceContent: !includeAnswers || storeIsOnlyDemoSeed,
       forceRefresh: forceRefresh || storeIsOnlyDemoSeed,
+      skipSubmissions: skipCloudSubs && !includeAnswers,
     });
 
     const store = loadLocalStore(storage);

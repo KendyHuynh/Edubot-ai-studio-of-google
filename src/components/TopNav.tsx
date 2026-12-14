@@ -37,10 +37,6 @@ export function TopNav({
   const studentNavItems: Array<{ id: ActiveTab; label: string }> = [
     { id: 'identity', label: copy.navIdentity },
     { id: 'play', label: copy.navPlay },
-    {
-      id: 'arena10',
-      label: lang === 'vi' ? '10 Nhóm · Chơi & Học' : '10-Group Arena',
-    },
     ...(showSelfAssessTab
       ? [
           {

@@ -19,12 +19,14 @@ import {
   RefreshCw,
   RotateCcw,
   SkipForward,
+  Tablet,
   Trophy,
   Users,
   Volume2,
   VolumeX,
   WifiOff,
   X,
+  XCircle,
 } from 'lucide-react';
 import { getCompetencyById } from '../shared/competencies';
 import {
@@ -259,6 +261,21 @@ export function LiveQuizPresenterModal({
     [lesson, mergedSubmissions, questionIndex, selectedClassId],
   );
 
+  // Known group names per tablet slot (1..10) from live + historical class submissions so the 10-tablet monitor shows team names immediately
+  const knownGroupNameByTablet = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const sub of [...submissions, ...mergedSubmissions]) {
+      if (!sub?.classId || normalizeClassCode(sub.classId) !== normalizeClassCode(selectedClassId)) {
+        continue;
+      }
+      const tNum = extractTabletNumberFromGroupId(sub.groupId, sub.tabletNumber);
+      if (tNum >= 1 && tNum <= 10 && sub.groupName?.trim()) {
+        map.set(tNum, sub.groupName.trim());
+      }
+    }
+    return map;
+  }, [mergedSubmissions, selectedClassId, submissions]);
+
   const pushLiveState = useCallback(
     async (next: {
       classId: string;
@@ -272,6 +289,40 @@ export function LiveQuizPresenterModal({
     }) => {
       if (!next.classId) return;
       const effectiveSessionId = next.overrideSessionId || sessionId;
+      // Embed compact Top-10 standings directly inside LIVE-{CLASS} so all 10 student tablets
+      // display their live rank & score with ZERO extra Firestore submission reads!
+      let standingsSummary: LiveQuizSession['standingsSummary'];
+      if (next.phase !== 'lobby' && mergedSubmissionsRef.current.length > 0) {
+        const upToIdx =
+          next.phase === 'question'
+            ? next.currentQuestionIndex - 1
+            : next.phase === 'finished'
+              ? Math.max(0, lesson.questions.length - 1)
+              : next.currentQuestionIndex;
+        if (upToIdx >= 0) {
+          const rows = buildLiveCumulativeStandings(
+            lesson,
+            mergedSubmissionsRef.current,
+            next.classId,
+            upToIdx,
+          );
+          if (rows.length > 0) {
+            standingsSummary = rows.slice(0, 10).map((r) => ({
+              rank: r.rank,
+              tabletNumber: r.tabletNumber,
+              groupId: r.groupId,
+              groupName: r.groupName,
+              totalScore: r.totalScore,
+              correctCount: r.correctCount,
+              answeredCount: r.answeredCount,
+              lastQuestionPoints: r.lastQuestionPoints,
+              lastQuestionCorrect: r.lastQuestionCorrect,
+              rankDelta: r.rankDelta,
+            }));
+          }
+        }
+      }
+
       const payload: LiveQuizSession = {
         sessionId: effectiveSessionId,
         classId: normalizeClassCode(next.classId),
@@ -286,6 +337,7 @@ export function LiveQuizPresenterModal({
         questionStartedAt: next.questionStartedAt,
         active: next.active,
         updatedAt: new Date().toISOString(),
+        ...(standingsSummary ? { standingsSummary } : {}),
       };
 
       // Push to Local/Express API AND Cloud Firestore IN PARALLEL so student tablets get instant updates (no waiting on static API fallback!)
@@ -964,7 +1016,7 @@ export function LiveQuizPresenterModal({
         <div className="flex items-center gap-3 min-w-0">
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-600 text-white text-xs font-bold tracking-wide shrink-0">
             <Radio className="w-3.5 h-3.5 animate-pulse" />
-            <span>{lang === 'vi' ? 'TRÌNH CHIẾU TRỰC TIẾP' : 'LIVE QUIZ'}</span>
+            <span>{lang === 'vi' ? 'TRÌNH CHIẾU 10 NHÓM' : 'LIVE 10-GROUP QUIZ'}</span>
           </span>
           {selectedClassId && (
             <span className="px-2.5 py-1 rounded-lg bg-sky-500/20 border border-sky-400/30 text-sky-200 text-xs font-bold font-mono shrink-0">
@@ -1310,386 +1362,533 @@ export function LiveQuizPresenterModal({
           </div>
         )}
 
-        {/* PHASE 2 & 3: QUESTION + REVEAL */}
+        {/* PHASE 2 & 3: QUESTION + REVEAL (UNIFIED 10-GROUP WIDESCREEN PROJECTOR LAYOUT) */}
         {(phase === 'question' || phase === 'reveal') && currentQuestion && (
-          <div className="max-w-6xl w-full mx-auto my-auto space-y-5">
-            {/* Timer & Live Submission Counter Strip */}
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
-              <div className="sm:col-span-8 bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
-                <div className="flex items-center justify-between gap-2 text-xs font-bold">
-                  <span className="text-sky-300">
-                    {currentComp ? `NL ${currentComp.id} · ${currentComp.nameVi}` : `Câu ${questionIndex + 1}`}
-                  </span>
-                  <span
-                    className={`tabular-nums text-base font-black ${
-                      phase === 'reveal'
-                        ? 'text-emerald-400'
-                        : remainingSec <= 5
-                          ? 'text-rose-400 animate-pulse'
-                          : remainingSec <= 10
-                            ? 'text-amber-400'
-                            : 'text-white'
-                    }`}
-                  >
-                    {phase === 'reveal'
-                      ? lang === 'vi'
-                        ? 'ĐÃ CHỐT ĐÁP ÁN'
-                        : 'ANSWER REVEALED'
-                      : (
-                        <>
-                          {remainingSec}s
-                          {extraTimeSec !== 0 && (
-                            <span
-                              className={`ml-1.5 text-xs font-bold ${
-                                extraTimeSec > 0 ? 'text-sky-300' : 'text-amber-300'
-                              }`}
-                            >
-                              {lang === 'vi'
-                                ? `(${extraTimeSec > 0 ? '+' : ''}${extraTimeSec}s câu này)`
-                                : `(${extraTimeSec > 0 ? '+' : ''}${extraTimeSec}s this Q)`}
-                            </span>
-                          )}
-                        </>
-                      )}
-                  </span>
+          <div className="max-w-[1440px] w-full mx-auto my-auto grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+            {/* LEFT 8 COLS: TIMER + HIGH-CONTRAST QUESTION CARD + CONTROLS */}
+            <div className="xl:col-span-8 space-y-4 min-w-0">
+              {/* Timer & Live Submission Counter Strip */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5 items-center">
+                <div className="sm:col-span-8 bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs font-bold">
+                    <span className="text-sky-300 truncate">
+                      {currentComp ? `NL ${currentComp.id} · ${currentComp.nameVi}` : `Câu ${questionIndex + 1}`}
+                    </span>
+                    <span
+                      className={`tabular-nums text-lg font-black shrink-0 ${
+                        phase === 'reveal'
+                          ? 'text-emerald-400'
+                          : remainingSec <= 5
+                            ? 'text-rose-400 animate-pulse'
+                            : remainingSec <= 10
+                              ? 'text-amber-400'
+                              : 'text-white'
+                      }`}
+                    >
+                      {phase === 'reveal'
+                        ? lang === 'vi'
+                          ? 'ĐÃ CHỐT ĐÁP ÁN'
+                          : 'ANSWER REVEALED'
+                        : (
+                          <>
+                            {remainingSec}s
+                            {extraTimeSec !== 0 && (
+                              <span
+                                className={`ml-1.5 text-xs font-bold ${
+                                  extraTimeSec > 0 ? 'text-sky-300' : 'text-amber-300'
+                                }`}
+                              >
+                                {lang === 'vi'
+                                  ? `(${extraTimeSec > 0 ? '+' : ''}${extraTimeSec}s câu này)`
+                                  : `(${extraTimeSec > 0 ? '+' : ''}${extraTimeSec}s this Q)`}
+                              </span>
+                            )}
+                          </>
+                        )}
+                    </span>
+                  </div>
+                  <div className="h-3 w-full bg-slate-800 rounded-full overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 rounded-full ${
+                        phase === 'reveal'
+                          ? 'bg-emerald-500'
+                          : remainingSec <= 5
+                            ? 'bg-rose-500'
+                            : remainingSec <= 10
+                              ? 'bg-amber-400'
+                              : 'bg-sky-500'
+                      }`}
+                      style={{ width: phase === 'reveal' ? '100%' : `${timerPercent}%` }}
+                    />
+                  </div>
                 </div>
-                <div className="h-3 w-full bg-slate-800 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-300 rounded-full ${
-                      phase === 'reveal'
-                        ? 'bg-emerald-500'
-                        : remainingSec <= 5
-                          ? 'bg-rose-500'
-                          : remainingSec <= 10
-                            ? 'bg-amber-400'
-                            : 'bg-sky-500'
-                    }`}
-                    style={{ width: phase === 'reveal' ? '100%' : `${timerPercent}%` }}
-                  />
+
+                <div className="sm:col-span-4 bg-slate-900 border border-slate-800 rounded-2xl p-4 flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      {lang === 'vi' ? 'Nhóm đã trả lời' : 'Teams Answered'}
+                    </p>
+                    <p className="text-2xl sm:text-3xl font-black text-white tabular-nums">
+                      {questionStats.totalAnswered}
+                      <span className="text-sm font-semibold text-slate-400 ml-1">/ 10</span>
+                    </p>
+                  </div>
+                  {phase === 'reveal' ? (
+                    <div className="text-right">
+                      <p className="text-[11px] font-semibold text-emerald-300">
+                        {lang === 'vi' ? 'Trả lời đúng' : 'Correct'}
+                      </p>
+                      <p className="text-xl font-black text-emerald-400 tabular-nums">
+                        {questionStats.correctCount}/{questionStats.totalAnswered} ({questionStats.accuracyPercent}%)
+                      </p>
+                    </div>
+                  ) : (
+                    <Users className="w-8 h-8 text-sky-400 shrink-0" />
+                  )}
                 </div>
               </div>
 
-              <div className="sm:col-span-4 bg-slate-900 border border-slate-800 rounded-2xl p-4 flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    {lang === 'vi' ? 'Nhóm đã trả lời' : 'Teams Answered'}
-                  </p>
-                  <p className="text-2xl sm:text-3xl font-black text-white tabular-nums">
-                    {questionStats.totalAnswered}
-                    <span className="text-sm font-semibold text-slate-400 ml-1">
-                      {lang === 'vi' ? 'nhóm' : 'teams'}
-                    </span>
-                  </p>
+              {/* Question Card (High contrast white card for projector legibility) */}
+              <div className="bg-white text-slate-900 rounded-3xl p-5 sm:p-7 shadow-xl space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="px-3 py-1 rounded-full bg-sky-100 text-sky-800 text-xs font-extrabold">
+                    {lang === 'vi'
+                      ? `CÂU ${questionIndex + 1} / ${lesson.questions.length}`
+                      : `QUESTION ${questionIndex + 1} / ${lesson.questions.length}`}
+                  </span>
+                  <span className="text-xs font-semibold text-slate-500">
+                    {currentQuestion.type === 'multiple_choice'
+                      ? 'Trắc nghiệm 1 đáp án'
+                      : currentQuestion.type === 'true_false'
+                        ? 'Đúng / Sai'
+                        : currentQuestion.type === 'true_false_multi'
+                          ? 'Nhiều mệnh đề Đúng / Sai'
+                          : currentQuestion.type === 'fill_blank'
+                            ? 'Điền từ khóa'
+                            : 'Tình huống ngắn'}
+                  </span>
                 </div>
-                {phase === 'reveal' ? (
-                  <div className="text-right">
-                    <p className="text-[11px] font-semibold text-emerald-300">
-                      {lang === 'vi' ? 'Trả lời đúng' : 'Correct'}
-                    </p>
-                    <p className="text-xl font-black text-emerald-400 tabular-nums">
-                      {questionStats.correctCount}/{questionStats.totalAnswered} ({questionStats.accuracyPercent}%)
-                    </p>
+
+                <h3 className="text-xl sm:text-2xl lg:text-3xl font-extrabold text-slate-900 leading-snug">
+                  {currentQuestion.questionText}
+                </h3>
+
+                {/* Answer Grid for multiple_choice & true_false */}
+                {(currentQuestion.type === 'multiple_choice' ||
+                  currentQuestion.type === 'true_false') && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                    {(currentQuestion.type === 'true_false'
+                      ? currentQuestion.options && currentQuestion.options.length >= 2
+                        ? currentQuestion.options
+                        : ['Đúng', 'Sai']
+                      : currentQuestion.options ?? []
+                    ).map((opt, idx) => {
+                      const style = OPTION_STYLES[idx % OPTION_STYLES.length];
+                      const stat = questionStats.optionStats[idx];
+                      const isCorrectOpt = Boolean(stat?.isCorrectOption);
+                      const dimmed = phase === 'reveal' && !isCorrectOpt;
+
+                      return (
+                        <div
+                          key={`${idx}-${opt}`}
+                          className={`relative rounded-2xl p-4 sm:p-5 transition-all ${
+                            phase === 'reveal' && isCorrectOpt
+                              ? 'bg-emerald-600 text-white ring-4 ring-emerald-300 shadow-lg scale-[1.01]'
+                              : dimmed
+                                ? 'bg-slate-100 text-slate-400 border border-slate-200 opacity-70'
+                                : `${style.bg} text-white shadow-md`
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-start gap-3">
+                              <span
+                                className={`w-9 h-9 rounded-xl flex items-center justify-center text-base font-black shrink-0 ${
+                                  dimmed ? 'bg-slate-200 text-slate-500' : 'bg-black/20 text-white'
+                                }`}
+                              >
+                                {style.shape}
+                              </span>
+                              <div className="space-y-0.5">
+                                <span className="text-[11px] font-bold uppercase opacity-80">
+                                  {currentQuestion.type === 'true_false' ? '' : `Đáp án ${style.letter}`}
+                                </span>
+                                <p className="text-base sm:text-lg font-bold leading-snug">{opt}</p>
+                              </div>
+                            </div>
+                            {phase === 'reveal' && isCorrectOpt && (
+                              <CheckCircle2 className="w-6 h-6 text-white shrink-0" />
+                            )}
+                          </div>
+
+                          {phase === 'reveal' && stat && (
+                            <div className="mt-3.5 space-y-1">
+                              <div className="flex items-center justify-between text-xs font-bold">
+                                <span>
+                                  {stat.count} {lang === 'vi' ? 'nhóm chọn' : 'teams'}
+                                </span>
+                                <span className="tabular-nums">{stat.percent}%</span>
+                              </div>
+                              <div className="h-2 w-full rounded-full bg-black/20 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${isCorrectOpt ? 'bg-white' : 'bg-slate-400'}`}
+                                  style={{ width: `${stat.percent}%` }}
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
-                ) : (
-                  <Users className="w-8 h-8 text-sky-400 shrink-0" />
                 )}
+
+                {/* True/False Multi statements */}
+                {currentQuestion.type === 'true_false_multi' && (
+                  <div className="space-y-2.5">
+                    {(currentQuestion.options ?? []).map((stmt, idx) => (
+                      <div
+                        key={idx}
+                        className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex items-center gap-3 text-base font-semibold text-slate-800"
+                      >
+                        <span className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center text-sm font-black shrink-0">
+                          {String.fromCharCode(97 + idx)})
+                        </span>
+                        <span>{stmt}</span>
+                      </div>
+                    ))}
+                    {phase === 'reveal' && currentQuestion.correctAnswer && (
+                      <div className="p-4 rounded-2xl bg-emerald-50 border-2 border-emerald-400 text-emerald-950 font-bold text-base sm:text-lg">
+                        {lang === 'vi' ? 'Đáp án chuẩn: ' : 'Correct Key: '}
+                        <span className="font-mono">{currentQuestion.correctAnswer}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Fill-blank / Short-answer prompt */}
+                {(currentQuestion.type === 'fill_blank' ||
+                  currentQuestion.type === 'short_answer') && (
+                  <div className="space-y-3">
+                    {phase === 'question' ? (
+                      <div className="p-5 rounded-2xl bg-sky-50 border border-sky-200 text-sky-900 text-base sm:text-lg font-semibold">
+                        {lang === 'vi'
+                          ? 'Các nhóm hãy nhập câu trả lời trực tiếp trên máy tính bảng của mình!'
+                          : 'Teams: type and submit your answer on your tablet!'}
+                      </div>
+                    ) : (
+                      <div className="p-5 rounded-2xl bg-emerald-50 border-2 border-emerald-400 space-y-2">
+                        <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-700">
+                          {lang === 'vi' ? 'Đáp án chuẩn' : 'Correct Answer'}
+                        </p>
+                        <p className="text-xl sm:text-2xl font-extrabold text-emerald-950">
+                          {currentQuestion.correctAnswer || '—'}
+                        </p>
+                        {currentQuestion.correctAnswer && (
+                          <ShortAnswerKeyPills
+                            correctPattern={currentQuestion.correctAnswer}
+                            lang={lang}
+                            variant="projector"
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Explanation callout on Reveal */}
+                {phase === 'reveal' && currentQuestion.explanation && (
+                  <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-sky-950 text-sm sm:text-base">
+                    <span className="font-extrabold">
+                      {lang === 'vi' ? 'Giải thích nhanh: ' : 'Explanation: '}
+                    </span>
+                    <span>{currentQuestion.explanation}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Teacher Action Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex items-center gap-2">
+                  {phase === 'question' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleReduceTime}
+                        disabled={remainingSec <= 0 || effectiveDurationSec <= 1}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-xs sm:text-sm font-bold text-amber-200 cursor-pointer"
+                        title={
+                          lang === 'vi'
+                            ? 'Giảm 10 giây cho riêng câu này (không ảnh hưởng các câu sau)'
+                            : 'Subtract 10s for this question only'
+                        }
+                      >
+                        <Minus className="w-4 h-4" />
+                        <span>{lang === 'vi' ? '-10 giây' : '-10s'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleAddExtraTime}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs sm:text-sm font-bold text-sky-200 cursor-pointer"
+                        title={
+                          lang === 'vi'
+                            ? 'Cộng thêm 10 giây cho riêng câu này (không dồn sang các câu sau)'
+                            : 'Add 10s for this question only'
+                        }
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>{lang === 'vi' ? '+10 giây' : '+10s'}</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  {phase === 'question' ? (
+                    <button
+                      type="button"
+                      onClick={handleRevealAnswer}
+                      className="inline-flex items-center gap-2 px-6 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm sm:text-base font-extrabold shadow-lg cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-5 h-5" />
+                      <span>
+                        {lang === 'vi' ? 'Chốt câu & Hiện đáp án' : 'Lock & Reveal Answer'}
+                      </span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          isLastQuestion
+                            ? handleFinishSession()
+                            : handleStartQuestion(questionIndex + 1)
+                        }
+                        className="inline-flex items-center gap-1.5 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs sm:text-sm font-bold cursor-pointer"
+                      >
+                        <SkipForward className="w-4 h-4" />
+                        <span>
+                          {isLastQuestion
+                            ? lang === 'vi'
+                              ? 'Bỏ qua BXH · Vinh danh luôn'
+                              : 'Skip to Podium'
+                            : lang === 'vi'
+                              ? `Sang luôn Câu ${questionIndex + 2}`
+                              : `Skip to Q${questionIndex + 2}`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleShowLeaderboard}
+                        className="inline-flex items-center gap-2 px-6 py-3.5 rounded-2xl bg-sky-500 hover:bg-sky-400 text-white text-sm sm:text-base font-extrabold shadow-lg cursor-pointer"
+                      >
+                        <Trophy className="w-5 h-5" />
+                        <span>
+                          {lang === 'vi'
+                            ? `Xem Bảng Xếp Hạng sau Câu ${questionIndex + 1}`
+                            : `Show Standings After Q${questionIndex + 1}`}
+                        </span>
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
 
-            {/* Question Card (High contrast white card for projector legibility) */}
-            <div className="bg-white text-slate-900 rounded-3xl p-6 sm:p-8 shadow-xl space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="px-3 py-1 rounded-full bg-sky-100 text-sky-800 text-xs font-extrabold">
-                  {lang === 'vi'
-                    ? `CÂU ${questionIndex + 1} / ${lesson.questions.length}`
-                    : `QUESTION ${questionIndex + 1} / ${lesson.questions.length}`}
-                </span>
-                <span className="text-xs font-semibold text-slate-500">
-                  {currentQuestion.type === 'multiple_choice'
-                    ? 'Trắc nghiệm 1 đáp án'
-                    : currentQuestion.type === 'true_false'
-                      ? 'Đúng / Sai'
-                      : currentQuestion.type === 'true_false_multi'
-                        ? 'Nhiều mệnh đề Đúng / Sai'
-                        : currentQuestion.type === 'fill_blank'
-                          ? 'Điền từ khóa'
-                          : 'Tình huống ngắn'}
-                </span>
-              </div>
+            {/* RIGHT 4 COLS: BIG 10-TABLET LIVE MONITOR (MÁY 01–10) + QUICK QUESTION NAVIGATOR */}
+            <aside className="xl:col-span-4 space-y-4 min-w-0">
+              {/* Big 10-Tablet Live Monitor Grid */}
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4 space-y-3 shadow-xl">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Tablet className="w-5 h-5 text-sky-400 shrink-0" />
+                    <h4 className="text-sm sm:text-base font-extrabold text-white truncate">
+                      {lang === 'vi' ? 'Giám sát 10 Máy Tính Bảng' : '10-Tablet Live Monitor'}
+                    </h4>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-xs font-extrabold tabular-nums shrink-0 ${
+                      questionStats.totalAnswered >= 10
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/50'
+                        : 'bg-sky-500/20 text-sky-200 border border-sky-400/40'
+                    }`}
+                  >
+                    {questionStats.totalAnswered}/10 {lang === 'vi' ? 'đã nộp' : 'in'}
+                  </span>
+                </div>
 
-              <h3 className="text-2xl sm:text-3xl lg:text-4xl font-extrabold text-slate-900 leading-snug">
-                {currentQuestion.questionText}
-              </h3>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((tabletNum) => {
+                    const teamAnswer = questionStats.teams.find(
+                      (t) => extractTabletNumberFromGroupId(t.groupId, t.tabletNumber) === tabletNum,
+                    );
+                    const standingRow = standings.find(
+                      (s) => extractTabletNumberFromGroupId(s.groupId, s.tabletNumber) === tabletNum,
+                    );
+                    const teamName =
+                      teamAnswer?.groupName ||
+                      standingRow?.groupName ||
+                      knownGroupNameByTablet.get(tabletNum) ||
+                      '';
+                    const tabletLabel = `MÁY ${String(tabletNum).padStart(2, '0')}`;
+                    const avatarCfg = resolveClassroomGroupAvatar(selectedClassId, tabletNum);
 
-              {/* Answer Grid for multiple_choice & true_false */}
-              {(currentQuestion.type === 'multiple_choice' ||
-                currentQuestion.type === 'true_false') && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {(currentQuestion.type === 'true_false'
-                    ? currentQuestion.options && currentQuestion.options.length >= 2
-                      ? currentQuestion.options
-                      : ['Đúng', 'Sai']
-                    : currentQuestion.options ?? []
-                  ).map((opt, idx) => {
-                    const style = OPTION_STYLES[idx % OPTION_STYLES.length];
-                    const stat = questionStats.optionStats[idx];
-                    const isCorrectOpt = Boolean(stat?.isCorrectOption);
-                    const dimmed = phase === 'reveal' && !isCorrectOpt;
+                    const isMultiKey =
+                      Boolean(teamAnswer) &&
+                      (currentQuestion.type === 'short_answer' ||
+                        currentQuestion.type === 'fill_blank') &&
+                      Boolean(currentQuestion.correctAnswer) &&
+                      hasMultiFactorAndPattern(currentQuestion.correctAnswer ?? '');
+                    const multiGrade =
+                      phase === 'reveal' && teamAnswer && isMultiKey && currentQuestion.correctAnswer
+                        ? gradeShortAnswer(teamAnswer.userAnswer, currentQuestion.correctAnswer, 100)
+                        : null;
+                    const isPartial =
+                      Boolean(teamAnswer) &&
+                      (multiGrade
+                        ? multiGrade.status === 'partial'
+                        : teamAnswer!.isCorrect &&
+                          teamAnswer!.totalPoints > 0 &&
+                          teamAnswer!.totalPoints < 100);
+
+                    const cardStyle =
+                      phase === 'reveal'
+                        ? teamAnswer
+                          ? isPartial
+                            ? 'bg-amber-500/20 border-amber-400/80 ring-1 ring-amber-400/40'
+                            : teamAnswer.isCorrect
+                              ? 'bg-emerald-500/20 border-emerald-400/80 ring-1 ring-emerald-400/40'
+                              : 'bg-rose-500/20 border-rose-400/80 ring-1 ring-rose-400/40'
+                          : 'bg-slate-800/50 border-slate-700/60 opacity-75'
+                        : teamAnswer
+                          ? 'bg-emerald-500/20 border-emerald-400/80 ring-1 ring-emerald-400/40'
+                          : 'bg-slate-800/70 border-slate-700/70';
 
                     return (
                       <div
-                        key={`${idx}-${opt}`}
-                        className={`relative rounded-2xl p-5 transition-all ${
-                          phase === 'reveal' && isCorrectOpt
-                            ? 'bg-emerald-600 text-white ring-4 ring-emerald-300 shadow-lg scale-[1.01]'
-                            : dimmed
-                              ? 'bg-slate-100 text-slate-400 border border-slate-200 opacity-70'
-                              : `${style.bg} text-white shadow-md`
-                        }`}
+                        key={tabletNum}
+                        className={`rounded-2xl border p-2.5 transition-all flex flex-col justify-between gap-2 ${cardStyle}`}
                       >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex items-start gap-3.5">
-                            <span
-                              className={`w-10 h-10 rounded-xl flex items-center justify-center text-lg font-black shrink-0 ${
-                                dimmed ? 'bg-slate-200 text-slate-500' : 'bg-black/20 text-white'
-                              }`}
-                            >
-                              {style.shape}
-                            </span>
-                            <div className="space-y-1">
-                              <span className="text-xs font-bold uppercase opacity-80">
-                                {currentQuestion.type === 'true_false' ? '' : `Đáp án ${style.letter}`}
-                              </span>
-                              <p className="text-lg sm:text-xl font-bold leading-snug">{opt}</p>
-                            </div>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="shrink-0">
+                            <Avatar3DRenderer
+                              config={avatarCfg}
+                              size="sm"
+                            />
                           </div>
-                          {phase === 'reveal' && isCorrectOpt && (
-                            <CheckCircle2 className="w-7 h-7 text-white shrink-0" />
-                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-xs font-black tracking-wide text-white tabular-nums">
+                                {tabletLabel}
+                              </span>
+                              {standingRow && (
+                                <span className="text-[11px] font-extrabold text-amber-300 tabular-nums">
+                                  #{standingRow.rank}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs font-bold text-slate-200 truncate">
+                              {teamName || (lang === 'vi' ? 'Chờ nhóm...' : 'Waiting...')}
+                            </p>
+                          </div>
                         </div>
 
-                        {phase === 'reveal' && stat && (
-                          <div className="mt-4 space-y-1">
-                            <div className="flex items-center justify-between text-xs font-bold">
-                              <span>
-                                {stat.count} {lang === 'vi' ? 'nhóm chọn' : 'teams'}
+                        <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/10">
+                          {phase === 'question' ? (
+                            teamAnswer ? (
+                              <span className="inline-flex items-center gap-1 text-xs font-extrabold text-emerald-300">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>{lang === 'vi' ? 'Đã nộp' : 'Sent'}</span>
                               </span>
-                              <span className="tabular-nums">{stat.percent}%</span>
-                            </div>
-                            <div className="h-2.5 w-full rounded-full bg-black/20 overflow-hidden">
-                              <div
-                                className={`h-full rounded-full ${isCorrectOpt ? 'bg-white' : 'bg-slate-400'}`}
-                                style={{ width: `${stat.percent}%` }}
-                              />
-                            </div>
-                          </div>
-                        )}
+                            ) : (
+                              <span className="text-[11px] font-semibold text-slate-400">
+                                {lang === 'vi' ? 'Đang làm...' : 'Thinking...'}
+                              </span>
+                            )
+                          ) : teamAnswer ? (
+                            <span
+                              className={`inline-flex items-center gap-1 text-sm font-black tabular-nums ${
+                                isPartial
+                                  ? 'text-amber-300'
+                                  : teamAnswer.isCorrect
+                                    ? 'text-emerald-300'
+                                    : 'text-rose-300'
+                              }`}
+                            >
+                              {teamAnswer.isCorrect ? (
+                                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                              ) : (
+                                <XCircle className="w-4 h-4 shrink-0" />
+                              )}
+                              <span>
+                                {multiGrade
+                                  ? `${multiGrade.matchedCount}/${multiGrade.totalCount} · +${teamAnswer.totalPoints}đ`
+                                  : teamAnswer.isCorrect
+                                    ? `+${teamAnswer.totalPoints}đ`
+                                    : '0đ'}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-xs font-bold text-slate-400">
+                              {lang === 'vi' ? 'Chưa nộp' : 'No ans'}
+                            </span>
+                          )}
+
+                          <span className="text-xs font-black text-sky-200 tabular-nums shrink-0">
+                            {standingRow ? `${standingRow.totalScore}đ` : '0đ'}
+                          </span>
+                        </div>
                       </div>
                     );
                   })}
                 </div>
-              )}
+              </div>
 
-              {/* True/False Multi statements */}
-              {currentQuestion.type === 'true_false_multi' && (
-                <div className="space-y-3">
-                  {(currentQuestion.options ?? []).map((stmt, idx) => (
-                    <div
-                      key={idx}
-                      className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex items-center gap-3 text-base sm:text-lg font-semibold text-slate-800"
-                    >
-                      <span className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center text-sm font-black shrink-0">
-                        {String.fromCharCode(97 + idx)})
-                      </span>
-                      <span>{stmt}</span>
-                    </div>
-                  ))}
-                  {phase === 'reveal' && currentQuestion.correctAnswer && (
-                    <div className="p-4 rounded-2xl bg-emerald-50 border-2 border-emerald-400 text-emerald-950 font-bold text-lg">
-                      {lang === 'vi' ? 'Đáp án chuẩn: ' : 'Correct Key: '}
-                      <span className="font-mono">{currentQuestion.correctAnswer}</span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Fill-blank / Short-answer prompt */}
-              {(currentQuestion.type === 'fill_blank' ||
-                currentQuestion.type === 'short_answer') && (
-                <div className="space-y-3">
-                  {phase === 'question' ? (
-                    <div className="p-5 rounded-2xl bg-sky-50 border border-sky-200 text-sky-900 text-base sm:text-lg font-semibold">
-                      {lang === 'vi'
-                        ? 'Các nhóm hãy nhập câu trả lời trực tiếp trên máy tính bảng của mình!'
-                        : 'Teams: type and submit your answer on your tablet!'}
-                    </div>
-                  ) : (
-                    <div className="p-5 rounded-2xl bg-emerald-50 border-2 border-emerald-400 space-y-2">
-                      <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-700">
-                        {lang === 'vi' ? 'Đáp án chuẩn' : 'Correct Answer'}
-                      </p>
-                      <p className="text-xl sm:text-2xl font-extrabold text-emerald-950">
-                        {currentQuestion.correctAnswer || '—'}
-                      </p>
-                      {currentQuestion.correctAnswer && (
-                        <ShortAnswerKeyPills
-                          correctPattern={currentQuestion.correctAnswer}
-                          lang={lang}
-                          variant="projector"
-                        />
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Explanation callout on Reveal */}
-              {phase === 'reveal' && currentQuestion.explanation && (
-                <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-sky-950 text-sm sm:text-base">
-                  <span className="font-extrabold">
-                    {lang === 'vi' ? 'Giải thích nhanh: ' : 'Explanation: '}
+              {/* Quick Question Jump Grid (1..N) */}
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                    {lang === 'vi'
+                      ? `Điều hướng nhanh (${lesson.questions.length} câu)`
+                      : `Quick Question Jump (${lesson.questions.length})`}
+                  </h4>
+                  <span className="text-[11px] font-semibold text-slate-400">
+                    {lang === 'vi' ? 'Bấm số để chiếu' : 'Click to jump'}
                   </span>
-                  <span>{currentQuestion.explanation}</span>
                 </div>
-              )}
-            </div>
-
-            {/* Live teams answered chips */}
-            {questionStats.teams.length > 0 && (
-              <div className="bg-slate-900/90 border border-slate-800 rounded-2xl px-4 py-3 flex flex-wrap items-center gap-2">
-                <span className="text-xs font-bold text-slate-400 mr-1">
-                  {lang === 'vi' ? 'Đã nộp:' : 'Submitted:'}
-                </span>
-                {questionStats.teams.map((t) => {
-                  const isMultiKey =
-                    (currentQuestion.type === 'short_answer' ||
-                      currentQuestion.type === 'fill_blank') &&
-                    Boolean(currentQuestion.correctAnswer) &&
-                    hasMultiFactorAndPattern(currentQuestion.correctAnswer ?? '');
-                  const multiGrade =
-                    phase === 'reveal' && isMultiKey && currentQuestion.correctAnswer
-                      ? gradeShortAnswer(t.userAnswer, currentQuestion.correctAnswer, 100)
-                      : null;
-                  const isPartial =
-                    multiGrade
-                      ? multiGrade.status === 'partial'
-                      : t.isCorrect && t.totalPoints > 0 && t.totalPoints < 100;
-
-                  return (
-                    <span
-                      key={t.groupId}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold tabular-nums ${
-                        phase === 'reveal'
-                          ? isPartial
-                            ? 'bg-amber-500/20 text-amber-200 border border-amber-400/50'
-                            : t.isCorrect
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                              : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                          : 'bg-sky-500/20 text-sky-200 border border-sky-500/30'
-                      }`}
-                    >
-                      <span>{t.groupId}</span>
-                      {phase === 'reveal' && (
-                        <span>
-                          {multiGrade
-                            ? `${multiGrade.matchedCount}/${multiGrade.totalCount} · +${t.totalPoints}đ`
-                            : t.isCorrect
-                              ? `+${t.totalPoints}đ`
-                              : '0đ'}
-                        </span>
-                      )}
-                    </span>
-                  );
-                })}
+                <div className="grid grid-cols-5 sm:grid-cols-8 xl:grid-cols-5 gap-1.5 max-h-40 overflow-y-auto pr-1">
+                  {lesson.questions.map((q, idx) => {
+                    const isCurrent = idx === questionIndex;
+                    const answeredCountForQ = mergedSubmissions.filter(
+                      (s) => s.questionId === q.id && normalizeClassCode(s.classId) === normalizeClassCode(selectedClassId),
+                    ).length;
+                    return (
+                      <button
+                        key={q.id}
+                        type="button"
+                        onClick={() => void handleStartQuestion(idx)}
+                        className={`relative h-9 rounded-xl text-xs font-extrabold tabular-nums transition-all cursor-pointer ${
+                          isCurrent
+                            ? 'bg-sky-500 text-white ring-2 ring-sky-300 shadow-md'
+                            : answeredCountForQ > 0
+                              ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 hover:bg-emerald-500/30'
+                              : 'bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 hover:text-white'
+                        }`}
+                        title={
+                          lang === 'vi'
+                            ? `Chuyển sang Câu ${idx + 1}${answeredCountForQ > 0 ? ` (${answeredCountForQ} nhóm đã trả lời)` : ''}`
+                            : `Jump to Q${idx + 1}`
+                        }
+                      >
+                        {idx + 1}
+                        {answeredCountForQ > 0 && !isCurrent && (
+                          <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            )}
-
-            {/* Teacher Action Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div className="flex items-center gap-2">
-                {phase === 'question' && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={handleReduceTime}
-                      disabled={remainingSec <= 0 || effectiveDurationSec <= 1}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-xs sm:text-sm font-bold text-amber-200 cursor-pointer"
-                      title={
-                        lang === 'vi'
-                          ? 'Giảm 10 giây cho riêng câu này (không ảnh hưởng các câu sau)'
-                          : 'Subtract 10s for this question only'
-                      }
-                    >
-                      <Minus className="w-4 h-4" />
-                      <span>{lang === 'vi' ? '-10 giây' : '-10s'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleAddExtraTime}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs sm:text-sm font-bold text-sky-200 cursor-pointer"
-                      title={
-                        lang === 'vi'
-                          ? 'Cộng thêm 10 giây cho riêng câu này (không dồn sang các câu sau)'
-                          : 'Add 10s for this question only'
-                      }
-                    >
-                      <Plus className="w-4 h-4" />
-                      <span>{lang === 'vi' ? '+10 giây' : '+10s'}</span>
-                    </button>
-                  </>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3">
-                {phase === 'question' ? (
-                  <button
-                    type="button"
-                    onClick={handleRevealAnswer}
-                    className="inline-flex items-center gap-2 px-6 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm sm:text-base font-extrabold shadow-lg cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-5 h-5" />
-                    <span>
-                      {lang === 'vi' ? 'Chốt câu & Hiện đáp án' : 'Lock & Reveal Answer'}
-                    </span>
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        isLastQuestion
-                          ? handleFinishSession()
-                          : handleStartQuestion(questionIndex + 1)
-                      }
-                      className="inline-flex items-center gap-1.5 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs sm:text-sm font-bold cursor-pointer"
-                    >
-                      <SkipForward className="w-4 h-4" />
-                      <span>
-                        {isLastQuestion
-                          ? lang === 'vi'
-                            ? 'Bỏ qua BXH · Vinh danh luôn'
-                            : 'Skip to Podium'
-                          : lang === 'vi'
-                            ? `Sang luôn Câu ${questionIndex + 2}`
-                            : `Skip to Q${questionIndex + 2}`}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleShowLeaderboard}
-                      className="inline-flex items-center gap-2 px-6 py-3.5 rounded-2xl bg-sky-500 hover:bg-sky-400 text-white text-sm sm:text-base font-extrabold shadow-lg cursor-pointer"
-                    >
-                      <Trophy className="w-5 h-5" />
-                      <span>
-                        {lang === 'vi'
-                          ? `Xem Bảng Xếp Hạng sau Câu ${questionIndex + 1}`
-                          : `Show Standings After Q${questionIndex + 1}`}
-                      </span>
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
+            </aside>
           </div>
         )}
 
