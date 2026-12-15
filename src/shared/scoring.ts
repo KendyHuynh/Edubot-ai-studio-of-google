@@ -1,6 +1,7 @@
 import { COMPETENCIES_24, COMPETENCY_DOMAINS, getDomainByCompetencyId } from './competencies';
 import {
   AnswerSubmission,
+  ClassTabletSummary,
   Language,
   LeaderboardEntry,
   Lesson,
@@ -1573,6 +1574,58 @@ export function dedupeOfficialSubmissionsBySlotQuestion(
     }
   }
   return Array.from(deduped.values());
+}
+
+/**
+ * Builds a compact per-tablet ('T01'..'T10') summary of accumulated classroom points and
+ * per-lesson completed question IDs for a single class. Embedded inside `publicWorkspaces/{ws}.classes`
+ * so all 10 student tablets display exact Avatar 3D redemption points and Self-Paced continuation
+ * progress immediately with 0 extra Firestore submission reads!
+ */
+export function buildClassTabletProgressSummary(
+  classId: string,
+  submissions: AnswerSubmission[],
+): Record<string, ClassTabletSummary> {
+  const canonical = dedupeOfficialSubmissionsBySlotQuestion(
+    submissions.filter((s) => isSameClassId(s.classId, classId)),
+  );
+  const summary: Record<string, ClassTabletSummary> = {};
+  const latestTsBySlot = new Map<string, number>();
+
+  for (const sub of canonical) {
+    const slotKey = getTabletSlotKey(sub.tabletNumber, sub.groupId);
+    if (!/^T(0[1-9]|10)$/.test(slotKey)) continue;
+    const entry = summary[slotKey] ?? {
+      totalPoints: 0,
+      lessons: {},
+    };
+    const pts = Math.max(0, Math.round(Number(sub.totalPoints) || 0));
+    entry.totalPoints += pts;
+
+    const subMs = Date.parse(sub.submittedAt || '') || 0;
+    const prevMs = latestTsBySlot.get(slotKey) ?? -1;
+    if (sub.groupName?.trim() && subMs >= prevMs) {
+      entry.groupName = sub.groupName.trim().slice(0, 60);
+      latestTsBySlot.set(slotKey, subMs);
+    }
+
+    const lessonsMap = entry.lessons ?? {};
+    const lesEntry = lessonsMap[sub.lessonId] ?? {
+      answeredQuestionIds: [],
+      correctCount: 0,
+      totalPoints: 0,
+    };
+    if (!lesEntry.answeredQuestionIds.includes(sub.questionId)) {
+      lesEntry.answeredQuestionIds.push(sub.questionId);
+      if (sub.isCorrect) lesEntry.correctCount += 1;
+      lesEntry.totalPoints += pts;
+    }
+    lessonsMap[sub.lessonId] = lesEntry;
+    entry.lessons = lessonsMap;
+    summary[slotKey] = entry;
+  }
+
+  return summary;
 }
 
 export function buildLeaderboard(

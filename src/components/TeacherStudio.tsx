@@ -460,6 +460,7 @@ export function TeacherStudio({
           nextClasses,
           safeLessons,
           nextNotifications,
+          submissions,
         );
         setPublicPublishInfo(pubRes);
         await verifyZeroLoginCloudRead();
@@ -484,7 +485,7 @@ export function TeacherStudio({
         return null;
       }
     },
-    [classes, lang, lessons, notifications, persistDedicatedStudentMemory, verifyZeroLoginCloudRead],
+    [classes, lang, lessons, notifications, persistDedicatedStudentMemory, submissions, verifyZeroLoginCloudRead],
   );
 
   const handlePublishStudentMemoryNow = useCallback(async () => {
@@ -537,6 +538,7 @@ export function TeacherStudio({
           realClasses,
           safeLessons,
           nextNotifications,
+          submissions,
         );
         setPublicPublishInfo(pubRes);
       }
@@ -756,7 +758,7 @@ export function TeacherStudio({
         if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
 
         // ALWAYS publish public workspace (`WS-<uid>` AND `default`) so zero-login / incognito students
-        // immediately see all real classes and assigned lessons without needing an Admin login!
+        // immediately see all real classes, assigned lessons, and per-tablet Avatar 3D scores with 0 extra reads!
         let pubRes: PublishPublicWorkspaceResult | null = null;
         if (effectiveClasses.length > 0 || effectiveLessons.length > 0) {
           pubRes = await publishPublicWorkspace(
@@ -765,6 +767,7 @@ export function TeacherStudio({
             effectiveClasses,
             effectiveLessons,
             freshNotifications,
+            freshSubmissions,
           );
           setPublicPublishInfo(pubRes);
         }
@@ -823,6 +826,45 @@ export function TeacherStudio({
     });
     return () => unsub();
   }, []);
+
+  // Publish per-tablet Avatar 3D points & lesson progress summary ONLY when Teacher explicitly
+  // refreshes session points, copies a class join link, or clicks `Phiên mới` (zero mid-lesson auto-writes!).
+  const [refreshingSessionPoints, setRefreshingSessionPoints] = useState(false);
+  const [sessionPointsRefreshed, setSessionPointsRefreshed] = useState(false);
+  const lastPublishedSubsSigRef = useRef<string>('');
+  const handleRefreshSessionPoints = useCallback(
+    async (force = true) => {
+      if (!cloudUser?.emailVerified || auth.currentUser?.uid !== cloudUser.uid) return;
+      const realClasses = classes.filter((c) => !isDemoSeedClass(c));
+      if (realClasses.length === 0) return;
+      const totalPts = submissions.reduce((sum, s) => sum + (Number(s.totalPoints) || 0), 0);
+      const sig = `${cloudUser.uid}:${realClasses.length}:${submissions.length}:${totalPts}`;
+      if (!force && sig === lastPublishedSubsSigRef.current) return;
+      setRefreshingSessionPoints(true);
+      try {
+        const wsCode = defaultShareCodeForUid(cloudUser.uid);
+        const pubRes = await publishPublicWorkspace(
+          wsCode,
+          cloudUser.uid,
+          realClasses,
+          lessons,
+          notifications,
+          submissions,
+        );
+        if (pubRes.publishedPersonal || pubRes.publishedDefault) {
+          lastPublishedSubsSigRef.current = sig;
+          setPublicPublishInfo(pubRes);
+          setSessionPointsRefreshed(true);
+          window.setTimeout(() => setSessionPointsRefreshed(false), 3500);
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        setRefreshingSessionPoints(false);
+      }
+    },
+    [classes, cloudUser, lessons, notifications, submissions],
+  );
 
   // Keep targetClassIds aligned with real synced classes instead of stale placeholder IDs
   useEffect(() => {
@@ -2528,6 +2570,42 @@ export function TeacherStudio({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {cloudUser?.emailVerified && (
+                  <button
+                    type="button"
+                    disabled={refreshingSessionPoints}
+                    onClick={() => void handleRefreshSessionPoints(true)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-lg border transition cursor-pointer disabled:opacity-60 ${
+                      sessionPointsRefreshed
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                        : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200'
+                    }`}
+                    title={
+                      lang === 'vi'
+                        ? 'Cập nhật điểm đổi Avatar 3D và tiến độ 10 máy tính bảng trước khi gửi link cho học sinh vào lớp (0 lượt đọc thêm trên máy học sinh)'
+                        : 'Refresh Avatar 3D points & lesson progress summary for all 10 student tablets'
+                    }
+                  >
+                    {sessionPointsRefreshed ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <RefreshCw className={`w-3.5 h-3.5 ${refreshingSessionPoints ? 'animate-spin' : ''}`} />
+                    )}
+                    <span>
+                      {refreshingSessionPoints
+                        ? lang === 'vi'
+                          ? 'Đang làm mới phiên...'
+                          : 'Refreshing...'
+                        : sessionPointsRefreshed
+                          ? lang === 'vi'
+                            ? 'Đã làm mới điểm Avatar 3D!'
+                            : 'Points refreshed!'
+                          : lang === 'vi'
+                            ? 'Làm mới phiên & điểm Avatar 3D'
+                            : 'Refresh Session & 3D Points'}
+                    </span>
+                  </button>
+                )}
                 <label
                   htmlFor="tablet-link-preset"
                   className="text-xs font-semibold text-slate-600"
@@ -2735,7 +2813,10 @@ export function TeacherStudio({
                     </div>
                     <button
                       type="button"
-                      onClick={() => handleCopyText(copyId, joinUrl)}
+                      onClick={() => {
+                        handleCopyText(copyId, joinUrl);
+                        void handleRefreshSessionPoints(false);
+                      }}
                       className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg cursor-pointer"
                     >
                       {copiedKey === copyId ? (
@@ -3652,6 +3733,7 @@ export function TeacherStudio({
           shareOrigin={shareOrigin}
           lang={lang}
           onRefreshData={onRefreshData}
+          onRefreshSessionPoints={() => handleRefreshSessionPoints(true)}
           onClose={() => {
             setPresentingLesson(null);
             setPresentingClassId(null);

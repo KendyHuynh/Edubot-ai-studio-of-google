@@ -31,6 +31,7 @@ import {
   Question,
   TeacherAward,
 } from '../shared/types';
+import { buildClassTabletProgressSummary } from '../shared/scoring';
 import { sanitizeLearnerDirectorySchools } from '../shared/learnerStoreOps';
 import {
   decodeLiveSessionFromPublicDoc,
@@ -895,6 +896,7 @@ export async function publishPublicWorkspace(
   classes: ClassRoom[],
   lessons: Lesson[],
   notifications: PushNotification[] = [],
+  submissions?: AnswerSubmission[],
 ): Promise<PublishPublicWorkspaceResult> {
   const docId = toFirestoreDocId(workspaceCode, 64);
   if (!isActiveOwner(ownerUid)) {
@@ -909,11 +911,23 @@ export async function publishPublicWorkspace(
   }
 
   let existingLessons: Lesson[] = [];
+  const existingSummaryByClass = new Map<string, ClassRoom['tabletProgressSummary']>();
   for (const checkId of Array.from(new Set([docId, DEFAULT_PUBLIC_WORKSPACE_ID]))) {
     try {
       const existingSnap = await getDoc(doc(db, 'publicWorkspaces', checkId));
-      if (existingSnap.exists() && Array.isArray(existingSnap.data()?.lessons)) {
-        existingLessons = [...existingLessons, ...(existingSnap.data().lessons as Lesson[])];
+      if (existingSnap.exists()) {
+        const rawData = existingSnap.data();
+        if (Array.isArray(rawData?.lessons)) {
+          existingLessons = [...existingLessons, ...(rawData.lessons as Lesson[])];
+        }
+        if (Array.isArray(rawData?.classes)) {
+          for (const rawCls of rawData.classes as ClassRoom[]) {
+            const normId = normalizeClassCode(String(rawCls?.id ?? ''));
+            if (normId && rawCls?.tabletProgressSummary && Object.keys(rawCls.tabletProgressSummary).length > 0) {
+              existingSummaryByClass.set(normId, rawCls.tabletProgressSummary);
+            }
+          }
+        }
       }
     } catch {
       // Non-fatal
@@ -934,15 +948,29 @@ export async function publishPublicWorkspace(
     };
   }
 
+  const hasSubmissionsArg = Array.isArray(submissions);
   const cleanClasses = dedupeById(classes.filter((c) => !isDemoSeedClass(c)))
     .slice(0, 100)
-    .map((c) => ({
-      id: normalizeClassCode(String(c.id)),
-      name: String(c.name || c.id).slice(0, 160),
-      grade: String(c.grade || 'Khối 5').slice(0, 60),
-      teacherName: String(c.teacherName || 'Giáo viên').slice(0, 120),
-      createdAt: String(c.createdAt || new Date().toISOString()).slice(0, 64),
-    }));
+    .map((c) => {
+      const normId = normalizeClassCode(String(c.id));
+      const computedSummary = hasSubmissionsArg
+        ? buildClassTabletProgressSummary(normId, submissions)
+        : undefined;
+      const resolvedSummary =
+        computedSummary !== undefined
+          ? computedSummary
+          : c.tabletProgressSummary ?? existingSummaryByClass.get(normId);
+      return {
+        id: normId,
+        name: String(c.name || c.id).slice(0, 160),
+        grade: String(c.grade || 'Khối 5').slice(0, 60),
+        teacherName: String(c.teacherName || 'Giáo viên').slice(0, 120),
+        createdAt: String(c.createdAt || new Date().toISOString()).slice(0, 64),
+        ...(resolvedSummary && Object.keys(resolvedSummary).length > 0
+          ? { tabletProgressSummary: resolvedSummary }
+          : {}),
+      };
+    });
   const cleanLessons = healedLessons.slice(0, 100).map((l) => {
     const lid = toFirestoreDocId(l.id, 80);
     return {

@@ -143,7 +143,11 @@ export function extractTabletNumberFromGroupId(
   ) {
     return Math.round(explicitTabletNumber);
   }
-  const raw = String(groupId || '');
+  const raw = String(groupId || '').trim();
+  const slotMatch = raw.match(/^T0*([1-9]|10)$/i);
+  if (slotMatch) {
+    return Number(slotMatch[1]);
+  }
   const match = raw.match(/(?:m[aá]y|may|tab|tablet|nh[oó]m|nhom)[\s_-]*0*([1-9]|10)\b/i);
   if (match) {
     return Number(match[1]);

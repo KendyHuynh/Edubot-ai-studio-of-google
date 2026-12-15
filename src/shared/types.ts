@@ -28,12 +28,26 @@ export interface Competency {
   isCoreHighlighted: boolean;
 }
 
+export interface ClassTabletLessonSummary {
+  answeredQuestionIds: string[];
+  correctCount: number;
+  totalPoints: number;
+}
+
+export interface ClassTabletSummary {
+  totalPoints: number;
+  groupName?: string;
+  lessons?: Record<string, ClassTabletLessonSummary>;
+}
+
 export interface ClassRoom {
   id: string; // e.g., "LOP-5A"
   name: string;
   grade: string;
   teacherName: string;
   createdAt: string;
+  /** Compact per-tablet ('T01'..'T10') score & lesson progress summary published by Teacher for zero-extra-read Avatar 3D wallets & Self-Paced continuation */
+  tabletProgressSummary?: Record<string, ClassTabletSummary>;
 }
 
 export interface SessionIdentity {

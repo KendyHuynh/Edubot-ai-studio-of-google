@@ -272,7 +272,7 @@ export default function App() {
   );
 
   const fetchBootstrap = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, includeCloudSubs = false) => {
       if (isOfflineEffective) return;
       const reqId = ++bootstrapSeqRef.current;
       try {
@@ -291,7 +291,9 @@ export default function App() {
             : '';
         const refreshQuery = forceRefresh ? '&refresh=1' : '';
         const skipCloudSubsQuery =
-          portal === 'student' && activeTab !== 'honor' ? '&skipCloudSubs=1' : '';
+          portal === 'student' && activeTab !== 'honor' && !includeCloudSubs
+            ? '&skipCloudSubs=1'
+            : '';
         const url = `/api/bootstrap?classId=${encodeURIComponent(
           activeClassId,
         )}&lang=${lang}&role=${roleParam}${wsQuery}${lessonQuery}${groupQuery}${refreshQuery}${skipCloudSubsQuery}`;
@@ -827,9 +829,83 @@ export default function App() {
     setActiveTab('identity');
   };
 
-  // Persist & aggregate accumulated classroom group points per (Class + Tablet) across all official submissions, leaderboard, and active progress
+  // Merge local/fetched groupProgress with compact Teacher-published `tabletProgressSummary`
+  // inside `publicWorkspaces/{ws}.classes` -> 0 extra Firestore reads for all 10 tablets!
+  const effectiveGroupProgress = useMemo<Record<string, GroupLessonProgress>>(() => {
+    const merged: Record<string, GroupLessonProgress> = {};
+    for (const [lid, entry] of Object.entries(groupProgress)) {
+      merged[lid] = {
+        answeredQuestionIds: [...(entry.answeredQuestionIds ?? [])],
+        correctCount: entry.correctCount ?? 0,
+        totalPoints: entry.totalPoints ?? 0,
+      };
+    }
+    if (session?.classId && session?.tabletNumber) {
+      const cls = classes.find((c) => isSameClassId(c.id, session.classId));
+      const mySlot = getTabletSlotKey(session.tabletNumber, session.groupId);
+      const summaryLessons = cls?.tabletProgressSummary?.[mySlot]?.lessons;
+      if (summaryLessons) {
+        for (const [lid, sumEntry] of Object.entries(summaryLessons)) {
+          const prev = merged[lid];
+          if (!prev) {
+            merged[lid] = {
+              answeredQuestionIds: [...(sumEntry.answeredQuestionIds ?? [])],
+              correctCount: sumEntry.correctCount ?? 0,
+              totalPoints: sumEntry.totalPoints ?? 0,
+            };
+          } else {
+            const unionIds = Array.from(
+              new Set([...prev.answeredQuestionIds, ...(sumEntry.answeredQuestionIds ?? [])]),
+            );
+            merged[lid] = {
+              answeredQuestionIds: unionIds,
+              correctCount: Math.max(prev.correctCount, sumEntry.correctCount ?? 0),
+              totalPoints: Math.max(prev.totalPoints, sumEntry.totalPoints ?? 0),
+            };
+          }
+        }
+      }
+    }
+    return merged;
+  }, [classes, groupProgress, session?.classId, session?.groupId, session?.tabletNumber]);
+
+  // One-shot backward-compatibility hydration ONLY if a class does NOT yet have a Teacher-published
+  // `tabletProgressSummary` on `publicWorkspaces/default` (0 reads once Teacher opens Teacher Studio!).
+  const legacySubHydratedClassesRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (portal !== 'student' || isOfflineEffective || activeTab !== 'play' || !session?.classId) {
+      return;
+    }
+    const cls = classes.find((c) => isSameClassId(c.id, session.classId));
+    if (!cls) return;
+    const hasPublishedSummary = Boolean(
+      cls.tabletProgressSummary && Object.keys(cls.tabletProgressSummary).length > 0,
+    );
+    if (hasPublishedSummary) return;
+    const clsKey = cls.id.toUpperCase();
+    if (legacySubHydratedClassesRef.current.has(clsKey)) return;
+    legacySubHydratedClassesRef.current.add(clsKey);
+    void fetchBootstrap(false, true);
+  }, [activeTab, classes, fetchBootstrap, isOfflineEffective, portal, session?.classId]);
+
+  // Persist & aggregate accumulated classroom group points per (Class + Tablet) across published summaries, official submissions, leaderboard, and active progress
   const classroomGroupScores = useMemo<Record<string, number>>(() => {
     const merged = syncClassroomGroupWalletsFromSubmissions(submissions);
+    // 1) Zero-read hydration from Teacher-published `ClassRoom.tabletProgressSummary` (works immediately on IdentityGate & StudentArena!)
+    for (const cls of classes) {
+      const summaryMap = cls.tabletProgressSummary;
+      if (!summaryMap) continue;
+      for (const [slotKey, entry] of Object.entries(summaryMap)) {
+        const tabNum = extractTabletNumberFromGroupId(slotKey);
+        const key = getClassroomGroupAvatarKey(cls.id, tabNum);
+        const pts = Math.max(0, Math.round(Number(entry?.totalPoints) || 0));
+        if (pts > (merged[key] ?? 0)) {
+          const synced = loadClassroomGroupWallet(cls.id, tabNum, pts);
+          merged[key] = synced.totalEarnedPoints;
+        }
+      }
+    }
+    // 2) Honor Board leaderboard fallback
     const lbClass = (honorClassId || session?.classId || classes[0]?.id || '').trim();
     if (lbClass && !honorLessonId && leaderboard.length > 0) {
       for (const row of leaderboard) {
@@ -842,8 +918,9 @@ export default function App() {
         }
       }
     }
+    // 3) Active student tablet progress
     if (session?.classId && session?.tabletNumber) {
-      const progTotal = Object.values(groupProgress).reduce(
+      const progTotal = Object.values(effectiveGroupProgress).reduce(
         (acc, g) => acc + Math.max(0, Math.round(Number(g?.totalPoints) || 0)),
         0,
       );
@@ -855,7 +932,7 @@ export default function App() {
     return merged;
   }, [
     classes,
-    groupProgress,
+    effectiveGroupProgress,
     honorClassId,
     honorLessonId,
     leaderboard,
@@ -1215,7 +1292,7 @@ export default function App() {
                 liveSubmissions={liveSubmissions}
                 selectedLessonId={selectedLessonId}
                 onSelectLesson={setSelectedLessonId}
-                groupProgress={groupProgress}
+                groupProgress={effectiveGroupProgress}
                 groupEarnedPoints={activeGroupEarnedPoints}
                 notifications={notifications}
                 onGoToIdentity={() => setActiveTab('identity')}

@@ -98,6 +98,7 @@ interface LiveQuizPresenterModalProps {
   shareOrigin: string;
   lang: Language;
   onRefreshData: () => Promise<void>;
+  onRefreshSessionPoints?: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -122,6 +123,7 @@ export function LiveQuizPresenterModal({
   shareOrigin,
   lang,
   onRefreshData,
+  onRefreshSessionPoints,
   onClose,
 }: LiveQuizPresenterModalProps) {
   const assignedClasses = useMemo(
@@ -891,8 +893,9 @@ export function LiveQuizPresenterModal({
         overrideSessionId: freshId,
       });
     }
+    void onRefreshSessionPoints?.();
     void onRefreshData();
-  }, [durationSec, onRefreshData, pushLiveState, selectedClassId]);
+  }, [durationSec, onRefreshData, onRefreshSessionPoints, pushLiveState, selectedClassId]);
 
   const handleClosePresenter = useCallback(async () => {
     clearLivePresenterRecovery();
@@ -1302,6 +1305,7 @@ export function LiveQuizPresenterModal({
                     } catch {
                       // ignore clipboard restriction
                     }
+                    void onRefreshSessionPoints?.();
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white cursor-pointer shrink-0"
                 >

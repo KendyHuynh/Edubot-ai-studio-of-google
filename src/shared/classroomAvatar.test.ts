@@ -145,8 +145,27 @@ test('syncClassroomGroupWalletsFromSubmissions preserves high-water earned point
   assert.equal(checkClassroomItemEligibility(wallet, 'head_headphones')?.canUnlock, true);
 });
 
-test('extractTabletNumberFromGroupId parses tablet numbers cleanly', () => {
+test('extractTabletNumberFromGroupId parses tablet numbers and canonical T01..T10 slot keys cleanly', () => {
   assert.equal(extractTabletNumberFromGroupId('Máy-01 · NHÓM 1'), 1);
   assert.equal(extractTabletNumberFromGroupId('Máy-10 · Nhóm 10 ko mắc củi'), 10);
   assert.equal(extractTabletNumberFromGroupId('Tab 07 · Đại Dương'), 7);
+  assert.equal(extractTabletNumberFromGroupId('T01'), 1);
+  assert.equal(extractTabletNumberFromGroupId('T04'), 4);
+  assert.equal(extractTabletNumberFromGroupId('T10'), 10);
+});
+
+test('buildClassTabletProgressSummary computes exact Avatar 3D points and per-lesson progress per tablet with Live-over-Self-Paced priority', async () => {
+  const { buildClassTabletProgressSummary } = await import('./scoring');
+  const subs: AnswerSubmission[] = [
+    { ...makeSub('LOP-8A', 1, 'Máy-01 · Nhóm 1', 'les-8-2', 'q1', 100), id: 'sub-old-1', submittedAt: '2026-12-10T01:00:00.000Z' },
+    { ...makeSub('LOP-8A', 1, 'Máy-01 · Nhóm 1', 'les-8-2', 'q1', 150), id: 'sub-live-LOP-8A-t01-les-8-2-q1', submittedAt: '2026-12-10T02:00:00.000Z' },
+    { ...makeSub('LOP-8A', 1, 'Máy-01 · Nhóm 1', 'les-8-3', 'q1', 145), id: 'sub-live-LOP-8A-t01-les-8-3-q1', submittedAt: '2026-12-10T03:00:00.000Z' },
+    { ...makeSub('LOP-8A', 4, 'Máy-04 · Robot Nhí', 'les-8-3', 'q1', 150), id: 'sub-live-LOP-8A-t04-les-8-3-q1', submittedAt: '2026-12-10T03:00:00.000Z' },
+  ];
+  const summary = buildClassTabletProgressSummary('LOP-8A', subs);
+  assert.equal(summary.T01?.totalPoints, 295);
+  assert.deepEqual(summary.T01?.lessons?.['les-8-2']?.answeredQuestionIds, ['q1']);
+  assert.equal(summary.T01?.lessons?.['les-8-2']?.totalPoints, 150);
+  assert.equal(summary.T01?.lessons?.['les-8-3']?.totalPoints, 145);
+  assert.equal(summary.T04?.totalPoints, 150);
 });
