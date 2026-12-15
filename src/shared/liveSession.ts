@@ -35,6 +35,19 @@ export function getLiveSessionDocId(classId: string): string {
 
 export const LIVE_SESSION_SUB_PREFIX = 'live--';
 
+/**
+ * Creates a lexicographically DESCENDING live session ID (`0<9999999999999 - nowMs>`).
+ * Because Firestore `limit(300)` queries without `orderBy` return documents sorted by `__name__ ASC`:
+ * - ASCII `'0'` (48) sorts BEFORE legacy `'live-...'` (`'l'` = 108)
+ * - Newer timestamps produce SMALLER reversed numbers, so today's active session ALWAYS occupies
+ *   slots #1..#250 and NEVER gets truncated past #300 by older sessions or earlier lessons!
+ */
+export function createReverseOrderedLiveSessionId(nowMs = Date.now()): string {
+  const safeNow = Math.max(0, Math.min(9_999_999_999_999, Math.round(nowMs)));
+  const reversed = String(9_999_999_999_999 - safeNow).padStart(13, '0');
+  return `0${reversed}`;
+}
+
 function cleanLiveToken(raw: string, maxLen: number): string {
   const cleaned = String(raw || '')
     .trim()

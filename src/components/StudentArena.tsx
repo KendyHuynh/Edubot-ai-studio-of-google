@@ -354,8 +354,14 @@ export function StudentArena({
             <button
               type="button"
               onClick={() => {
-                setQuestionIndex(0);
-                setSessionScore(0);
+                const targetLesson = classLessons.find((l) => l.id === unreadNotifs[0].lessonId);
+                const prog = groupProgress[unreadNotifs[0].lessonId];
+                const answered = new Set(prog?.answeredQuestionIds ?? []);
+                const firstUnanswered = targetLesson
+                  ? targetLesson.questions.findIndex((q) => !answered.has(q.id))
+                  : -1;
+                setQuestionIndex(firstUnanswered >= 0 ? firstUnanswered : 0);
+                setSessionScore(prog?.totalPoints ?? 0);
                 onSelectLesson(unreadNotifs[0].lessonId);
               }}
               className="px-4 py-2.5 text-sm font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-xl whitespace-nowrap shrink-0 cursor-pointer"
@@ -791,7 +797,9 @@ export function StudentArena({
             })()}
             <span aria-hidden="true">·</span>
             <span className="font-semibold text-sky-700">
-              {lang === 'vi' ? `Điểm lượt này: ${sessionScore}` : `Score: ${sessionScore}`}
+              {lang === 'vi'
+                ? `Điểm bài này: ${Math.max(sessionScore, activeLessonProgress?.totalPoints ?? 0)}đ`
+                : `Lesson score: ${Math.max(sessionScore, activeLessonProgress?.totalPoints ?? 0)}`}
             </span>
           </div>
         </div>

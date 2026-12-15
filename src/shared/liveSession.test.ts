@@ -282,4 +282,29 @@ test('encodeLiveSessionForPublicDoc & decodeLiveSessionFromPublicDoc preserve co
   assert.deepEqual(decoded.standingsSummary[9], standingsSummary[9]);
 });
 
+test('createReverseOrderedLiveSessionId & buildOfficialLiveCreditId sort newest-first ahead of legacy IDs so limit(300) never truncates active lessons', async () => {
+  const { buildLiveSessionSubmissionId, createReverseOrderedLiveSessionId } = await import('./liveSession');
+  const { buildOfficialLiveCreditId } = await import('../utils/livePointsCommit');
+
+  const olderSess = createReverseOrderedLiveSessionId(1765700000000);
+  const newerSess = createReverseOrderedLiveSessionId(1765703600000);
+  const legacySubId = buildLiveSessionSubmissionId('live-1765700000000', 1, 'q1');
+  const olderSubId = buildLiveSessionSubmissionId(olderSess, 10, 'q25');
+  const newerSubId = buildLiveSessionSubmissionId(newerSess, 10, 'q25');
+
+  // Newer session MUST sort lexicographically BEFORE older session and BEFORE legacy `live--live-...`!
+  assert.ok(newerSubId < olderSubId, `Expected ${newerSubId} < ${olderSubId}`);
+  assert.ok(olderSubId < legacySubId, `Expected ${olderSubId} < ${legacySubId}`);
+
+  // Official credit IDs with sessionSalt stay <= 80 chars, preserve questionId, start with sub-live-0, and differ across Phiên mới (always Firestore create!)
+  const offOlder = buildOfficialLiveCreditId('LOP-8A', 10, 'lesson-very-long-identifier-8-3', 'q25', olderSess);
+  const offNewer = buildOfficialLiveCreditId('LOP-8A', 10, 'lesson-very-long-identifier-8-3', 'q25', newerSess);
+  assert.ok(offNewer.length <= 80);
+  assert.ok(offNewer.startsWith('sub-live-0'));
+  assert.ok(offNewer.endsWith('-q25'));
+  assert.notEqual(offOlder, offNewer);
+  assert.ok(offNewer < offOlder);
+});
+
+
 

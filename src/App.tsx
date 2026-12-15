@@ -350,6 +350,32 @@ export default function App() {
             : (data.submissions ?? []);
         if (cloudSubsRef.current.length > 0 && mergedCloudSubs.length > (data.submissions?.length ?? 0)) {
           recomputeScoreViewsFromSubs(mergedCloudSubs, resolvedClassId, effectiveLessons);
+          // NEVER let a stale cloudSubsRef wipe out newer local/live groupProgress returned by /api/bootstrap!
+          if (data.groupProgress && Object.keys(data.groupProgress).length > 0) {
+            setGroupProgress((prev) => {
+              const next: Record<string, GroupLessonProgress> = { ...prev };
+              for (const [lid, incoming] of Object.entries(data.groupProgress ?? {})) {
+                const existing = next[lid];
+                if (!existing) {
+                  next[lid] = incoming;
+                } else {
+                  const unionIds = Array.from(
+                    new Set([...existing.answeredQuestionIds, ...incoming.answeredQuestionIds]),
+                  );
+                  const preferIncoming =
+                    incoming.answeredQuestionIds.length >= existing.answeredQuestionIds.length;
+                  next[lid] = {
+                    answeredQuestionIds: unionIds,
+                    correctCount: preferIncoming
+                      ? Math.max(incoming.correctCount, existing.correctCount)
+                      : existing.correctCount,
+                    totalPoints: preferIncoming ? incoming.totalPoints : existing.totalPoints,
+                  };
+                }
+              }
+              return next;
+            });
+          }
         } else {
           setLeaderboard(data.leaderboard);
           setDomainChampions(data.domainChampions ?? []);
@@ -829,8 +855,9 @@ export default function App() {
     setActiveTab('identity');
   };
 
-  // Merge local/fetched groupProgress with compact Teacher-published `tabletProgressSummary`
-  // inside `publicWorkspaces/{ws}.classes` -> 0 extra Firestore reads for all 10 tablets!
+  // Merge local/fetched groupProgress + compact Teacher-published `tabletProgressSummary`
+  // + the student tablet's own `liveSubmissions` from the just-played Live Presentation!
+  // Guarantees returning from Live Presentation -> Self-Paced NEVER shows 0 pts or loses progress!
   const effectiveGroupProgress = useMemo<Record<string, GroupLessonProgress>>(() => {
     const merged: Record<string, GroupLessonProgress> = {};
     for (const [lid, entry] of Object.entries(groupProgress)) {
@@ -865,9 +892,65 @@ export default function App() {
           }
         }
       }
+
+      // Also fold in the tablet's own `liveSubmissions` so exiting Live Presentation -> Self-Paced
+      // immediately reflects all Live Presentation points & completed questions even before any reload!
+      if (liveSubmissions.length > 0) {
+        const myLiveByLessonQ = new Map<string, AnswerSubmission>();
+        for (const sub of liveSubmissions) {
+          if (
+            !isSameClassId(sub.classId, session.classId) ||
+            getTabletSlotKey(sub.tabletNumber, sub.groupId) !== mySlot
+          ) {
+            continue;
+          }
+          const key = `${sub.lessonId}::${sub.questionId}`;
+          const prev = myLiveByLessonQ.get(key);
+          const prevMs = Date.parse(prev?.submittedAt || '') || 0;
+          const nextMs = Date.parse(sub.submittedAt || '') || 0;
+          if (!prev || nextMs >= prevMs) {
+            myLiveByLessonQ.set(key, sub);
+          }
+        }
+        const liveByLesson = new Map<string, AnswerSubmission[]>();
+        for (const sub of myLiveByLessonQ.values()) {
+          const arr = liveByLesson.get(sub.lessonId) ?? [];
+          arr.push(sub);
+          liveByLesson.set(sub.lessonId, arr);
+        }
+        for (const [lid, subs] of liveByLesson.entries()) {
+          const prev = merged[lid];
+          if (!prev) {
+            merged[lid] = {
+              answeredQuestionIds: subs.map((s) => s.questionId),
+              correctCount: subs.filter((s) => s.isCorrect).length,
+              totalPoints: subs.reduce((sum, s) => sum + (Number(s.totalPoints) || 0), 0),
+            };
+          } else {
+            const liveTotalPts = subs.reduce((sum, s) => sum + (Number(s.totalPoints) || 0), 0);
+            const liveCorrect = subs.filter((s) => s.isCorrect).length;
+            const prevIds = new Set(prev.answeredQuestionIds);
+            const extraLive = subs.filter((s) => !prevIds.has(s.questionId));
+            merged[lid] = {
+              answeredQuestionIds: Array.from(
+                new Set([...prev.answeredQuestionIds, ...subs.map((s) => s.questionId)]),
+              ),
+              correctCount: Math.max(
+                liveCorrect,
+                prev.correctCount + extraLive.filter((s) => s.isCorrect).length,
+              ),
+              totalPoints: Math.max(
+                liveTotalPts,
+                prev.totalPoints +
+                  extraLive.reduce((sum, s) => sum + (Number(s.totalPoints) || 0), 0),
+              ),
+            };
+          }
+        }
+      }
     }
     return merged;
-  }, [classes, groupProgress, session?.classId, session?.groupId, session?.tabletNumber]);
+  }, [classes, groupProgress, liveSubmissions, session?.classId, session?.groupId, session?.tabletNumber]);
 
   // One-shot backward-compatibility hydration ONLY if a class does NOT yet have a Teacher-published
   // `tabletProgressSummary` on `publicWorkspaces/default` (0 reads once Teacher opens Teacher Studio!).
@@ -1313,6 +1396,11 @@ export default function App() {
                   const permanentSub = isLiveSub ? officialSub ?? null : sub;
                   if (permanentSub) {
                     const mergedAll = applyPublicSubmissionsToLocalStore([permanentSub]);
+                    if (cloudSubsRef.current.length > 0) {
+                      cloudSubsRef.current = dedupeOfficialSubmissionsBySlotQuestion(
+                        mergeLatestSubmissions(cloudSubsRef.current, [permanentSub]),
+                      );
+                    }
                     setSubmissions(mergedAll);
                     syncClassroomGroupWalletsFromSubmissions(mergedAll);
                     recomputeScoreViewsFromSubsRef.current(

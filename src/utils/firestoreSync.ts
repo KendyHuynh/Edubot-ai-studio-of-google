@@ -2131,6 +2131,55 @@ export async function fetchActiveLiveQuizSessionFromCloud(
 }
 
 /**
+ * Prunes stale submissions from PREVIOUS live sessions inside `publicWorkspaces/LIVE-{CLASS}/submissions`
+ * (uses Admin `allow delete` rule already active in `firestore.rules`).
+ * Guarantees:
+ *  1) `LIVE-{CLASS}/submissions` NEVER overflows Firestore's 300-doc `limit(300)` cap across multiple lessons/sessions.
+ *  2) Saves up to 300 initial Firestore reads per class when starting a fresh presentation!
+ */
+export async function cleanupStaleLiveSessionSubmissions(
+  classId: string,
+  activeSessionId: string,
+): Promise<number> {
+  if (!classId?.trim() || !activeSessionId?.trim()) return 0;
+  if (!auth.currentUser) return 0;
+  const docId = getLiveSessionDocId(classId);
+  try {
+    const activePrefix = `live--${activeSessionId.trim().replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 44)}--`;
+    let deleted = 0;
+    for (let pass = 0; pass < 3; pass++) {
+      const q = query(
+        collection(db, 'publicWorkspaces', docId, 'submissions'),
+        where('workspaceId', '==', docId),
+        limit(300),
+      );
+      const snap = await getDocs(q);
+      if (snap.empty) break;
+      const staleDocs = snap.docs.filter((d) => !d.id.startsWith(activePrefix));
+      if (staleDocs.length === 0) break;
+      // Delete in parallel batches of 25 to avoid overwhelming mobile/school networks
+      let passDeleted = 0;
+      for (let i = 0; i < staleDocs.length; i += 25) {
+        const batch = staleDocs.slice(i, i + 25);
+        const results = await Promise.all(
+          batch.map((d) =>
+            deleteDoc(d.ref)
+              .then(() => true)
+              .catch(() => false),
+          ),
+        );
+        passDeleted += results.filter(Boolean).length;
+      }
+      deleted += passDeleted;
+      if (passDeleted === 0 || snap.docs.length < 250) break;
+    }
+    return deleted;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * Subscribes in real time (zero-login!) to student submissions under one or more
  * `publicWorkspaces/{wsId}/submissions` collections so the Teacher Projector and Student Tablets
  * show live answer counts and instant per-question rankings.

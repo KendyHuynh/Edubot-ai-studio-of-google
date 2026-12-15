@@ -32,6 +32,7 @@ import { getCompetencyById } from '../shared/competencies';
 import {
   buildLiveCumulativeStandings,
   buildLiveQuestionStats,
+  createReverseOrderedLiveSessionId,
   filterSubmissionsForLiveSession,
   getLiveSessionDocId,
 } from '../shared/liveSession';
@@ -67,6 +68,7 @@ import {
   normalizeClassCode,
 } from '../utils/firestoreHelpers';
 import {
+  cleanupStaleLiveSessionSubmissions,
   defaultShareCodeForUid,
   deleteSubmissionsFromCloud,
   fetchActiveLiveQuizSessionFromCloud,
@@ -185,7 +187,7 @@ export function LiveQuizPresenterModal({
     () => initialRecovery?.durationSec ?? 30,
   );
   const [sessionId, setSessionId] = useState<string>(
-    () => initialRecovery?.sessionId || `live-${Date.now()}`,
+    () => initialRecovery?.sessionId || createReverseOrderedLiveSessionId(),
   );
   const [recoveredBanner, setRecoveredBanner] = useState<boolean>(() =>
     Boolean(initialRecovery && (initialRecovery.phase !== 'lobby' || initialRecovery.submissions.length > 0)),
@@ -865,8 +867,19 @@ export function LiveQuizPresenterModal({
     });
   }, [durationSec, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
+  // Prune stale docs from PREVIOUS live sessions inside LIVE-{CLASS}/submissions once per session
+  // so LIVE-{CLASS}/submissions NEVER hits Firestore's 300-doc limit near the end of a lesson!
+  const cleanedStaleSessionKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!cloudUid || !selectedClassId || !isOnline || !hasStartedPlay || !sessionId) return;
+    const key = `${normalizeClassCode(selectedClassId)}::${sessionId}`;
+    if (cleanedStaleSessionKeyRef.current === key) return;
+    cleanedStaleSessionKeyRef.current = key;
+    void cleanupStaleLiveSessionSubmissions(selectedClassId, sessionId).catch(() => 0);
+  }, [cloudUid, hasStartedPlay, isOnline, selectedClassId, sessionId]);
+
   const handleStartFreshSession = useCallback(async () => {
-    const freshId = `live-${Date.now()}`;
+    const freshId = createReverseOrderedLiveSessionId();
     const nowIso = new Date().toISOString();
     clearLivePresenterRecovery();
     mergedSubmissionsRef.current = [];
@@ -883,6 +896,10 @@ export function LiveQuizPresenterModal({
     setRecoveredBanner(false);
     if (selectedClassId) {
       setCloudRecoveryCheckedClass(normalizeClassCode(selectedClassId));
+      if (cloudUid) {
+        cleanedStaleSessionKeyRef.current = `${normalizeClassCode(selectedClassId)}::${freshId}`;
+        void cleanupStaleLiveSessionSubmissions(selectedClassId, freshId).catch(() => 0);
+      }
       await pushLiveState({
         classId: selectedClassId,
         phase: 'lobby',
@@ -895,7 +912,7 @@ export function LiveQuizPresenterModal({
     }
     void onRefreshSessionPoints?.();
     void onRefreshData();
-  }, [durationSec, onRefreshData, onRefreshSessionPoints, pushLiveState, selectedClassId]);
+  }, [cloudUid, durationSec, onRefreshData, onRefreshSessionPoints, pushLiveState, selectedClassId]);
 
   const handleClosePresenter = useCallback(async () => {
     clearLivePresenterRecovery();

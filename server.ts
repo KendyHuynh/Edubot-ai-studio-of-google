@@ -53,7 +53,10 @@ import {
 } from './src/shared/scoring';
 import { recoverMissingCorrectAnswers } from './src/utils/answerRecovery';
 import { mergeLessonsPreservingCustom } from './src/utils/aiLessonVault';
-import { buildOfficialLiveCreditId } from './src/utils/livePointsCommit';
+import {
+  buildOfficialLiveCreditId,
+  createReverseOrderedSelfPacedSubId,
+} from './src/utils/livePointsCommit';
 import {
   buildLiveSessionSubmissionId,
   filterSubmissionsForLiveSession,
@@ -1758,7 +1761,13 @@ async function startServer() {
 
       const officialSubmission: AnswerSubmission = {
         ...baseFields,
-        id: buildOfficialLiveCreditId(item.classId, item.tabletNumber, lesson.id, question.id),
+        id: buildOfficialLiveCreditId(
+          item.classId,
+          item.tabletNumber,
+          lesson.id,
+          question.id,
+          cleanLiveSessionId,
+        ),
       };
       store.submissions = store.submissions.filter(
         (s) =>
@@ -1798,7 +1807,7 @@ async function startServer() {
 
     const submission: AnswerSubmission = {
       ...baseFields,
-      id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: createReverseOrderedSelfPacedSubId(),
     };
 
     store.submissions.push(submission);

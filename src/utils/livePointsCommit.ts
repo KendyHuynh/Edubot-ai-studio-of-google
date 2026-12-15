@@ -3,22 +3,53 @@ import { AnswerSubmission } from '../shared/types';
 import { normalizeClassCode, toFirestoreDocId } from './firestoreHelpers';
 
 /**
- * Builds a deterministic official submission ID for a live-earned question attempt
- * so committing on Finish + Close (or across devices) is 100% idempotent and never duplicates points.
+ * Builds an official submission ID (`sub-live-...`) for a live-earned question attempt.
+ * - When `sessionSalt` is provided (from a student tablet submitting during a live session),
+ *   includes a reverse-ordered timestamp/session token so:
+ *     1) Replaying on `Phiên mới` is ALWAYS a brand-new Firestore `create` (never rejected by `allow update: if isAdmin()`)!
+ *     2) Newest official credits ALWAYS sort FIRST inside Firestore `limit(300)` queries (`'0'` < `'L'`)!
+ *     3) `questionId` is preserved intact within the 80-char Firestore ID limit.
+ * - When `sessionSalt` is omitted (teacher idempotent commit), stays deterministic per `(class, tablet, lesson, question)`.
  */
 export function buildOfficialLiveCreditId(
   classId: string,
   tabletNumber: number,
   lessonId: string,
   questionId: string,
+  sessionSalt?: string,
 ): string {
   const normClass = normalizeClassCode(classId) || 'CLASS';
   const padTab = String(Math.max(1, Math.min(10, Math.round(Number(tabletNumber) || 1)))).padStart(
     2,
     '0',
   );
+  const cleanSalt = String(sessionSalt ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '')
+    .slice(0, 14);
+  if (cleanSalt) {
+    const revPrefix = cleanSalt.startsWith('0')
+      ? cleanSalt
+      : `0${String(Math.max(0, 9_999_999_999 - Math.floor(Date.now() / 1000))).padStart(10, '0')}`;
+    const safeClass = normClass.slice(0, 14);
+    const safeLesson = toFirestoreDocId(lessonId, 20);
+    const safeQ = toFirestoreDocId(questionId, 14);
+    const raw = `sub-live-${revPrefix}-${safeClass}-t${padTab}-${safeLesson}-${safeQ}`;
+    return toFirestoreDocId(raw, 80);
+  }
   const raw = `sub-live-${normClass}-t${padTab}-${lessonId}-${questionId}`;
   return toFirestoreDocId(raw, 80);
+}
+
+/**
+ * Generates a reverse-ordered Self-Paced submission ID (`sub-0<reversedMs>-<rand>`)
+ * so newest Self-Paced submissions also sort FIRST inside Firestore `limit(300)` queries!
+ */
+export function createReverseOrderedSelfPacedSubId(nowMs = Date.now()): string {
+  const safeNow = Math.max(0, Math.min(9_999_999_999_999, Math.round(nowMs)));
+  const reversed = String(9_999_999_999_999 - safeNow).padStart(13, '0');
+  const rand = Math.random().toString(36).slice(2, 7);
+  return `sub-0${reversed}-${rand}`;
 }
 
 function buildOfficialSlotQuestionKey(

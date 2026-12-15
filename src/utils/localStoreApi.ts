@@ -101,7 +101,10 @@ import {
   verifyPinWebCrypto,
 } from './pinCrypto';
 import { recoverMissingCorrectAnswers } from './answerRecovery';
-import { buildOfficialLiveCreditId } from './livePointsCommit';
+import {
+  buildOfficialLiveCreditId,
+  createReverseOrderedSelfPacedSubId,
+} from './livePointsCommit';
 import {
   loadStudentPublicMemory,
   saveStudentPublicMemory,
@@ -803,7 +806,13 @@ function gradeOneLocally(
     //   Live score and lets them continue seamlessly from the remaining unanswered questions!
     const officialSubmission: AnswerSubmission = {
       ...baseFields,
-      id: buildOfficialLiveCreditId(item.classId, item.tabletNumber, lesson.id, question.id),
+      id: buildOfficialLiveCreditId(
+        item.classId,
+        item.tabletNumber,
+        lesson.id,
+        question.id,
+        cleanLiveSessionId,
+      ),
     };
     store.submissions = store.submissions.filter(
       (s) =>
@@ -841,7 +850,7 @@ function gradeOneLocally(
 
   const submission: AnswerSubmission = {
     ...baseFields,
-    id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: createReverseOrderedSelfPacedSubId(),
   };
 
   store.submissions.push(submission);
@@ -2328,11 +2337,47 @@ export async function handleLocalApi(
       saveLocalStore(store, storage);
       const isLiveMode = Boolean(item.liveSessionId?.trim());
 
-      // 1) Write official Self-Paced / Honor Board submission when this is the tablet's 1st attempt on this question.
-      // ALWAYS publish to `default` (in addition to `primaryWs` when different) so points NEVER vanish
-      // when students return to the plain URL or open IdentityGate / Avatar 3D Reward Wallet!
-      const officialTarget = isLiveMode ? officialSubmission : submission;
-      if (officialTarget) {
+      // Run LIVE-{CLASS} write IN PARALLEL with official (`default` + `WS`) writes so slow school Wi-Fi
+      // or official fallback retries NEVER delay or drop a student's live answer on the Teacher Projector!
+      const liveDocTarget =
+        item.liveSessionDocId?.trim() ||
+        (isLiveMode || store.liveSessions?.[normalizeClassCode(item.classId)]?.active
+          ? getLiveSessionDocId(item.classId)
+          : '');
+
+      const writeLiveTask = async () => {
+        if (!liveDocTarget || !isLiveMode) return;
+        let ok = await writePublicSubmissionViaRest(firebaseConfig, liveDocTarget, submission);
+        if (!ok && typeof window !== 'undefined') {
+          try {
+            const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
+            ok = await writePublicSubmissionViaSdk(liveDocTarget, submission);
+          } catch {
+            ok = false;
+          }
+        }
+        // One fast retry after 500ms if transient school Wi-Fi dropped the first packet
+        if (!ok) {
+          await new Promise((r) => setTimeout(r, 500));
+          const retryRestOk = await writePublicSubmissionViaRest(
+            firebaseConfig,
+            liveDocTarget,
+            submission,
+          );
+          if (!retryRestOk && typeof window !== 'undefined') {
+            try {
+              const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
+              await writePublicSubmissionViaSdk(liveDocTarget, submission);
+            } catch {
+              // Non-fatal
+            }
+          }
+        }
+      };
+
+      const writeOfficialTask = async () => {
+        const officialTarget = isLiveMode ? officialSubmission : submission;
+        if (!officialTarget) return;
         const primaryWs = item.liveWorkspaceId?.trim() || activePublicWorkspaceId;
         const targetWorkspaces = Array.from(
           new Set([DEFAULT_PUBLIC_WORKSPACE_ID, primaryWs].filter(Boolean)),
@@ -2363,29 +2408,9 @@ export async function handleLocalApi(
             // Non-fatal
           }
         }
-      }
+      };
 
-      // 2) Write session-scoped Live Presentation submission ONLY to LIVE-{CLASS}/submissions
-      const liveDocTarget =
-        item.liveSessionDocId?.trim() ||
-        (isLiveMode || store.liveSessions?.[normalizeClassCode(item.classId)]?.active
-          ? getLiveSessionDocId(item.classId)
-          : '');
-      if (liveDocTarget && isLiveMode) {
-        const liveRestOk = await writePublicSubmissionViaRest(
-          firebaseConfig,
-          liveDocTarget,
-          submission,
-        );
-        if (!liveRestOk && typeof window !== 'undefined') {
-          try {
-            const { writePublicSubmissionViaSdk } = await import('./firestoreSync');
-            await writePublicSubmissionViaSdk(liveDocTarget, submission);
-          } catch {
-            // Non-fatal
-          }
-        }
-      }
+      await Promise.all([writeLiveTask(), writeOfficialTask()]);
     }
     const leaderboard = buildLeaderboard(item.classId, store.submissions, lang);
     const isLiveResponse = Boolean(item.liveSessionId?.trim());
