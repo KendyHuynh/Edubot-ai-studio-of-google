@@ -310,6 +310,88 @@ export async function fetchPublicSubmissionsViaRestDetailed(
   }
 }
 
+function parsePublicSubmissionFields(
+  fields: Record<string, FirestoreRestValue> | undefined,
+): AnswerSubmission | null {
+  if (!fields) return null;
+  const d = fromFirestoreRestValue({
+    mapValue: { fields },
+  }) as Record<string, unknown>;
+  if (!d?.id || !d?.classId || !d?.lessonId || !d?.questionId) return null;
+  return {
+    id: String(d.id),
+    classId: String(d.classId),
+    groupId: String(d.groupId ?? ''),
+    tabletNumber: Number(d.tabletNumber ?? 1),
+    groupName: String(d.groupName ?? ''),
+    lessonId: String(d.lessonId),
+    lessonTitle: String(d.lessonTitle ?? ''),
+    questionId: String(d.questionId),
+    competencyId: String(d.competencyId ?? '1.1'),
+    competencyIds: Array.isArray(d.competencyIds)
+      ? d.competencyIds.map((c) => String(c))
+      : undefined,
+    userAnswer: String(d.userAnswer ?? ''),
+    isCorrect: Boolean(d.isCorrect),
+    basePoints: Number(d.basePoints ?? 0),
+    speedBonus: Number(d.speedBonus ?? 0),
+    totalPoints: Number(d.totalPoints ?? 0),
+    elapsedMs: Number(d.elapsedMs ?? 0),
+    submittedAt: String(d.submittedAt ?? new Date().toISOString()),
+    feedbackText: String(d.feedbackText ?? ''),
+    explanation: String(d.explanation ?? ''),
+    syncedFromOffline: Boolean(d.syncedFromOffline),
+  };
+}
+
+/**
+ * Fetches specific student submission documents by exact deterministic ID via direct REST `GET`
+ * (`allow get: if isValidId(workspaceId) && isValidId(submissionId)`).
+ * Costs ONLY 1 read per missing tablet (1..10) instead of a 300-doc collection scan, so the Teacher
+ * Projector can safely verify missing tablets every few seconds and right before Reveal/Leaderboard!
+ */
+export async function fetchPublicSubmissionsByIdsViaRest(
+  cfg: PublicFirestoreConfig,
+  workspaceId: string,
+  submissionIds: string[],
+): Promise<AnswerSubmission[]> {
+  if (!isValidConfig(cfg) || isFirestoreQuotaCooldownActive() || submissionIds.length === 0) {
+    return [];
+  }
+  const cleanWs = toFirestoreDocId(workspaceId, 64);
+  const uniqueIds = Array.from(
+    new Set(submissionIds.map((id) => toFirestoreDocId(id, 128)).filter(Boolean)),
+  ).slice(0, 12);
+  if (uniqueIds.length === 0) return [];
+
+  const results = await Promise.all(
+    uniqueIds.map(async (docId) => {
+      if (isFirestoreQuotaCooldownActive()) return null;
+      try {
+        const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+          cfg.projectId,
+        )}/databases/${encodeURIComponent(
+          cfg.firestoreDatabaseId,
+        )}/documents/publicWorkspaces/${encodeURIComponent(
+          cleanWs,
+        )}/submissions/${encodeURIComponent(docId)}?key=${encodeURIComponent(cfg.apiKey)}`;
+        const res = await fetch(url);
+        if (res.status === 429) {
+          markFirestoreQuotaExceeded();
+          return null;
+        }
+        if (!res.ok) return null;
+        const doc = (await res.json()) as { fields?: Record<string, FirestoreRestValue> };
+        return parsePublicSubmissionFields(doc.fields);
+      } catch {
+        return null;
+      }
+    }),
+  );
+
+  return results.filter((r): r is AnswerSubmission => Boolean(r));
+}
+
 export async function fetchPublicSubmissionsViaRest(
   cfg: PublicFirestoreConfig,
   workspaceId: string,

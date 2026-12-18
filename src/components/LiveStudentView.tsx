@@ -361,7 +361,7 @@ export function LiveStudentView({
       liveSession.questionStartedAt,
     );
     questionStartMsRef.current = verifiedStartMs;
-    if ((Date.now() - verifiedStartMs) / 1000 >= liveSession.questionDurationSec) {
+    if ((Date.now() - verifiedStartMs) / 1000 >= liveSession.questionDurationSec + 3) {
       setRemainingSec(0);
       return;
     }

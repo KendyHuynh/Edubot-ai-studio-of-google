@@ -634,7 +634,7 @@ export default function App() {
     let cancelled = false;
     const targetClassId = session.classId;
     let cloudHasConfirmedActive = false;
-    let cloudStreamAlive = false;
+    let lastCloudPushAt = 0;
     const LIVE_SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 
     const isFreshActiveSession = (s?: LiveQuizSession | null): boolean => {
@@ -661,13 +661,13 @@ export default function App() {
       });
     };
 
-    // Authoritative push from Cloud Firestore `onSnapshot` (1 read per phase change — zero redundant polling!)
+    // Authoritative push from Cloud Firestore `onSnapshot` (1 read per phase change!)
     const applyCloudSnapshot = (
       incoming: LiveQuizSession | null,
       embeddedLesson?: Lesson | null,
     ) => {
       if (cancelled) return;
-      cloudStreamAlive = true;
+      lastCloudPushAt = Date.now();
       mergeEmbeddedLesson(embeddedLesson);
       if (incoming && isFreshActiveSession(incoming)) {
         cloudHasConfirmedActive = true;
@@ -722,9 +722,9 @@ export default function App() {
     // 1) Instant push from Cloud Firestore (zero login, 1 read per phase transition!)
     const unsubCloud = subscribeLiveQuizSession(targetClassId, applyCloudSnapshot);
 
-    // 2) Ultra-low-read 1-doc HTTPS REST fallback (`sessionOnly=1`):
-    // Only fires if `onSnapshot` WebChannel has NOT delivered (e.g. restrictive school firewall).
-    // When `cloudStreamAlive` is true, 0 redundant REST reads are consumed!
+    // 2) Resilient 1-doc HTTPS REST fallback (`sessionOnly=1` = only 1 Firestore read per check!):
+    // Automatically kicks in whenever WebChannel `onSnapshot` hasn't pushed for >18s during an active
+    // live session (protects against school Wi-Fi NAT timeouts that silently drop WebSockets after 10–15 min!).
     const staticHost = isStaticHostingEnvironment();
     const pollLive = async (opts: { localOnly?: boolean; sessionOnly?: boolean } = {}) => {
       try {
@@ -760,16 +760,15 @@ export default function App() {
     let pollTimer: number | null = null;
     const scheduleNextPoll = () => {
       if (cancelled) return;
-      const baseMs = Math.max(15_000, getClassroomRestPollIntervalMs('live_student_session') ?? 15_000);
-      const delayMs = liveSessionActiveRef.current ? baseMs : 30_000;
+      const liveDelayMs = Math.min(6_000, getClassroomRestPollIntervalMs('live_student_session') ?? 6_000);
+      const delayMs = liveSessionActiveRef.current ? liveDelayMs : 25_000;
       pollTimer = window.setTimeout(() => {
         if (cancelled) return;
         const pageVisible = typeof document === 'undefined' || !document.hidden;
-        // Skip cloud REST polling completely when Firestore WebChannel `onSnapshot` is alive,
-        // or when student is not on the Play screen and no live session is active!
+        const webChannelStale = lastCloudPushAt === 0 || Date.now() - lastCloudPushAt > 12_000;
         const shouldFallbackPoll =
           pageVisible &&
-          (!staticHost || !cloudStreamAlive) &&
+          (!staticHost || webChannelStale) &&
           (liveSessionActiveRef.current || activeTabRef.current === 'play');
         if (shouldFallbackPoll) {
           void pollLive({ sessionOnly: staticHost });

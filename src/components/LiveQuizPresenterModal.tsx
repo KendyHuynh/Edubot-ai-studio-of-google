@@ -32,6 +32,7 @@ import { getCompetencyById } from '../shared/competencies';
 import {
   buildLiveCumulativeStandings,
   buildLiveQuestionStats,
+  buildLiveSessionSubmissionId,
   createReverseOrderedLiveSessionId,
   filterSubmissionsForLiveSession,
   getLiveSessionDocId,
@@ -80,7 +81,10 @@ import {
 } from '../utils/firestoreSync';
 import { selectMissingOfficialSubmissionsFromLive } from '../utils/livePointsCommit';
 import { applyPublicSubmissionsToLocalStore } from '../utils/localStoreApi';
-import { writePublicSubmissionViaRest } from '../utils/publicFirestoreRest';
+import {
+  fetchPublicSubmissionsByIdsViaRest,
+  writePublicSubmissionViaRest,
+} from '../utils/publicFirestoreRest';
 import {
   clearLivePresenterRecovery,
   loadLivePresenterRecovery,
@@ -280,6 +284,8 @@ export function LiveQuizPresenterModal({
     return map;
   }, [mergedSubmissions, selectedClassId, submissions]);
 
+  const lessonEmbeddedKeyRef = useRef<string>('');
+
   const pushLiveState = useCallback(
     async (next: {
       classId: string;
@@ -344,7 +350,15 @@ export function LiveQuizPresenterModal({
         ...(standingsSummary ? { standingsSummary } : {}),
       };
 
-      // Push to Local/Express API AND Cloud Firestore IN PARALLEL so student tablets get instant updates (no waiting on static API fallback!)
+      // Embed the full 25-question lesson JSON ONCE per (classId, sessionId, lesson.id).
+      // All subsequent question/reveal/leaderboard pushes update ONLY `classes: [encoded]` (~1 KB vs 40 KB)
+      // — 35× lighter on school classroom Wi-Fi and skips an extra getDoc round-trip on every click!
+      const embedKey = `${normalizeClassCode(next.classId)}::${effectiveSessionId}::${lesson.id}`;
+      const canUseLightweight =
+        Boolean(next.lightweightUpdate) ||
+        (next.active && lessonEmbeddedKeyRef.current === embedKey);
+
+      // Push to Local/Express API AND Cloud Firestore IN PARALLEL so student tablets get instant updates
       const localPush = apiRequestJson(
         '/api/live-session',
         {
@@ -357,9 +371,12 @@ export function LiveQuizPresenterModal({
 
       const cloudPush = cloudUid
         ? publishLiveQuizSessionToCloud(payload, cloudUid, lesson, {
-            lightweightUpdate: next.lightweightUpdate,
+            lightweightUpdate: canUseLightweight,
           }).then((res) => {
             if (res.ok) {
+              if (next.active && !canUseLightweight) {
+                lessonEmbeddedKeyRef.current = embedKey;
+              }
               setCloudSynced(true);
               setSyncError(null);
             } else {
@@ -562,6 +579,46 @@ export function LiveQuizPresenterModal({
     }
   }, [isOnline, lang, selectedClassId, sessionId]);
 
+  const pollMissingTabletsForCurrentQuestion = useCallback(
+    async (explicitQuestionId?: string): Promise<AnswerSubmission[]> => {
+      const qId = explicitQuestionId || currentQuestion?.id;
+      if (!selectedClassId || !isOnline || !qId || !sessionId) return [];
+      const existing = mergedSubmissionsRef.current;
+      const answeredTablets = new Set<number>();
+      for (const s of existing) {
+        if (s.questionId === qId && normalizeClassCode(s.classId) === normalizeClassCode(selectedClassId)) {
+          answeredTablets.add(extractTabletNumberFromGroupId(s.groupId, s.tabletNumber));
+        }
+      }
+      const missingTablets: number[] = [];
+      for (let t = 1; t <= 10; t += 1) {
+        if (!answeredTablets.has(t)) missingTablets.push(t);
+      }
+      if (missingTablets.length === 0) return [];
+      const liveDocId = getLiveSessionDocId(selectedClassId);
+      const missingIds = missingTablets.map((t) =>
+        buildLiveSessionSubmissionId(sessionId, t, qId),
+      );
+      try {
+        const fetched = await fetchPublicSubmissionsByIdsViaRest(
+          firebaseConfig,
+          liveDocId,
+          missingIds,
+        );
+        const scoped = filterSubmissionsForLiveSession(fetched, sessionId);
+        if (scoped.length > 0) {
+          const nextMerged = mergeLatestSubmissions(mergedSubmissionsRef.current, scoped);
+          mergedSubmissionsRef.current = nextMerged;
+          setLiveCloudSubs((prev) => mergeLatestSubmissions(prev, scoped));
+        }
+        return scoped;
+      } catch {
+        return [];
+      }
+    },
+    [currentQuestion?.id, isOnline, selectedClassId, sessionId],
+  );
+
   // Play-activated real-time Firestore listener: stays IDLE (0 reads) on lobby screen until Teacher presses Play!
   // Once Play starts, stays permanently connected across question -> reveal -> leaderboard -> final.
   useEffect(() => {
@@ -578,23 +635,29 @@ export function LiveQuizPresenterModal({
     };
   }, [hasStartedPlay, isOnline, selectedClassId, sessionId]);
 
-  // Express-only fallback poll during active question (0 Firestore reads on local Express;
-  // on static hosting, `onSnapshot` above delivers every student answer in <200ms for ONLY 1 read/answer!).
+  // Smart direct-GET safety-net during active question (works on BOTH GitHub Pages and LAN!):
+  // Checks ONLY missing tablets (1 read/missing tablet instead of 300-doc scan; 0 reads once 10/10 answered!).
   useEffect(() => {
-    if (isStaticHostingEnvironment()) return;
     if (!selectedClassId || !isOnline || phase !== 'question') return;
     let cancelled = false;
     let timerId: number | null = null;
+    const staticHost = isStaticHostingEnvironment();
     const scheduleNext = () => {
       if (cancelled) return;
-      const delayMs = getClassroomRestPollIntervalMs('live_teacher_subs') ?? 15_000;
+      const delayMs = staticHost
+        ? 7_000
+        : getClassroomRestPollIntervalMs('live_teacher_subs') ?? 10_000;
       timerId = window.setTimeout(() => {
         if (cancelled) return;
         if (
           (typeof document === 'undefined' || !document.hidden) &&
           totalAnsweredRef.current < 10
         ) {
-          void pollLiveSubsOnce();
+          if (staticHost) {
+            void pollMissingTabletsForCurrentQuestion();
+          } else {
+            void pollLiveSubsOnce();
+          }
         }
         scheduleNext();
       }, delayMs);
@@ -604,15 +667,50 @@ export function LiveQuizPresenterModal({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [isOnline, phase, pollLiveSubsOnce, selectedClassId]);
+  }, [
+    isOnline,
+    phase,
+    pollLiveSubsOnce,
+    pollMissingTabletsForCurrentQuestion,
+    selectedClassId,
+  ]);
 
-  // Safety-net one-shot REST fallback ONLY if `onSnapshot` received 0 answers when revealing a question
+  // Late-arrival safety-net on Reveal: 1.2s after revealing, verify any missing tablets (<=10 reads)
+  // so students who clicked Submit right at the buzzer still get their results & updated standingsSummary!
   useEffect(() => {
-    if (!selectedClassId || !isOnline) return;
-    if (phase === 'reveal' && totalAnsweredRef.current === 0) {
-      void pollLiveSubsOnce();
-    }
-  }, [isOnline, phase, pollLiveSubsOnce, selectedClassId]);
+    if (!selectedClassId || !isOnline || phase !== 'reveal') return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled || totalAnsweredRef.current >= 10) return;
+      const lateArrivals = await pollMissingTabletsForCurrentQuestion();
+      if (cancelled) return;
+      if (lateArrivals.length > 0) {
+        void pushLiveState({
+          classId: selectedClassId,
+          phase: 'reveal',
+          currentQuestionIndex: stateRef.current.questionIndex,
+          questionDurationSec: Math.max(1, stateRef.current.durationSec + stateRef.current.extraTimeSec),
+          questionStartedAt: stateRef.current.questionStartedAt,
+          active: true,
+          lightweightUpdate: true,
+        });
+      } else if (totalAnsweredRef.current === 0) {
+        void pollLiveSubsOnce();
+      }
+    }, 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    isOnline,
+    phase,
+    pollLiveSubsOnce,
+    pollMissingTabletsForCurrentQuestion,
+    pushLiveState,
+    questionIndex,
+    selectedClassId,
+  ]);
 
   // Royalty-free focus background music during active question countdown
   useEffect(() => {
@@ -691,6 +789,8 @@ export function LiveQuizPresenterModal({
     setPhase('reveal');
     classroomMusic.stop();
     classroomMusic.playRevealChime(!muted);
+    // Catch any missing tablets via direct getDoc (<=10 reads) BEFORE publishing reveal standingsSummary!
+    await pollMissingTabletsForCurrentQuestion();
     await pushLiveState({
       classId: selectedClassId,
       phase: 'reveal',
@@ -699,12 +799,21 @@ export function LiveQuizPresenterModal({
       questionStartedAt,
       active: true,
     });
-  }, [effectiveDurationSec, muted, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+  }, [
+    effectiveDurationSec,
+    muted,
+    pollMissingTabletsForCurrentQuestion,
+    pushLiveState,
+    questionIndex,
+    questionStartedAt,
+    selectedClassId,
+  ]);
 
   const handleShowLeaderboard = useCallback(async () => {
     setPhase('leaderboard');
     classroomMusic.stop();
     classroomMusic.playLeaderboardFanfare(!muted);
+    await pollMissingTabletsForCurrentQuestion();
     await pushLiveState({
       classId: selectedClassId,
       phase: 'leaderboard',
@@ -713,7 +822,15 @@ export function LiveQuizPresenterModal({
       questionStartedAt,
       active: true,
     });
-  }, [effectiveDurationSec, muted, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
+  }, [
+    effectiveDurationSec,
+    muted,
+    pollMissingTabletsForCurrentQuestion,
+    pushLiveState,
+    questionIndex,
+    questionStartedAt,
+    selectedClassId,
+  ]);
 
   const [committedGiftNote, setCommittedGiftNote] = useState<string | null>(null);
   const mergedSubmissionsRef = useRef<AnswerSubmission[]>([]);
@@ -795,6 +912,7 @@ export function LiveQuizPresenterModal({
     setPhase('finished');
     classroomMusic.stop();
     classroomMusic.playLeaderboardFanfare(!muted);
+    await pollMissingTabletsForCurrentQuestion();
     await pushLiveState({
       classId: selectedClassId,
       phase: 'finished',
@@ -811,6 +929,7 @@ export function LiveQuizPresenterModal({
     lesson.questions.length,
     muted,
     onRefreshData,
+    pollMissingTabletsForCurrentQuestion,
     pushLiveState,
     questionStartedAt,
     selectedClassId,
@@ -867,16 +986,18 @@ export function LiveQuizPresenterModal({
     });
   }, [durationSec, pushLiveState, questionIndex, questionStartedAt, selectedClassId]);
 
-  // Prune stale docs from PREVIOUS live sessions inside LIVE-{CLASS}/submissions once per session
-  // so LIVE-{CLASS}/submissions NEVER hits Firestore's 300-doc limit near the end of a lesson!
+  // Prune stale docs from PREVIOUS live sessions inside LIVE-{CLASS}/submissions immediately on Lobby/Play
+  // so LIVE-{CLASS}/submissions starts 100% clean (0 old docs) and NEVER hits Firestore's 300-doc limit!
   const cleanedStaleSessionKeyRef = useRef<string>('');
   useEffect(() => {
-    if (!cloudUid || !selectedClassId || !isOnline || !hasStartedPlay || !sessionId) return;
-    const key = `${normalizeClassCode(selectedClassId)}::${sessionId}`;
+    if (!cloudUid || !selectedClassId || !isOnline || !sessionId) return;
+    const normCls = normalizeClassCode(selectedClassId);
+    if (cloudRecoveryCheckedClass !== normCls) return;
+    const key = `${normCls}::${sessionId}`;
     if (cleanedStaleSessionKeyRef.current === key) return;
     cleanedStaleSessionKeyRef.current = key;
     void cleanupStaleLiveSessionSubmissions(selectedClassId, sessionId).catch(() => 0);
-  }, [cloudUid, hasStartedPlay, isOnline, selectedClassId, sessionId]);
+  }, [cloudRecoveryCheckedClass, cloudUid, isOnline, selectedClassId, sessionId]);
 
   const handleStartFreshSession = useCallback(async () => {
     const freshId = createReverseOrderedLiveSessionId();
