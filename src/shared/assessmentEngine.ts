@@ -20,6 +20,7 @@ import {
   LevelMilestoneBadgeSpec,
   resolveProfileAvatar3D,
 } from './avatar3dCatalog';
+import { canonicalizeLearnerClassName } from './classNameNormalizer';
 import { COMPETENCIES_24, COMPETENCY_DOMAINS } from './competencies';
 import {
   AssessmentExercise,
@@ -1033,22 +1034,248 @@ export function getRecommendedCompetencies(
     .map((c) => c.id);
 }
 
+function normalizeHonorIdentityText(raw: string | null | undefined): string {
+  return String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Reconstructs true AssessmentLevel (1..6) from a Firestore `publicLearnerHonor` row whose
+ * wire `currentLevel` is capped at 4 for live `firestore.rules` compatibility.
+ * Recognizes explicit `Cấp 5`/`Cấp 6`/`Lv.5`/`Lv.6`/`L5`/`L6` markers AND existing L5/L6
+ * milestone badge titles (`Đại Sứ Công Dân Số`, `Thủ Lĩnh Công Dân Số`, etc.) so already-saved
+ * documents immediately render their true Level 5/6 badge.
+ */
+export function resolveHonorLevelFromWire(
+  wireLevel: number,
+  badgeTitle?: string | null,
+): AssessmentLevel {
+  let resolved = Math.max(1, Math.min(6, Math.round(Number(wireLevel) || 1)));
+  const rawBadge = String(badgeTitle || '').trim();
+  if (rawBadge) {
+    const normalized = normalizeHonorIdentityText(rawBadge);
+
+    const explicitMatch = normalized.match(/\b(?:cap|level|lv\.?)\s*([56])\b/i);
+    if (explicitMatch) {
+      resolved = Math.max(resolved, Number(explicitMatch[1]));
+    }
+    const shortCodeMatch = normalized.match(/(?:^|[\s·|(\[-])l([56])(?=$|[\s·|)\]-])/i);
+    if (shortCodeMatch) {
+      resolved = Math.max(resolved, Number(shortCodeMatch[1]));
+    }
+    if (
+      normalized.includes('dai su cong dan so') ||
+      normalized.includes('global digital ambassador') ||
+      normalized.includes('digital ambassador')
+    ) {
+      resolved = Math.max(resolved, 6);
+    } else if (
+      normalized.includes('thu linh cong dan so') ||
+      normalized.includes('thu linh so') ||
+      normalized.includes('digital leader')
+    ) {
+      resolved = Math.max(resolved, 5);
+    }
+  }
+  return Math.max(1, Math.min(6, resolved)) as AssessmentLevel;
+}
+
+function comparePrimaryLearnerCandidate(a: LearnerProfile, b: LearnerProfile): number {
+  const activeA = a.lastActiveAt || a.updatedAt || '';
+  const activeB = b.lastActiveAt || b.updatedAt || '';
+  if (activeB !== activeA) return activeB.localeCompare(activeA);
+  if (b.currentLevel !== a.currentLevel) return b.currentLevel - a.currentLevel;
+  if (b.totalXp !== a.totalXp) return b.totalXp - a.totalXp;
+  return (b.totalExercisesDone || 0) - (a.totalExercisesDone || 0);
+}
+
+/**
+ * Deduplicates LearnerProfiles first by `uid`, then by normalized Gmail `email` so a student
+ * who signed in across two Firebase projects (producing 2 different UIDs for 1 Google account)
+ * is monotonically merged into ONE authoritative profile while preserving the active UID.
+ */
+export function dedupeLearnerProfilesByEmail(profiles: LearnerProfile[]): {
+  merged: LearnerProfile[];
+  duplicateUids: string[];
+  uidRedirectMap: Record<string, string>;
+} {
+  const byUid = new Map<string, LearnerProfile>();
+  for (const profile of profiles) {
+    if (!profile?.uid) continue;
+    const prev = byUid.get(profile.uid);
+    byUid.set(profile.uid, prev ? mergeLearnerProfiles(prev, profile) : profile);
+  }
+
+  const emailGroups = new Map<string, LearnerProfile[]>();
+  const withoutEmail: LearnerProfile[] = [];
+  for (const profile of byUid.values()) {
+    const normEmail = String(profile.email || '').trim().toLowerCase();
+    if (normEmail) {
+      const list = emailGroups.get(normEmail) ?? [];
+      list.push(profile);
+      emailGroups.set(normEmail, list);
+    } else {
+      withoutEmail.push(profile);
+    }
+  }
+
+  const merged: LearnerProfile[] = [...withoutEmail];
+  const duplicateUids: string[] = [];
+  const uidRedirectMap: Record<string, string> = {};
+
+  for (const group of emailGroups.values()) {
+    if (group.length === 1) {
+      merged.push(group[0]);
+      continue;
+    }
+    const sorted = [...group].sort(comparePrimaryLearnerCandidate);
+    const primary = sorted[0];
+    let combined = primary;
+    for (let i = 1; i < sorted.length; i += 1) {
+      const dup = sorted[i];
+      combined = mergeLearnerProfiles(combined, dup);
+      duplicateUids.push(dup.uid);
+      uidRedirectMap[dup.uid] = primary.uid;
+    }
+    // Always preserve the most recently active Firebase Auth UID as the canonical owner doc
+    merged.push({
+      ...combined,
+      uid: primary.uid,
+    });
+  }
+
+  return { merged, duplicateUids, uidRedirectMap };
+}
+
+function mergeTwoHonorEntries(
+  prev: PublicLearnerHonorEntry,
+  next: PublicLearnerHonorEntry,
+): PublicLearnerHonorEntry {
+  const prevLevel = resolveHonorLevelFromWire(prev.currentLevel, prev.latestBadgeTitle);
+  const nextLevel = resolveHonorLevelFromWire(next.currentLevel, next.latestBadgeTitle);
+  const nextIsPreferred =
+    nextLevel > prevLevel ||
+    (nextLevel === prevLevel && next.totalXp > prev.totalXp) ||
+    (nextLevel === prevLevel &&
+      next.totalXp === prev.totalXp &&
+      next.masteredCount > prev.masteredCount) ||
+    (nextLevel === prevLevel &&
+      next.totalXp === prev.totalXp &&
+      next.masteredCount === prev.masteredCount &&
+      next.awardsCount > prev.awardsCount) ||
+    (nextLevel === prevLevel &&
+      next.totalXp === prev.totalXp &&
+      next.masteredCount === prev.masteredCount &&
+      next.awardsCount === prev.awardsCount &&
+      (next.lastActiveAt || '') >= (prev.lastActiveAt || ''));
+
+  const primary = nextIsPreferred ? next : prev;
+  const secondary = nextIsPreferred ? prev : next;
+
+  const prevBadgeLvl = resolveHonorLevelFromWire(1, prev.latestBadgeTitle);
+  const nextBadgeLvl = resolveHonorLevelFromWire(1, next.latestBadgeTitle);
+  const resolvedBadgeTitle =
+    nextBadgeLvl > prevBadgeLvl
+      ? next.latestBadgeTitle
+      : prevBadgeLvl > nextBadgeLvl
+        ? prev.latestBadgeTitle
+        : primary.latestBadgeTitle || secondary.latestBadgeTitle;
+
+  const maxOpt = (a?: number, b?: number) =>
+    a === undefined && b === undefined ? undefined : Math.max(a ?? 0, b ?? 0);
+
+  return {
+    ...secondary,
+    ...primary,
+    currentLevel: Math.max(prevLevel, nextLevel) as AssessmentLevel,
+    totalXp: Math.max(prev.totalXp || 0, next.totalXp || 0),
+    masteredCount: Math.max(prev.masteredCount || 0, next.masteredCount || 0),
+    expertCount: Math.max(prev.expertCount || 0, next.expertCount || 0),
+    totalExercisesDone: Math.max(prev.totalExercisesDone || 0, next.totalExercisesDone || 0),
+    accuracyPercent:
+      primary.totalExercisesDone >= secondary.totalExercisesDone
+        ? primary.accuracyPercent
+        : secondary.accuracyPercent,
+    awardsCount: Math.max(prev.awardsCount || 0, next.awardsCount || 0),
+    latestBadgeTitle: resolvedBadgeTitle,
+    prestigeStars: maxOpt(prev.prestigeStars, next.prestigeStars),
+    streakDays: maxOpt(prev.streakDays, next.streakDays),
+    domainBadgesCount: maxOpt(prev.domainBadgesCount, next.domainBadgesCount),
+    earnedLevelBadgesCount: maxOpt(prev.earnedLevelBadgesCount, next.earnedLevelBadgesCount),
+    avatarConfig: primary.avatarConfig || secondary.avatarConfig,
+    lastActiveAt:
+      (next.lastActiveAt || '') >= (prev.lastActiveAt || '')
+        ? next.lastActiveAt || prev.lastActiveAt
+        : prev.lastActiveAt,
+  };
+}
+
+/**
+ * Deduplicates Public Honor Board rows first by `uid`, then by normalized
+ * `(fullName, canonicalClassName, schoolName)` so duplicate UID documents left behind by a
+ * Firebase project migration collapse into a single row keeping the highest Level (e.g. L6),
+ * XP, mastery counts, and badges.
+ */
+export function dedupePublicLearnerHonorEntries(
+  entries: PublicLearnerHonorEntry[],
+): PublicLearnerHonorEntry[] {
+  const byUid = new Map<string, PublicLearnerHonorEntry>();
+  for (const raw of entries) {
+    if (!raw?.uid || raw.uid.startsWith('guest-')) continue;
+    const normalizedRow: PublicLearnerHonorEntry = {
+      ...raw,
+      currentLevel: resolveHonorLevelFromWire(raw.currentLevel, raw.latestBadgeTitle),
+    };
+    const prev = byUid.get(normalizedRow.uid);
+    byUid.set(
+      normalizedRow.uid,
+      prev ? mergeTwoHonorEntries(prev, normalizedRow) : normalizedRow,
+    );
+  }
+
+  const byIdentity = new Map<string, PublicLearnerHonorEntry>();
+  for (const row of byUid.values()) {
+    const normName = normalizeHonorIdentityText(row.fullName);
+    const normClass = canonicalizeLearnerClassName(row.className).toLowerCase();
+    const normSchool = normalizeHonorIdentityText(row.schoolName);
+    const identityKey = normName
+      ? `${normName}|${normClass}|${normSchool}`
+      : `uid:${row.uid}`;
+    const prev = byIdentity.get(identityKey);
+    byIdentity.set(identityKey, prev ? mergeTwoHonorEntries(prev, row) : row);
+  }
+
+  return Array.from(byIdentity.values()).sort((a, b) => {
+    if (b.totalXp !== a.totalXp) return b.totalXp - a.totalXp;
+    if (b.currentLevel !== a.currentLevel) return b.currentLevel - a.currentLevel;
+    if (b.masteredCount !== a.masteredCount) return b.masteredCount - a.masteredCount;
+    return b.accuracyPercent - a.accuracyPercent;
+  });
+}
+
 export function buildPublicLearnerHonorList(
   profiles: LearnerProfile[],
   awards: TeacherAward[],
   filters?: { schoolName?: string; className?: string },
 ): PublicLearnerHonorEntry[] {
+  const { merged: dedupedProfiles, uidRedirectMap } = dedupeLearnerProfilesByEmail(profiles);
   const awardsByUid = new Map<string, TeacherAward[]>();
   for (const a of awards) {
-    const list = awardsByUid.get(a.learnerUid) ?? [];
+    const canonicalUid = uidRedirectMap[a.learnerUid] ?? a.learnerUid;
+    const list = awardsByUid.get(canonicalUid) ?? [];
     list.push(a);
-    awardsByUid.set(a.learnerUid, list);
+    awardsByUid.set(canonicalUid, list);
   }
 
   const schoolFilter = filters?.schoolName?.trim().toLowerCase() || '';
   const classFilter = filters?.className?.trim().toLowerCase() || '';
 
-  return profiles
+  return dedupedProfiles
     .filter((p) => p.profileCompleted || p.totalExercisesDone > 0)
     .filter((p) => {
       if (schoolFilter && !p.schoolName.toLowerCase().includes(schoolFilter)) return false;
@@ -1097,6 +1324,7 @@ export function buildPublicLearnerHonorList(
     })
     .sort((a, b) => {
       if (b.totalXp !== a.totalXp) return b.totalXp - a.totalXp;
+      if (b.currentLevel !== a.currentLevel) return b.currentLevel - a.currentLevel;
       if (b.masteredCount !== a.masteredCount) return b.masteredCount - a.masteredCount;
       return b.accuracyPercent - a.accuracyPercent;
     });

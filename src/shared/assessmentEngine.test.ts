@@ -19,12 +19,15 @@ import {
   buildVarietySprintDeck,
   calculateExerciseXpWithRetryPolicy,
   createEmptyLearnerProfile,
+  dedupeLearnerProfilesByEmail,
+  dedupePublicLearnerHonorEntries,
   getExerciseBaseXp,
   getExpansionUnlockSummary,
   getLearnerActivityStatus,
   getUnlockedAssessmentBank,
   gradeAssessmentExercise,
   mergeLearnerProfiles,
+  resolveHonorLevelFromWire,
   sanitizeMasteryForFirestore,
   shuffleStepsNonTrivial,
 } from './assessmentEngine';
@@ -549,4 +552,148 @@ test('buildCohortCompetencyOverview and buildHomeHonorNominations summarize home
     's-2',
   );
 });
+
+test('resolveHonorLevelFromWire accurately recovers true Level 5/6 from badge titles and explicit markers', () => {
+  assert.equal(resolveHonorLevelFromWire(4, 'Huy hiệu Đại Sứ Công Dân Số · ★★★★★'), 6);
+  assert.equal(resolveHonorLevelFromWire(4, 'Global Digital Ambassador Badge'), 6);
+  assert.equal(resolveHonorLevelFromWire(4, 'Huy hiệu Thủ Lĩnh Công Dân Số · ★★★★'), 5);
+  assert.equal(resolveHonorLevelFromWire(4, 'Thủ lĩnh Số'), 5);
+  assert.equal(resolveHonorLevelFromWire(4, 'Chiến binh An toàn số · Cấp 6'), 6);
+  assert.equal(resolveHonorLevelFromWire(4, 'Ngôi sao Sáng tạo · Lv.5'), 5);
+  assert.equal(resolveHonorLevelFromWire(4, 'Huy hiệu Chuyên Gia Số Toàn Diện'), 4);
+  assert.equal(resolveHonorLevelFromWire(3, undefined), 3);
+});
+
+test('dedupeLearnerProfilesByEmail merges duplicate UIDs for 1 Google account and preserves Level 6 + TeacherAwards', () => {
+  const oldUidProfile = createEmptyLearnerProfile({
+    uid: 'old-firebase-uid-1',
+    authType: 'google',
+    email: 'MinhHuy@gmail.com',
+    fullName: 'Nguyễn Minh Huy',
+    className: '9/6',
+    schoolName: 'THCS Nguyễn Du',
+    gradeBand: 'middle',
+  });
+  oldUidProfile.currentLevel = 4;
+  oldUidProfile.totalXp = 3200;
+  oldUidProfile.totalExercisesDone = 60;
+  oldUidProfile.totalCorrect = 55;
+  oldUidProfile.lastActiveAt = '2026-12-10T08:00:00Z';
+  oldUidProfile.updatedAt = '2026-12-10T08:00:00Z';
+
+  const newUidProfile = createEmptyLearnerProfile({
+    uid: 'new-firebase-uid-2',
+    authType: 'google',
+    email: 'minhhuy@gmail.com',
+    fullName: 'Nguyễn Minh Huy',
+    className: '9/6',
+    schoolName: 'THCS Nguyễn Du',
+    gradeBand: 'middle',
+  });
+  newUidProfile.currentLevel = 6;
+  newUidProfile.totalXp = 9100;
+  newUidProfile.totalExercisesDone = 140;
+  newUidProfile.totalCorrect = 132;
+  newUidProfile.lastActiveAt = '2026-12-22T09:00:00Z';
+  newUidProfile.updatedAt = '2026-12-22T09:00:00Z';
+
+  const { merged, duplicateUids, uidRedirectMap } = dedupeLearnerProfilesByEmail([
+    oldUidProfile,
+    newUidProfile,
+  ]);
+
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].uid, 'new-firebase-uid-2');
+  assert.equal(merged[0].currentLevel, 6);
+  assert.equal(merged[0].totalXp, 9100);
+  assert.deepEqual(duplicateUids, ['old-firebase-uid-1']);
+  assert.equal(uidRedirectMap['old-firebase-uid-1'], 'new-firebase-uid-2');
+
+  const honor = buildPublicLearnerHonorList(
+    [oldUidProfile, newUidProfile],
+    [
+      {
+        id: 'aw-1',
+        learnerUid: 'old-firebase-uid-1',
+        learnerName: 'Nguyễn Minh Huy',
+        className: '9/6',
+        schoolName: 'THCS Nguyễn Du',
+        badgeId: 'master_24',
+        badgeTitle: 'Huy hiệu Xuất sắc',
+        message: 'Rất tốt!',
+        bonusXp: 50,
+        awardedByName: 'Cô Ý',
+        createdAt: '2026-12-11T08:00:00Z',
+      },
+    ],
+  );
+  assert.equal(honor.length, 1);
+  assert.equal(honor[0].uid, 'new-firebase-uid-2');
+  assert.equal(honor[0].currentLevel, 6);
+  assert.equal(honor[0].awardsCount, 1);
+});
+
+test('dedupePublicLearnerHonorEntries collapses duplicate UID rows for the same student and restores Level 6', () => {
+  const entries = dedupePublicLearnerHonorEntries([
+    {
+      uid: 'old-uid-a',
+      fullName: 'Nguyễn Minh Huy',
+      className: 'Lớp 9/6',
+      schoolName: 'THCS Nguyễn Du',
+      gradeBand: 'middle',
+      authType: 'google',
+      currentLevel: 4,
+      totalXp: 3200,
+      masteredCount: 20,
+      expertCount: 15,
+      accuracyPercent: 90,
+      totalExercisesDone: 60,
+      awardsCount: 1,
+      latestBadgeTitle: 'Huy hiệu Chuyên Gia Số Toàn Diện',
+      lastActiveAt: '2026-12-10T08:00:00Z',
+    },
+    {
+      uid: 'new-uid-b',
+      fullName: 'Nguyễn Minh Huy',
+      className: '9/6',
+      schoolName: 'THCS Nguyễn Du',
+      gradeBand: 'middle',
+      authType: 'google',
+      currentLevel: 4, // wire-capped at 4 by firestore.rules
+      totalXp: 9100,
+      masteredCount: 24,
+      expertCount: 24,
+      accuracyPercent: 95,
+      totalExercisesDone: 140,
+      awardsCount: 0,
+      latestBadgeTitle: 'Huy hiệu Đại Sứ Công Dân Số · ★★★★★',
+      lastActiveAt: '2026-12-22T09:00:00Z',
+    },
+    {
+      uid: 'other-student-c',
+      fullName: 'Trần Bảo Ngọc',
+      className: '9/6',
+      schoolName: 'THCS Nguyễn Du',
+      gradeBand: 'middle',
+      authType: 'google',
+      currentLevel: 3,
+      totalXp: 1500,
+      masteredCount: 14,
+      expertCount: 6,
+      accuracyPercent: 88,
+      totalExercisesDone: 40,
+      awardsCount: 0,
+      lastActiveAt: '2026-12-21T09:00:00Z',
+    },
+  ]);
+
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].uid, 'new-uid-b');
+  assert.equal(entries[0].currentLevel, 6);
+  assert.equal(entries[0].totalXp, 9100);
+  assert.equal(entries[0].masteredCount, 24);
+  assert.equal(entries[0].awardsCount, 1);
+  assert.equal(entries[1].uid, 'other-student-c');
+});
+
 

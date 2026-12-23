@@ -41,6 +41,8 @@ import {
 } from '../shared/liveSession';
 import {
   computeOverallLevel,
+  dedupePublicLearnerHonorEntries,
+  resolveHonorLevelFromWire,
   sanitizeMasteryForFirestore,
 } from '../shared/assessmentEngine';
 import {
@@ -1226,7 +1228,21 @@ export async function savePublicLearnerHonorToFirestore(
         : profile.currentLevel >= 5 || prestige.stars > 0
           ? `Cấp ${profile.currentLevel}${prestige.stars > 0 ? ` · ${'★'.repeat(prestige.stars)}` : ''}`
           : '';
-    const resolvedBadgeTitle = (latestBadgeTitle?.trim() || autoBadge).slice(0, 140);
+    const baseBadgeTitle = (latestBadgeTitle?.trim() || autoBadge).trim();
+    const trueLevel = Math.max(1, Math.min(6, Math.round(profile.currentLevel || 1)));
+    let resolvedBadgeTitle = baseBadgeTitle;
+    if (trueLevel >= 5) {
+      const levelMarker = `Cấp ${trueLevel}`;
+      if (!new RegExp(`Cấp\\s*${trueLevel}`, 'i').test(resolvedBadgeTitle)) {
+        if (!resolvedBadgeTitle) {
+          resolvedBadgeTitle = levelMarker;
+        } else {
+          const maxPrefixLen = Math.max(0, 140 - levelMarker.length - 3);
+          resolvedBadgeTitle = `${resolvedBadgeTitle.slice(0, maxPrefixLen).trim()} · ${levelMarker}`;
+        }
+      }
+    }
+    resolvedBadgeTitle = resolvedBadgeTitle.slice(0, 140);
 
     // Publicly readable honor summary (NO email or photoUrl PII!)
     // Keeps wire `currentLevel <= 4` for 100% live firestore.rules compatibility
@@ -1796,15 +1812,11 @@ export async function fetchPublicLearnerHonorDetailedFromFirestore(): Promise<{
     const snap = await getDocs(
       query(collection(db, 'publicLearnerHonor'), limit(200)),
     );
-    const entries = snap.docs
+    const rawEntries = snap.docs
       .map((row) => {
         const d = row.data();
         const badgeStr = d.latestBadgeTitle ? String(d.latestBadgeTitle) : undefined;
-        let resolvedLvl = Math.max(1, Math.min(6, Number(d.currentLevel ?? 1)));
-        if (badgeStr) {
-          const lvlMatch = badgeStr.match(/Cấp\s*([56])/i);
-          if (lvlMatch) resolvedLvl = Math.max(resolvedLvl, Number(lvlMatch[1]));
-        }
+        const resolvedLvl = resolveHonorLevelFromWire(Number(d.currentLevel ?? 1), badgeStr);
         const starCount = badgeStr ? (badgeStr.match(/★/g) ?? []).length : 0;
         const streakMatch = badgeStr?.match(/Chuỗi\s*(\d+)/i);
         return {
@@ -1816,7 +1828,7 @@ export async function fetchPublicLearnerHonorDetailedFromFirestore(): Promise<{
             d.gradeBand === 'middle' || d.gradeBand === 'high' ? d.gradeBand : 'primary'
           ) as PublicLearnerHonorEntry['gradeBand'],
           authType: 'google' as PublicLearnerHonorEntry['authType'],
-          currentLevel: resolvedLvl as 1 | 2 | 3 | 4 | 5 | 6,
+          currentLevel: resolvedLvl,
           totalXp: Number(d.totalXp ?? 0),
           masteredCount: Number(d.masteredCount ?? 0),
           expertCount: Number(d.expertCount ?? 0),
@@ -1829,12 +1841,8 @@ export async function fetchPublicLearnerHonorDetailedFromFirestore(): Promise<{
           lastActiveAt: String(d.lastActiveAt ?? normalizeTimestampToIso(d.updatedAt)),
         };
       })
-      .filter((e) => e.fullName.length > 0 && !e.uid.startsWith('guest-'))
-      .sort((a, b) => {
-        if (b.totalXp !== a.totalXp) return b.totalXp - a.totalXp;
-        if (b.masteredCount !== a.masteredCount) return b.masteredCount - a.masteredCount;
-        return b.accuracyPercent - a.accuracyPercent;
-      });
+      .filter((e) => e.fullName.length > 0 && !e.uid.startsWith('guest-'));
+    const entries = dedupePublicLearnerHonorEntries(rawEntries);
     return { ok: true, entries };
   } catch (err) {
     if (isFirestoreQuotaError(err)) {
@@ -1854,6 +1862,38 @@ export async function fetchPublicLearnerHonorFromFirestore(): Promise<
 > {
   const res = await fetchPublicLearnerHonorDetailedFromFirestore();
   return res.entries;
+}
+
+/**
+ * Admin-only cleanup utility: deletes stale duplicate UID documents from both
+ * `publicLearnerHonor` and `learnerProfiles` after merging two UIDs sharing the same Gmail.
+ * Compatible with existing live `firestore.rules` (`allow delete: if isValidId(userId) && isAdmin()`).
+ */
+export async function deleteDuplicateLearnerDocsFromFirestore(
+  duplicateUids: string[],
+): Promise<{ deletedCount: number }> {
+  if (!isSignedInVerified() || duplicateUids.length === 0) {
+    return { deletedCount: 0 };
+  }
+  const uniqueIds = Array.from(
+    new Set(
+      duplicateUids
+        .map((id) => String(id || '').trim())
+        .filter((id) => id.length > 0 && !id.startsWith('guest-')),
+    ),
+  );
+  let deletedCount = 0;
+  for (const rawUid of uniqueIds) {
+    const docId = toFirestoreDocId(rawUid, 128);
+    const [honorRes, profileRes] = await Promise.allSettled([
+      deleteDoc(doc(db, 'publicLearnerHonor', docId)),
+      deleteDoc(doc(db, 'learnerProfiles', docId)),
+    ]);
+    if (honorRes.status === 'fulfilled' || profileRes.status === 'fulfilled') {
+      deletedCount += 1;
+    }
+  }
+  return { deletedCount };
 }
 
 export async function saveTeacherAwardToFirestore(

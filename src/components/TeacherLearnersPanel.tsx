@@ -39,10 +39,10 @@ import {
   buildCohortCompetencyOverview,
   buildHomeHonorNominations,
   computeDomainMasterySummary,
+  dedupeLearnerProfilesByEmail,
   getLearnerActivityStatus,
   getLevelMeta,
   LearnerActivityStatus,
-  mergeLearnerProfiles,
 } from '../shared/assessmentEngine';
 import { computePrestigeAndBadges } from '../shared/assessmentProgression';
 import {
@@ -66,6 +66,7 @@ import { clearFirestoreQuotaCooldown } from '../utils/firestoreQuotaGuard';
 import {
   batchUpdateLearnerClassInFirestore,
   batchUpdateLearnerSchoolClassInFirestore,
+  deleteDuplicateLearnerDocsFromFirestore,
   deleteTeacherAwardFromFirestore,
   fetchAllLearnersFromFirestore,
   fetchLearnerDirectoryFromFirestore,
@@ -188,6 +189,7 @@ export function TeacherLearnersPanel({
     'directory',
   );
   const [mergingClasses, setMergingClasses] = useState(false);
+  const [duplicateLearnerUids, setDuplicateLearnerUids] = useState<string[]>([]);
 
   const shareBaseUrl =
     typeof window !== 'undefined'
@@ -242,23 +244,25 @@ export function TeacherLearnersPanel({
         setCloudError(cloudRes.error);
       }
 
-      // Monotonically merge local/server learners and Cloud Firestore learners by uid
-      const learnerMap = new Map<string, LearnerProfile>();
-      for (const l of [
+      // Monotonically merge local/server learners and Cloud Firestore learners by uid AND verified Gmail
+      const {
+        merged: dedupedLearners,
+        duplicateUids,
+        uidRedirectMap,
+      } = dedupeLearnerProfilesByEmail([
         ...(apiRes?.ok ? apiRes.data.learners ?? [] : []),
         ...cloudRes.learners,
-      ]) {
-        if (!l?.uid) continue;
-        const prev = learnerMap.get(l.uid);
-        learnerMap.set(l.uid, prev ? mergeLearnerProfiles(prev, l) : l);
-      }
+      ]);
+      setDuplicateLearnerUids(duplicateUids);
 
       const attemptMap = new Map<string, AssessmentSessionAttempt>();
       for (const att of [
         ...(apiRes?.ok ? apiRes.data.attempts ?? [] : []),
         ...cloudRes.attempts,
       ]) {
-        if (att?.id) attemptMap.set(att.id, att);
+        if (!att?.id) continue;
+        const canonicalUid = uidRedirectMap[att.learnerUid] ?? att.learnerUid;
+        attemptMap.set(att.id, canonicalUid === att.learnerUid ? att : { ...att, learnerUid: canonicalUid });
       }
 
       const awardMap = new Map<string, TeacherAward>();
@@ -266,10 +270,12 @@ export function TeacherLearnersPanel({
         ...(apiRes?.ok ? apiRes.data.awards ?? [] : []),
         ...cloudRes.awards,
       ]) {
-        if (a?.id) awardMap.set(a.id, a);
+        if (!a?.id) continue;
+        const canonicalUid = uidRedirectMap[a.learnerUid] ?? a.learnerUid;
+        awardMap.set(a.id, canonicalUid === a.learnerUid ? a : { ...a, learnerUid: canonicalUid });
       }
 
-      const sortedLearners = Array.from(learnerMap.values()).sort((a, b) => {
+      const sortedLearners = [...dedupedLearners].sort((a, b) => {
         if (b.totalXp !== a.totalXp) return b.totalXp - a.totalXp;
         return (b.lastActiveAt || '').localeCompare(a.lastActiveAt || '');
       });
@@ -320,11 +326,20 @@ export function TeacherLearnersPanel({
           if (res.error) lastErr = res.error;
         }
       }
+      let cleanedDuplicates = 0;
+      if (duplicateLearnerUids.length > 0) {
+        const cleanRes = await deleteDuplicateLearnerDocsFromFirestore(duplicateLearnerUids);
+        cleanedDuplicates = cleanRes.deletedCount;
+      }
       if (okCount > 0) {
         setNotice(
           lang === 'vi'
-            ? `Đã đẩy ${okCount}/${learners.length} học sinh Tự học 24 năng lực lên Đám mây & Bảng Vinh danh Công khai!`
-            : `Synced ${okCount}/${learners.length} self-study learners to Cloud & Public Honor Board!`,
+            ? `Đã đẩy ${okCount}/${learners.length} học sinh Tự học 24 năng lực lên Đám mây & Bảng Vinh danh Công khai${
+                cleanedDuplicates > 0 ? ` (đã gộp & dọn ${cleanedDuplicates} bản ghi trùng tài khoản Google)` : ''
+              }!`
+            : `Synced ${okCount}/${learners.length} self-study learners to Cloud & Public Honor Board${
+                cleanedDuplicates > 0 ? ` (merged & cleaned ${cleanedDuplicates} duplicate Google records)` : ''
+              }!`,
         );
       }
       if (failCount > 0 && lastErr) {
@@ -334,7 +349,7 @@ export function TeacherLearnersPanel({
     } finally {
       setPushingToCloud(false);
     }
-  }, [awards, cloudSignedIn, lang, learners, loadData, pushingToCloud]);
+  }, [awards, cloudSignedIn, duplicateLearnerUids, lang, learners, loadData, pushingToCloud]);
 
   useEffect(() => {
     void loadData();

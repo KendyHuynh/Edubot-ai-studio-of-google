@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   buildPublicLearnerHonorList,
+  dedupePublicLearnerHonorEntries,
   getLevelMeta,
 } from '../shared/assessmentEngine';
 import { canonicalizeLearnerClassName } from '../shared/classNameNormalizer';
@@ -50,15 +51,21 @@ function loadCachedPublicHonor(): PublicLearnerHonorEntry[] {
     const raw = window.localStorage.getItem(PUBLIC_HONOR_CACHE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as PublicLearnerHonorEntry[]) : [];
+    return Array.isArray(parsed)
+      ? dedupePublicLearnerHonorEntries(parsed as PublicLearnerHonorEntry[])
+      : [];
   } catch {
     return [];
   }
 }
 
 function saveCachedPublicHonor(entries: PublicLearnerHonorEntry[]): void {
-  if (typeof window === 'undefined' || entries.length === 0) return;
+  if (typeof window === 'undefined') return;
   try {
+    if (entries.length === 0) {
+      window.localStorage.removeItem(PUBLIC_HONOR_CACHE_KEY);
+      return;
+    }
     window.localStorage.setItem(PUBLIC_HONOR_CACHE_KEY, JSON.stringify(entries.slice(0, 200)));
   } catch {
     // Non-fatal
@@ -151,45 +158,21 @@ export function HonorBoard({
           teacherCloud.learners.length > 0
             ? buildPublicLearnerHonorList(teacherCloud.learners, teacherCloud.awards)
             : [];
-        const cachedEntries = loadCachedPublicHonor();
+        const apiEntries = apiRes?.ok ? apiRes.data.entries ?? [] : [];
+        // Only fall back to localStorage cache when Cloud read fails; never resurrect deleted/old duplicate UIDs
+        const fallbackCachedEntries =
+          !publicCloudRes.ok && teacherEntries.length === 0 && apiEntries.length === 0
+            ? loadCachedPublicHonor()
+            : [];
 
-        const merged = new Map<string, PublicLearnerHonorEntry>();
-        for (const row of [
-          ...cachedEntries,
-          ...(apiRes?.ok ? apiRes.data.entries ?? [] : []),
+        const sorted = dedupePublicLearnerHonorEntries([
+          ...fallbackCachedEntries,
+          ...apiEntries,
           ...publicCloudRes.entries,
           ...teacherEntries,
-        ]) {
-          if (!row?.uid || row.uid.startsWith('guest-')) continue;
-          const prev = merged.get(row.uid);
-          if (
-            !prev ||
-            row.totalXp > prev.totalXp ||
-            (row.totalXp === prev.totalXp && row.masteredCount > prev.masteredCount) ||
-            (row.totalXp === prev.totalXp &&
-              row.masteredCount === prev.masteredCount &&
-              row.awardsCount > prev.awardsCount) ||
-            (row.totalXp === prev.totalXp &&
-              row.masteredCount === prev.masteredCount &&
-              row.awardsCount === prev.awardsCount &&
-              (row.lastActiveAt || '') >= (prev.lastActiveAt || ''))
-          ) {
-            merged.set(row.uid, {
-              ...prev,
-              ...row,
-              awardsCount: Math.max(prev?.awardsCount ?? 0, row.awardsCount ?? 0),
-              latestBadgeTitle: row.latestBadgeTitle || prev?.latestBadgeTitle,
-            });
-          }
-        }
-
-        const sorted = Array.from(merged.values()).sort((a, b) => {
-          if (b.totalXp !== a.totalXp) return b.totalXp - a.totalXp;
-          if (b.masteredCount !== a.masteredCount) return b.masteredCount - a.masteredCount;
-          return b.accuracyPercent - a.accuracyPercent;
-        });
+        ]);
         setLearnerHonor(sorted);
-        if (publicCloudRes.ok && sorted.length > 0) {
+        if (publicCloudRes.ok) {
           saveCachedPublicHonor(sorted);
         }
       } finally {
